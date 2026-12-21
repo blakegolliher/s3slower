@@ -349,12 +349,11 @@ func (t *BPFTracer) AttachUprobes(libraryPath string, mode ProbeMode) error {
 			{"s2n_recv", "uretprobe_ssl_read", true, false},
 		}
 	case ProbeModeGoTLS:
-		// Analyze the binary and attach in one call.
-		analysis, err := analyzeGoTLSBinary(libraryPath)
-		if err != nil || !analysis.hasTLS {
-			return fmt.Errorf("binary %s does not have Go TLS symbols", libraryPath)
+		points, err := analyzeGoTLSBinary(libraryPath)
+		if err != nil {
+			return fmt.Errorf("cannot trace Go TLS in %s: %w", libraryPath, err)
 		}
-		return t.AttachGoTLSUprobes(libraryPath, analysis.offsets)
+		return t.attachGoTLS(ex, points)
 	default:
 		return fmt.Errorf("unsupported probe mode: %s", mode)
 	}
@@ -384,12 +383,14 @@ func (t *BPFTracer) AttachUprobes(libraryPath string, mode ProbeMode) error {
 	return nil
 }
 
-// AttachGoTLSUprobes attaches Go crypto/tls uprobes at pre-computed file
-// offsets, so stripped binaries (no ELF symbol table) work. Uretprobes
-// crash Go programs (goroutine stack copying corrupts the trampoline), so
-// regular uprobes go on each RET instruction of crypto/tls.(*Conn).Read
-// instead.
-func (t *BPFTracer) AttachGoTLSUprobes(binaryPath string, offs GoTLSOffsets) error {
+// AttachGoTLSUprobes attaches the Go crypto/tls uprobes to one binary.
+//
+// Every probe is placed by file offset, never by symbol name, because the
+// binary may be stripped. Read's return is caught by a plain uprobe on each
+// of its RET instructions: uretprobes crash Go programs, since the runtime
+// moves goroutine stacks and with them the return address a uretprobe
+// replaced.
+func (t *BPFTracer) AttachGoTLSUprobes(binaryPath string, points *GoTLSProbePoints) error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
@@ -405,40 +406,53 @@ func (t *BPFTracer) AttachGoTLSUprobes(binaryPath string, offs GoTLSOffsets) err
 	if err != nil {
 		return fmt.Errorf("failed to open binary %s: %w", binaryPath, err)
 	}
+	return t.attachGoTLS(ex, points)
+}
 
-	// Entry probes for Write and Read.
-	entryProbes := []struct {
-		symbol, program string
-		offset          uint64
+// attachGoTLS places the Go crypto/tls probes in ex. The caller holds t.mu.
+func (t *BPFTracer) attachGoTLS(ex *link.Executable, points *GoTLSProbePoints) error {
+	probes := []struct {
+		program string
+		symbol  string // names the probe; Address is what places it
+		address uint64
+		offsets []uint64
 	}{
-		{goTLSWrite, "uprobe_go_tls_write", offs.Write},
-		{goTLSRead, "uprobe_go_tls_read", offs.Read},
+		{"uprobe_go_tls_write", goTLSWrite, points.Write, []uint64{0}},
+		{"uprobe_go_tls_read", goTLSRead, points.Read, []uint64{0}},
+		{"uretprobe_go_tls_read", goTLSRead, points.Read, points.ReadReturns},
 	}
-	for _, p := range entryProbes {
+
+	// Attach everything or nothing: a Read entry probe without its return
+	// probes would only fill the kernel map with reads that never complete.
+	var err error
+	var attached []link.Link
+	for _, p := range probes {
 		prog, ok := t.collection.Programs[p.program]
 		if !ok {
-			return fmt.Errorf("program %s not found", p.program)
+			err = fmt.Errorf("program %s not found", p.program)
+			break
 		}
-		l, err := ex.Uprobe(p.symbol, prog, &link.UprobeOptions{Address: p.offset})
+		for _, offset := range p.offsets {
+			var l link.Link
+			l, err = ex.Uprobe(p.symbol, prog, &link.UprobeOptions{Address: p.address, Offset: offset})
+			if err != nil {
+				err = fmt.Errorf("failed to attach %s at %s+%#x: %w", p.program, p.symbol, offset, err)
+				break
+			}
+			attached = append(attached, l)
+		}
 		if err != nil {
-			return fmt.Errorf("failed to attach uprobe %s: %w", p.symbol, err)
+			break
 		}
-		t.links = append(t.links, l)
+	}
+	if err != nil {
+		for _, l := range attached {
+			l.Close()
+		}
+		return err
 	}
 
-	// Return probes at each RET instruction in Read.
-	retProg, ok := t.collection.Programs["uretprobe_go_tls_read"]
-	if !ok {
-		return errors.New("uretprobe_go_tls_read program not found")
-	}
-	for _, ret := range offs.ReadRets {
-		l, err := ex.Uprobe(goTLSRead, retProg, &link.UprobeOptions{Address: offs.Read, Offset: ret})
-		if err != nil {
-			continue
-		}
-		t.links = append(t.links, l)
-	}
-
+	t.links = append(t.links, attached...)
 	t.attachTime = time.Now()
 	return nil
 }

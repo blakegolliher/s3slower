@@ -68,13 +68,6 @@ const (
 	ClientAWSCLI   uint8 = 5
 )
 
-// GoTLSOffsets locates crypto/tls functions in a Go binary as file offsets.
-type GoTLSOffsets struct {
-	Write    uint64   // crypto/tls.(*Conn).Write entry
-	Read     uint64   // crypto/tls.(*Conn).Read entry
-	ReadRets []uint64 // RET instructions in Read, relative to Read
-}
-
 // EventCallback is called for each captured event.
 type EventCallback func(event *RawEvent)
 
@@ -101,9 +94,9 @@ type Tracer interface {
 	// AttachUprobes attaches uprobes to a TLS library.
 	AttachUprobes(libraryPath string, mode ProbeMode) error
 
-	// AttachGoTLSUprobes attaches Go crypto/tls uprobes at pre-computed
-	// file offsets, which also works for stripped binaries.
-	AttachGoTLSUprobes(binaryPath string, offs GoTLSOffsets) error
+	// AttachGoTLSUprobes attaches the Go crypto/tls uprobes to a binary at
+	// the probe points analyzeGoTLSBinary found in it.
+	AttachGoTLSUprobes(binaryPath string, points *GoTLSProbePoints) error
 
 	// DetachAll detaches all probes.
 	DetachAll() error
@@ -148,7 +141,7 @@ type LibraryFinder interface {
 	// FindS2N returns the path to an s2n-tls library (AWS CRT _awscrt.abi3.so or libs2n.so).
 	FindS2N() (string, error)
 
-	// FindGoTLS returns paths to Go binaries that use crypto/tls.
+	// FindGoTLS returns paths to Go binaries that may use crypto/tls.
 	// Each Go binary needs its own uprobe attachment (not a shared library).
 	FindGoTLS() []string
 
