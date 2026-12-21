@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"os"
+	"strings"
 	"testing"
 	"time"
 	"unsafe"
@@ -518,4 +519,32 @@ func TestPerfBufferBytes(t *testing.T) {
 		_, err := PerfBufferBytes(kb)
 		assert.Error(t, err, "%d KiB", kb)
 	}
+}
+
+// The plain-HTTP programs read the system call's arguments from the
+// registers. A __x64_sys_* wrapper takes a pt_regs pointer instead, so a
+// probe there attaches and then reports garbage; every program the BPF
+// object defines for a system call must be attached, and only to functions
+// that take the arguments directly.
+func TestSyscallProbesAvoidSyscallWrappers(t *testing.T) {
+	spec, err := loadBpf()
+	require.NoError(t, err)
+
+	attached := map[string]bool{}
+	for _, p := range syscallProbes {
+		attached[p.program] = true
+		require.NotEmpty(t, p.symbols, p.program)
+		for _, symbol := range p.symbols {
+			assert.NotContains(t, symbol, "__x64_", "%s must not attach to a syscall wrapper", p.program)
+		}
+		prog, ok := spec.Programs[p.program]
+		require.True(t, ok, "%s is not in the BPF object", p.program)
+		assert.Equal(t, p.ret, strings.HasPrefix(prog.SectionName, "kretprobe/"), p.program)
+	}
+	for name, prog := range spec.Programs {
+		if strings.HasPrefix(prog.SectionName, "kprobe/") || strings.HasPrefix(prog.SectionName, "kretprobe/") {
+			assert.True(t, attached[name], "%s is in the BPF object but is never attached", name)
+		}
+	}
+	assert.True(t, syscallProbes[0].required, "the write probe is the one plain HTTP cannot work without")
 }

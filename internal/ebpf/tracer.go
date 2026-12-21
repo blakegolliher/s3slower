@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strings"
 	"sync"
 	"time"
 	"unsafe"
@@ -187,6 +188,29 @@ func (t *BPFTracer) Close() error {
 	return nil
 }
 
+// syscallProbes lists where the plain-HTTP programs attach. Each program
+// reads the system call's arguments from the registers, so it needs a
+// function that takes them directly: ksys_write and __sys_sendto on kernels
+// from 4.17 on, sys_write and sys_sendto before that.
+//
+// The __x64_sys_* wrappers are deliberately not tried: they take a single
+// pt_regs pointer, so a probe there attaches without error and then reads
+// garbage for every argument.
+var syscallProbes = []struct {
+	program  string
+	symbols  []string // tried in order
+	ret      bool
+	required bool // without the write probe no plain-HTTP request is ever seen
+}{
+	{program: "kprobe_sys_write", symbols: []string{"ksys_write", "sys_write"}, required: true},
+	{program: "kprobe_sys_read", symbols: []string{"ksys_read", "sys_read"}},
+	{program: "kretprobe_sys_read", symbols: []string{"ksys_read", "sys_read"}, ret: true},
+	// Python and curl send and receive with sendto/recvfrom.
+	{program: "kprobe_sys_sendto", symbols: []string{"__sys_sendto", "sys_sendto"}},
+	{program: "kprobe_sys_recvfrom", symbols: []string{"__sys_recvfrom", "sys_recvfrom"}},
+	{program: "kretprobe_sys_recvfrom", symbols: []string{"__sys_recvfrom", "sys_recvfrom"}, ret: true},
+}
+
 // AttachKprobes attaches kprobes for HTTP tracing via syscalls.
 func (t *BPFTracer) AttachKprobes() error {
 	t.mu.Lock()
@@ -196,117 +220,34 @@ func (t *BPFTracer) AttachKprobes() error {
 		return errors.New("tracer not loaded")
 	}
 
-	// Attach kprobe for sys_write
-	// On x86_64 kernels with CONFIG_ARCH_HAS_SYSCALL_WRAPPER=y (>=4.17),
-	// __x64_sys_write wraps the real implementation and takes a single
-	// pt_regs* arg. Target ksys_write first, which takes the unwrapped
-	// (fd, buf, count) args directly, matching what the BPF program expects.
-	writeProbe, ok := t.collection.Programs["kprobe_sys_write"]
-	if !ok {
-		return errors.New("kprobe_sys_write program not found")
-	}
+	for _, p := range syscallProbes {
+		prog, ok := t.collection.Programs[p.program]
+		if !ok {
+			if p.required {
+				return fmt.Errorf("%s program not found", p.program)
+			}
+			continue
+		}
 
-	writeLink, err := link.Kprobe("ksys_write", writeProbe, nil)
-	if err != nil {
-		writeLink, err = link.Kprobe("sys_write", writeProbe, nil)
-		if err != nil {
-			writeLink, err = link.Kprobe("__x64_sys_write", writeProbe, nil)
-			if err != nil {
-				return fmt.Errorf("failed to attach kprobe/sys_write: %w", err)
+		attach := link.Kprobe
+		if p.ret {
+			attach = link.Kretprobe
+		}
+		var l link.Link
+		var err error
+		for _, symbol := range p.symbols {
+			if l, err = attach(symbol, prog, nil); err == nil {
+				break
 			}
 		}
-	}
-	t.links = append(t.links, writeLink)
-
-	// Attach kprobe for sys_read (same wrapper logic)
-	readProbe, ok := t.collection.Programs["kprobe_sys_read"]
-	if ok {
-		readLink, err := link.Kprobe("ksys_read", readProbe, nil)
 		if err != nil {
-			readLink, err = link.Kprobe("sys_read", readProbe, nil)
-			if err != nil {
-				readLink, err = link.Kprobe("__x64_sys_read", readProbe, nil)
-				if err != nil {
-					// Non-fatal, continue without read kprobe
-					fmt.Fprintf(os.Stderr, "warning: failed to attach kprobe/sys_read: %v\n", err)
-				}
+			if p.required {
+				return fmt.Errorf("failed to attach %s to %s: %w", p.program, strings.Join(p.symbols, " or "), err)
 			}
+			fmt.Fprintf(os.Stderr, "warning: failed to attach %s to %s: %v\n", p.program, strings.Join(p.symbols, " or "), err)
+			continue
 		}
-		if readLink != nil {
-			t.links = append(t.links, readLink)
-		}
-	}
-
-	// Attach kretprobe for sys_read
-	readRetProbe, ok := t.collection.Programs["kretprobe_sys_read"]
-	if ok {
-		readRetLink, err := link.Kretprobe("ksys_read", readRetProbe, nil)
-		if err != nil {
-			readRetLink, err = link.Kretprobe("sys_read", readRetProbe, nil)
-			if err != nil {
-				readRetLink, err = link.Kretprobe("__x64_sys_read", readRetProbe, nil)
-				if err != nil {
-					fmt.Fprintf(os.Stderr, "warning: failed to attach kretprobe/sys_read: %v\n", err)
-				}
-			}
-		}
-		if readRetLink != nil {
-			t.links = append(t.links, readRetLink)
-		}
-	}
-
-	// Attach kprobe for sendto (Python/urllib3 uses send()->sendto() for HTTP)
-	sendtoProbe, ok := t.collection.Programs["kprobe_sys_sendto"]
-	if ok {
-		sendtoLink, err := link.Kprobe("__sys_sendto", sendtoProbe, nil)
-		if err != nil {
-			sendtoLink, err = link.Kprobe("sys_sendto", sendtoProbe, nil)
-			if err != nil {
-				sendtoLink, err = link.Kprobe("__x64_sys_sendto", sendtoProbe, nil)
-				if err != nil {
-					fmt.Fprintf(os.Stderr, "warning: failed to attach kprobe/sys_sendto: %v\n", err)
-				}
-			}
-		}
-		if sendtoLink != nil {
-			t.links = append(t.links, sendtoLink)
-		}
-	}
-
-	// Attach kprobe for recvfrom
-	recvfromProbe, ok := t.collection.Programs["kprobe_sys_recvfrom"]
-	if ok {
-		recvfromLink, err := link.Kprobe("__sys_recvfrom", recvfromProbe, nil)
-		if err != nil {
-			recvfromLink, err = link.Kprobe("sys_recvfrom", recvfromProbe, nil)
-			if err != nil {
-				recvfromLink, err = link.Kprobe("__x64_sys_recvfrom", recvfromProbe, nil)
-				if err != nil {
-					fmt.Fprintf(os.Stderr, "warning: failed to attach kprobe/sys_recvfrom: %v\n", err)
-				}
-			}
-		}
-		if recvfromLink != nil {
-			t.links = append(t.links, recvfromLink)
-		}
-	}
-
-	// Attach kretprobe for recvfrom
-	recvfromRetProbe, ok := t.collection.Programs["kretprobe_sys_recvfrom"]
-	if ok {
-		recvfromRetLink, err := link.Kretprobe("__sys_recvfrom", recvfromRetProbe, nil)
-		if err != nil {
-			recvfromRetLink, err = link.Kretprobe("sys_recvfrom", recvfromRetProbe, nil)
-			if err != nil {
-				recvfromRetLink, err = link.Kretprobe("__x64_sys_recvfrom", recvfromRetProbe, nil)
-				if err != nil {
-					fmt.Fprintf(os.Stderr, "warning: failed to attach kretprobe/sys_recvfrom: %v\n", err)
-				}
-			}
-		}
-		if recvfromRetLink != nil {
-			t.links = append(t.links, recvfromRetLink)
-		}
+		t.links = append(t.links, l)
 	}
 
 	t.attachTime = time.Now()
