@@ -92,7 +92,7 @@ struct {
     __type(value, __u64);
 } config_map SEC(".maps");
 
-// Request tracking map (key: pid<<32 | fd, tid or Go conn id).
+// Request tracking map (key: pid<<32 | fd, TLS connection id or Go conn id).
 // LRU so entries that are never completed (a process exits with a request
 // in flight, a missed response) are evicted instead of filling the map,
 // which would stop all tracking.
@@ -385,14 +385,18 @@ int kprobe_sys_sendto(struct pt_regs *ctx) {
     return track_request(((__u64)pid << 32) | (__u32)fd, fd, buf, count);
 }
 
-// TLS write probes key requests by thread: the TLS library call that
-// writes the request and the one that reads the response run on the same
-// thread, while the socket fd is not visible at this layer.
+// TLS probes key requests by connection: the handle the library is called
+// with (SSL *, gnutls_session_t, PRFileDesc *, struct s2n_connection *),
+// which is the first argument of every write and read call. The thread
+// cannot be used: an event loop (curl in parallel mode, asyncio) drives many
+// connections from one thread, and a request written by one thread may have
+// its response read by another. As for Go, the low 32 bits of the pointer
+// identify the connection within its process.
+#define TLS_CONN_ID(ctx) ((__u32)PT_REGS_PARM1(ctx))
 
 SEC("uprobe/SSL_write")
 int uprobe_ssl_write(struct pt_regs *ctx) {
     __u32 pid = bpf_get_current_pid_tgid() >> 32;
-    __u32 tid = bpf_get_current_pid_tgid() & 0xFFFFFFFF;
 
     if (should_filter_pid(pid))
         return 0;
@@ -402,13 +406,13 @@ int uprobe_ssl_write(struct pt_regs *ctx) {
     if (num <= 0)
         return 0;
 
-    return track_request(((__u64)pid << 32) | tid, tid, buf, num);
+    __u32 conn_id = TLS_CONN_ID(ctx);
+    return track_request(((__u64)pid << 32) | conn_id, conn_id, buf, num);
 }
 
 SEC("uprobe/gnutls_record_send")
 int uprobe_gnutls_send(struct pt_regs *ctx) {
     __u32 pid = bpf_get_current_pid_tgid() >> 32;
-    __u32 tid = bpf_get_current_pid_tgid() & 0xFFFFFFFF;
 
     if (should_filter_pid(pid))
         return 0;
@@ -418,13 +422,13 @@ int uprobe_gnutls_send(struct pt_regs *ctx) {
     if (data_size == 0)
         return 0;
 
-    return track_request(((__u64)pid << 32) | tid, tid, data, data_size);
+    __u32 conn_id = TLS_CONN_ID(ctx);
+    return track_request(((__u64)pid << 32) | conn_id, conn_id, data, data_size);
 }
 
 SEC("uprobe/PR_Write")
 int uprobe_pr_write(struct pt_regs *ctx) {
     __u32 pid = bpf_get_current_pid_tgid() >> 32;
-    __u32 tid = bpf_get_current_pid_tgid() & 0xFFFFFFFF;
 
     if (should_filter_pid(pid))
         return 0;
@@ -434,7 +438,8 @@ int uprobe_pr_write(struct pt_regs *ctx) {
     if (amount <= 0)
         return 0;
 
-    return track_request(((__u64)pid << 32) | tid, tid, buf, amount);
+    __u32 conn_id = TLS_CONN_ID(ctx);
+    return track_request(((__u64)pid << 32) | conn_id, conn_id, buf, amount);
 }
 
 // ========== Read Entry Probes (save buffer pointer for return probes) ==========
@@ -509,12 +514,12 @@ SEC("uprobe/SSL_read")
 int uprobe_ssl_read(struct pt_regs *ctx) {
     __u64 pid_tgid = bpf_get_current_pid_tgid();
     __u32 pid = pid_tgid >> 32;
-    __u32 tid = pid_tgid & 0xFFFFFFFF;
 
     if (should_filter_pid(pid))
         return 0;
 
-    __u64 req_key = ((__u64)pid << 32) | tid;
+    __u32 conn_id = TLS_CONN_ID(ctx);
+    __u64 req_key = ((__u64)pid << 32) | conn_id;
     if (!bpf_map_lookup_elem(&req_map, &req_key))
         return 0;
 
@@ -522,6 +527,7 @@ int uprobe_ssl_read(struct pt_regs *ctx) {
 
     struct read_args_t args = {};
     args.buf_ptr = (__u64)buf;
+    args.fd = conn_id;  // carry the connection to the return probe
     args.source = READ_SRC_UPROBE;
     bpf_map_update_elem(&read_args_map, &pid_tgid, &args, BPF_ANY);
     return 0;
@@ -533,12 +539,12 @@ SEC("uprobe/SSL_read_ex")
 int uprobe_ssl_read_ex(struct pt_regs *ctx) {
     __u64 pid_tgid = bpf_get_current_pid_tgid();
     __u32 pid = pid_tgid >> 32;
-    __u32 tid = pid_tgid & 0xFFFFFFFF;
 
     if (should_filter_pid(pid))
         return 0;
 
-    __u64 req_key = ((__u64)pid << 32) | tid;
+    __u32 conn_id = TLS_CONN_ID(ctx);
+    __u64 req_key = ((__u64)pid << 32) | conn_id;
     if (!bpf_map_lookup_elem(&req_map, &req_key))
         return 0;
 
@@ -548,6 +554,7 @@ int uprobe_ssl_read_ex(struct pt_regs *ctx) {
     struct read_args_t args = {};
     args.buf_ptr = (__u64)buf;
     args.readbytes_ptr = (__u64)readbytes;
+    args.fd = conn_id;  // carry the connection to the return probe
     args.source = READ_SRC_UPROBE;
     bpf_map_update_elem(&read_args_map, &pid_tgid, &args, BPF_ANY);
     return 0;
@@ -557,12 +564,12 @@ SEC("uprobe/gnutls_record_recv")
 int uprobe_gnutls_recv(struct pt_regs *ctx) {
     __u64 pid_tgid = bpf_get_current_pid_tgid();
     __u32 pid = pid_tgid >> 32;
-    __u32 tid = pid_tgid & 0xFFFFFFFF;
 
     if (should_filter_pid(pid))
         return 0;
 
-    __u64 req_key = ((__u64)pid << 32) | tid;
+    __u32 conn_id = TLS_CONN_ID(ctx);
+    __u64 req_key = ((__u64)pid << 32) | conn_id;
     if (!bpf_map_lookup_elem(&req_map, &req_key))
         return 0;
 
@@ -570,6 +577,7 @@ int uprobe_gnutls_recv(struct pt_regs *ctx) {
 
     struct read_args_t args = {};
     args.buf_ptr = (__u64)buf;
+    args.fd = conn_id;  // carry the connection to the return probe
     args.source = READ_SRC_UPROBE;
     bpf_map_update_elem(&read_args_map, &pid_tgid, &args, BPF_ANY);
     return 0;
@@ -579,12 +587,12 @@ SEC("uprobe/PR_Read")
 int uprobe_pr_read(struct pt_regs *ctx) {
     __u64 pid_tgid = bpf_get_current_pid_tgid();
     __u32 pid = pid_tgid >> 32;
-    __u32 tid = pid_tgid & 0xFFFFFFFF;
 
     if (should_filter_pid(pid))
         return 0;
 
-    __u64 req_key = ((__u64)pid << 32) | tid;
+    __u32 conn_id = TLS_CONN_ID(ctx);
+    __u64 req_key = ((__u64)pid << 32) | conn_id;
     if (!bpf_map_lookup_elem(&req_map, &req_key))
         return 0;
 
@@ -592,6 +600,7 @@ int uprobe_pr_read(struct pt_regs *ctx) {
 
     struct read_args_t args = {};
     args.buf_ptr = (__u64)buf;
+    args.fd = conn_id;  // carry the connection to the return probe
     args.source = READ_SRC_UPROBE;
     bpf_map_update_elem(&read_args_map, &pid_tgid, &args, BPF_ANY);
     return 0;
@@ -673,13 +682,14 @@ static __always_inline int uret_read_common(struct pt_regs *ctx, __s64 resp_byte
         return 0;
 
     __u64 buf_ptr = args->buf_ptr;
+    __u32 conn_id = args->fd;  // the connection saved at entry
     // Consume the entry even if the read failed (e.g. SSL_ERROR_WANT_READ).
     bpf_map_delete_elem(&read_args_map, &pid_tgid);
 
     if (resp_bytes <= 0)
         return 0;
 
-    __u64 req_key = ((__u64)pid << 32) | tid;
+    __u64 req_key = ((__u64)pid << 32) | conn_id;
     if (is_interim_read(buf_ptr, resp_bytes)) {
         if (resp_bytes < MIN_RESP_SIZE)
             save_early(req_key, buf_ptr, resp_bytes);
@@ -830,8 +840,8 @@ int tracepoint_exec(void *ctx) {
 // ========== Thread Exit Cleanup ==========
 // Fires for every exiting thread. A thread that exits inside a TLS read
 // (e.g. an idle keep-alive reader when a short-lived CLI exits) never runs
-// the return probe, so drop its per-thread state here. fd- and
-// connection-keyed requests cannot be found by thread; LRU eviction
+// the return probe, so drop its per-thread read state here. Requests are
+// keyed by fd or connection and cannot be found by thread; LRU eviction
 // handles those.
 
 SEC("tracepoint/sched/sched_process_exit")
@@ -839,7 +849,5 @@ int tracepoint_exit(void *ctx) {
     __u64 pid_tgid = bpf_get_current_pid_tgid();
 
     bpf_map_delete_elem(&read_args_map, &pid_tgid);
-    // TLS-library requests are keyed pid<<32|tid, which is pid_tgid.
-    bpf_map_delete_elem(&req_map, &pid_tgid);
     return 0;
 }
