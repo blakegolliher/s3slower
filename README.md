@@ -7,7 +7,7 @@ S3Slower is an eBPF-based tracer that measures the latency of every S3 request l
 ## Why S3Slower
 
 - **Zero client instrumentation.** No SDK wrappers, no proxies, no code changes. Attach it to a host and it starts measuring.
-- **Works with every S3 client.** OpenSSL, GnuTLS, NSS, s2n-tls, and Go's native `crypto/tls` are all supported. If the app makes an HTTPS S3 call, S3Slower sees it.
+- **Works with every S3 client.** OpenSSL, GnuTLS, NSS, s2n-tls, and Go's native `crypto/tls` are all supported. If the app makes an HTTPS S3 call, S3Slower sees it. Go programs are traced even when their symbols have been stripped.
 - **Real request latency, not synthetic probes.** You see what your actual workload experiences, bucket by bucket, operation by operation.
 - **Low-cardinality Prometheus metrics by default.** Ships production-safe labels out of the box, with opt-in bucket/endpoint dimensions when you want them.
 - **Runs as a systemd service.** Install the RPM, start the service, scrape the metrics endpoint. That's the whole deployment.
@@ -94,6 +94,16 @@ metrics:
 
 Enable them only if your Prometheus can handle the cardinality of your bucket count. Dashboards that previously used a `hostname` label should switch to `instance`.
 
+## What Is Measured
+
+Latency runs from the first byte of the request being written to the first byte of the final response being read.
+
+- **Downloads:** this is the time to first byte. Reading the body is not included.
+- **Uploads:** sending the body is included. An interim `100 Continue` is not taken for the response.
+- **Client-side time is not included:** a request the client queued before writing it, or work it does after reading the response. A client's own timing of the same request can therefore read higher.
+
+Only HTTP/1.1 is parsed.
+
 ## Ad-hoc Usage
 
 You can also run `s3slower` directly against a live workload without the service:
@@ -142,3 +152,6 @@ Output formats: `--output table` (default), `simple`, `json`.
 
 - Linux kernel 4.4+ with eBPF support
 - Root privileges (eBPF and uprobe attachment)
+- Go clients: built with Go 1.17 or later for x86-64. A symbol table is not needed.
+
+See [CHANGELOG.md](CHANGELOG.md) for what changed between versions.
