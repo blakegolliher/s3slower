@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 2.1.0
 
 Everything since 2.0.0. The October work was merged on GitHub as pull requests #4 to #8; the December work was done in the internal repository and is combined with it here.
 
