@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strings"
 	"sync"
 	"time"
 	"unsafe"
@@ -41,9 +42,9 @@ type BPFTracer struct {
 	targetPID    uint32
 	minLatencyUs uint64
 
-	// perfBufferBytes is the per-CPU size of the events perf ring.
+	// perfBufferKB is the per-CPU size of the events perf ring in KiB.
 	// Zero means DefaultPerfBufferKB.
-	perfBufferBytes int
+	perfBufferKB int
 
 	attachTime    time.Time
 	eventsRecv    uint64
@@ -51,17 +52,46 @@ type BPFTracer struct {
 	lastEventTime time.Time
 }
 
-// DefaultPerfBufferKB is the default per-CPU size of the events perf ring.
-// Each event is ~1.9 KB, so 256 KB holds ~140 in-flight events per CPU.
-const DefaultPerfBufferKB = 256
+// The kernel hands events to s3slower through one perf ring per CPU. A probe
+// that finds its CPU's ring full drops the event, so the ring has to absorb
+// whatever arrives while the reader is not running: a burst of requests, or
+// a moment when the traced workload has every CPU. The memory is allocated
+// up front and cannot be swapped: the size times the number of CPUs.
+const (
+	// DefaultPerfBufferKB is the default per-CPU size of the events perf
+	// ring in KiB. An event is about 2.8 KiB, so this holds some 180.
+	DefaultPerfBufferKB = 512
+	// MinPerfBufferKB still holds a handful of events.
+	MinPerfBufferKB = 16
+	// MaxPerfBufferKB is far more than a burst needs; larger values are
+	// taken to be mistakes, such as a size given in bytes.
+	MaxPerfBufferKB = 16 * 1024
+)
 
-// SetPerfBufferKB sets the per-CPU perf ring size used by Start. Values
-// <= 0 select DefaultPerfBufferKB. The kernel rounds the size up to a
-// power-of-two number of pages.
+// PerfBufferBytes returns the size in bytes of each CPU's perf ring for a
+// setting in KiB. Zero selects the default. The kernel only takes a power of
+// two number of pages, so other sizes are rounded up to the next one.
+func PerfBufferBytes(kb int) (int, error) {
+	if kb == 0 {
+		kb = DefaultPerfBufferKB
+	}
+	if kb < MinPerfBufferKB || kb > MaxPerfBufferKB {
+		return 0, fmt.Errorf("perf buffer of %d KiB per CPU is outside the supported range of %d to %d",
+			kb, MinPerfBufferKB, MaxPerfBufferKB)
+	}
+	size := os.Getpagesize()
+	for size < kb*1024 {
+		size *= 2
+	}
+	return size, nil
+}
+
+// SetPerfBufferKB sets the per-CPU perf ring size used by Start. Zero
+// selects DefaultPerfBufferKB; Start refuses a size PerfBufferBytes does.
 func (t *BPFTracer) SetPerfBufferKB(kb int) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	t.perfBufferBytes = kb * 1024
+	t.perfBufferKB = kb
 }
 
 // NewBPFTracer creates a new BPF tracer from embedded BPF program.
@@ -158,6 +188,29 @@ func (t *BPFTracer) Close() error {
 	return nil
 }
 
+// syscallProbes lists where the plain-HTTP programs attach. Each program
+// reads the system call's arguments from the registers, so it needs a
+// function that takes them directly: ksys_write and __sys_sendto on kernels
+// from 4.17 on, sys_write and sys_sendto before that.
+//
+// The __x64_sys_* wrappers are deliberately not tried: they take a single
+// pt_regs pointer, so a probe there attaches without error and then reads
+// garbage for every argument.
+var syscallProbes = []struct {
+	program  string
+	symbols  []string // tried in order
+	ret      bool
+	required bool // without the write probe no plain-HTTP request is ever seen
+}{
+	{program: "kprobe_sys_write", symbols: []string{"ksys_write", "sys_write"}, required: true},
+	{program: "kprobe_sys_read", symbols: []string{"ksys_read", "sys_read"}},
+	{program: "kretprobe_sys_read", symbols: []string{"ksys_read", "sys_read"}, ret: true},
+	// Python and curl send and receive with sendto/recvfrom.
+	{program: "kprobe_sys_sendto", symbols: []string{"__sys_sendto", "sys_sendto"}},
+	{program: "kprobe_sys_recvfrom", symbols: []string{"__sys_recvfrom", "sys_recvfrom"}},
+	{program: "kretprobe_sys_recvfrom", symbols: []string{"__sys_recvfrom", "sys_recvfrom"}, ret: true},
+}
+
 // AttachKprobes attaches kprobes for HTTP tracing via syscalls.
 func (t *BPFTracer) AttachKprobes() error {
 	t.mu.Lock()
@@ -167,117 +220,34 @@ func (t *BPFTracer) AttachKprobes() error {
 		return errors.New("tracer not loaded")
 	}
 
-	// Attach kprobe for sys_write
-	// On x86_64 kernels with CONFIG_ARCH_HAS_SYSCALL_WRAPPER=y (>=4.17),
-	// __x64_sys_write wraps the real implementation and takes a single
-	// pt_regs* arg. Target ksys_write first, which takes the unwrapped
-	// (fd, buf, count) args directly, matching what the BPF program expects.
-	writeProbe, ok := t.collection.Programs["kprobe_sys_write"]
-	if !ok {
-		return errors.New("kprobe_sys_write program not found")
-	}
+	for _, p := range syscallProbes {
+		prog, ok := t.collection.Programs[p.program]
+		if !ok {
+			if p.required {
+				return fmt.Errorf("%s program not found", p.program)
+			}
+			continue
+		}
 
-	writeLink, err := link.Kprobe("ksys_write", writeProbe, nil)
-	if err != nil {
-		writeLink, err = link.Kprobe("sys_write", writeProbe, nil)
-		if err != nil {
-			writeLink, err = link.Kprobe("__x64_sys_write", writeProbe, nil)
-			if err != nil {
-				return fmt.Errorf("failed to attach kprobe/sys_write: %w", err)
+		attach := link.Kprobe
+		if p.ret {
+			attach = link.Kretprobe
+		}
+		var l link.Link
+		var err error
+		for _, symbol := range p.symbols {
+			if l, err = attach(symbol, prog, nil); err == nil {
+				break
 			}
 		}
-	}
-	t.links = append(t.links, writeLink)
-
-	// Attach kprobe for sys_read (same wrapper logic)
-	readProbe, ok := t.collection.Programs["kprobe_sys_read"]
-	if ok {
-		readLink, err := link.Kprobe("ksys_read", readProbe, nil)
 		if err != nil {
-			readLink, err = link.Kprobe("sys_read", readProbe, nil)
-			if err != nil {
-				readLink, err = link.Kprobe("__x64_sys_read", readProbe, nil)
-				if err != nil {
-					// Non-fatal, continue without read kprobe
-					fmt.Fprintf(os.Stderr, "warning: failed to attach kprobe/sys_read: %v\n", err)
-				}
+			if p.required {
+				return fmt.Errorf("failed to attach %s to %s: %w", p.program, strings.Join(p.symbols, " or "), err)
 			}
+			fmt.Fprintf(os.Stderr, "warning: failed to attach %s to %s: %v\n", p.program, strings.Join(p.symbols, " or "), err)
+			continue
 		}
-		if readLink != nil {
-			t.links = append(t.links, readLink)
-		}
-	}
-
-	// Attach kretprobe for sys_read
-	readRetProbe, ok := t.collection.Programs["kretprobe_sys_read"]
-	if ok {
-		readRetLink, err := link.Kretprobe("ksys_read", readRetProbe, nil)
-		if err != nil {
-			readRetLink, err = link.Kretprobe("sys_read", readRetProbe, nil)
-			if err != nil {
-				readRetLink, err = link.Kretprobe("__x64_sys_read", readRetProbe, nil)
-				if err != nil {
-					fmt.Fprintf(os.Stderr, "warning: failed to attach kretprobe/sys_read: %v\n", err)
-				}
-			}
-		}
-		if readRetLink != nil {
-			t.links = append(t.links, readRetLink)
-		}
-	}
-
-	// Attach kprobe for sendto (Python/urllib3 uses send()->sendto() for HTTP)
-	sendtoProbe, ok := t.collection.Programs["kprobe_sys_sendto"]
-	if ok {
-		sendtoLink, err := link.Kprobe("__sys_sendto", sendtoProbe, nil)
-		if err != nil {
-			sendtoLink, err = link.Kprobe("sys_sendto", sendtoProbe, nil)
-			if err != nil {
-				sendtoLink, err = link.Kprobe("__x64_sys_sendto", sendtoProbe, nil)
-				if err != nil {
-					fmt.Fprintf(os.Stderr, "warning: failed to attach kprobe/sys_sendto: %v\n", err)
-				}
-			}
-		}
-		if sendtoLink != nil {
-			t.links = append(t.links, sendtoLink)
-		}
-	}
-
-	// Attach kprobe for recvfrom
-	recvfromProbe, ok := t.collection.Programs["kprobe_sys_recvfrom"]
-	if ok {
-		recvfromLink, err := link.Kprobe("__sys_recvfrom", recvfromProbe, nil)
-		if err != nil {
-			recvfromLink, err = link.Kprobe("sys_recvfrom", recvfromProbe, nil)
-			if err != nil {
-				recvfromLink, err = link.Kprobe("__x64_sys_recvfrom", recvfromProbe, nil)
-				if err != nil {
-					fmt.Fprintf(os.Stderr, "warning: failed to attach kprobe/sys_recvfrom: %v\n", err)
-				}
-			}
-		}
-		if recvfromLink != nil {
-			t.links = append(t.links, recvfromLink)
-		}
-	}
-
-	// Attach kretprobe for recvfrom
-	recvfromRetProbe, ok := t.collection.Programs["kretprobe_sys_recvfrom"]
-	if ok {
-		recvfromRetLink, err := link.Kretprobe("__sys_recvfrom", recvfromRetProbe, nil)
-		if err != nil {
-			recvfromRetLink, err = link.Kretprobe("sys_recvfrom", recvfromRetProbe, nil)
-			if err != nil {
-				recvfromRetLink, err = link.Kretprobe("__x64_sys_recvfrom", recvfromRetProbe, nil)
-				if err != nil {
-					fmt.Fprintf(os.Stderr, "warning: failed to attach kretprobe/sys_recvfrom: %v\n", err)
-				}
-			}
-		}
-		if recvfromRetLink != nil {
-			t.links = append(t.links, recvfromRetLink)
-		}
+		t.links = append(t.links, l)
 	}
 
 	t.attachTime = time.Now()
@@ -349,12 +319,11 @@ func (t *BPFTracer) AttachUprobes(libraryPath string, mode ProbeMode) error {
 			{"s2n_recv", "uretprobe_ssl_read", true, false},
 		}
 	case ProbeModeGoTLS:
-		// Analyze the binary and attach in one call.
-		analysis, err := analyzeGoTLSBinary(libraryPath)
-		if err != nil || !analysis.hasTLS {
-			return fmt.Errorf("binary %s does not have Go TLS symbols", libraryPath)
+		points, err := analyzeGoTLSBinary(libraryPath)
+		if err != nil {
+			return fmt.Errorf("cannot trace Go TLS in %s: %w", libraryPath, err)
 		}
-		return t.AttachGoTLSUprobes(libraryPath, analysis.offsets)
+		return t.attachGoTLS(ex, points)
 	default:
 		return fmt.Errorf("unsupported probe mode: %s", mode)
 	}
@@ -384,12 +353,14 @@ func (t *BPFTracer) AttachUprobes(libraryPath string, mode ProbeMode) error {
 	return nil
 }
 
-// AttachGoTLSUprobes attaches Go crypto/tls uprobes at pre-computed file
-// offsets, so stripped binaries (no ELF symbol table) work. Uretprobes
-// crash Go programs (goroutine stack copying corrupts the trampoline), so
-// regular uprobes go on each RET instruction of crypto/tls.(*Conn).Read
-// instead.
-func (t *BPFTracer) AttachGoTLSUprobes(binaryPath string, offs GoTLSOffsets) error {
+// AttachGoTLSUprobes attaches the Go crypto/tls uprobes to one binary.
+//
+// Every probe is placed by file offset, never by symbol name, because the
+// binary may be stripped. Read's return is caught by a plain uprobe on each
+// of its RET instructions: uretprobes crash Go programs, since the runtime
+// moves goroutine stacks and with them the return address a uretprobe
+// replaced.
+func (t *BPFTracer) AttachGoTLSUprobes(binaryPath string, points *GoTLSProbePoints) error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
@@ -405,40 +376,53 @@ func (t *BPFTracer) AttachGoTLSUprobes(binaryPath string, offs GoTLSOffsets) err
 	if err != nil {
 		return fmt.Errorf("failed to open binary %s: %w", binaryPath, err)
 	}
+	return t.attachGoTLS(ex, points)
+}
 
-	// Entry probes for Write and Read.
-	entryProbes := []struct {
-		symbol, program string
-		offset          uint64
+// attachGoTLS places the Go crypto/tls probes in ex. The caller holds t.mu.
+func (t *BPFTracer) attachGoTLS(ex *link.Executable, points *GoTLSProbePoints) error {
+	probes := []struct {
+		program string
+		symbol  string // names the probe; Address is what places it
+		address uint64
+		offsets []uint64
 	}{
-		{goTLSWrite, "uprobe_go_tls_write", offs.Write},
-		{goTLSRead, "uprobe_go_tls_read", offs.Read},
+		{"uprobe_go_tls_write", goTLSWrite, points.Write, []uint64{0}},
+		{"uprobe_go_tls_read", goTLSRead, points.Read, []uint64{0}},
+		{"uretprobe_go_tls_read", goTLSRead, points.Read, points.ReadReturns},
 	}
-	for _, p := range entryProbes {
+
+	// Attach everything or nothing: a Read entry probe without its return
+	// probes would only fill the kernel map with reads that never complete.
+	var err error
+	var attached []link.Link
+	for _, p := range probes {
 		prog, ok := t.collection.Programs[p.program]
 		if !ok {
-			return fmt.Errorf("program %s not found", p.program)
+			err = fmt.Errorf("program %s not found", p.program)
+			break
 		}
-		l, err := ex.Uprobe(p.symbol, prog, &link.UprobeOptions{Address: p.offset})
+		for _, offset := range p.offsets {
+			var l link.Link
+			l, err = ex.Uprobe(p.symbol, prog, &link.UprobeOptions{Address: p.address, Offset: offset})
+			if err != nil {
+				err = fmt.Errorf("failed to attach %s at %s+%#x: %w", p.program, p.symbol, offset, err)
+				break
+			}
+			attached = append(attached, l)
+		}
 		if err != nil {
-			return fmt.Errorf("failed to attach uprobe %s: %w", p.symbol, err)
+			break
 		}
-		t.links = append(t.links, l)
+	}
+	if err != nil {
+		for _, l := range attached {
+			l.Close()
+		}
+		return err
 	}
 
-	// Return probes at each RET instruction in Read.
-	retProg, ok := t.collection.Programs["uretprobe_go_tls_read"]
-	if !ok {
-		return errors.New("uretprobe_go_tls_read program not found")
-	}
-	for _, ret := range offs.ReadRets {
-		l, err := ex.Uprobe(goTLSRead, retProg, &link.UprobeOptions{Address: offs.Read, Offset: ret})
-		if err != nil {
-			continue
-		}
-		t.links = append(t.links, l)
-	}
-
+	t.links = append(t.links, attached...)
 	t.attachTime = time.Now()
 	return nil
 }
@@ -474,15 +458,16 @@ func (t *BPFTracer) Start(callback EventCallback) error {
 		return errors.New("events map not found")
 	}
 
-	// Create perf reader
-	perCPU := t.perfBufferBytes
-	if perCPU <= 0 {
-		perCPU = DefaultPerfBufferKB * 1024
+	// One ring of this size is allocated for every CPU.
+	perCPU, err := PerfBufferBytes(t.perfBufferKB)
+	if err != nil {
+		t.mu.Unlock()
+		return err
 	}
 	reader, err := perf.NewReader(eventsMap, perCPU)
 	if err != nil {
 		t.mu.Unlock()
-		return fmt.Errorf("failed to create perf reader: %w", err)
+		return fmt.Errorf("failed to create the perf buffer (%d KiB per CPU): %w", perCPU/1024, err)
 	}
 
 	// Clean up per-thread tracking state when threads exit (non-fatal if

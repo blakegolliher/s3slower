@@ -4,6 +4,8 @@ package ebpf
 import (
 	"bytes"
 	"encoding/binary"
+	"os"
+	"strings"
 	"testing"
 	"time"
 	"unsafe"
@@ -484,4 +486,65 @@ func TestRawEventMatchesBPFLayout(t *testing.T) {
 	assert.Equal(t, len(b.Data), len(r.Data))
 	assert.Equal(t, len(b.RespData), len(r.RespData))
 	assert.Equal(t, len(b.EarlyResp), len(r.EarlyResp))
+}
+
+func TestPerfBufferBytes(t *testing.T) {
+	page := os.Getpagesize()
+	for _, tt := range []struct {
+		kb   int
+		want int
+	}{
+		{0, DefaultPerfBufferKB * 1024}, // not set
+		{64, 64 * 1024},
+		{256, 256 * 1024},
+		{100, 128 * 1024}, // the kernel takes powers of two only
+		{257, 512 * 1024},
+		{MinPerfBufferKB, MinPerfBufferKB * 1024},
+		{MaxPerfBufferKB, MaxPerfBufferKB * 1024},
+	} {
+		got, err := PerfBufferBytes(tt.kb)
+		require.NoError(t, err, "%d KiB", tt.kb)
+		assert.Equal(t, tt.want, got, "%d KiB", tt.kb)
+		assert.Zero(t, got%page, "whole pages")
+		assert.Zero(t, (got/page)&(got/page-1), "a power of two number of pages")
+	}
+
+	// The default must itself be a size the kernel accepts as given, so
+	// that what the documentation says is what gets allocated.
+	def, err := PerfBufferBytes(DefaultPerfBufferKB)
+	require.NoError(t, err)
+	assert.Equal(t, DefaultPerfBufferKB*1024, def)
+
+	for _, kb := range []int{-1, 1, MinPerfBufferKB - 1, MaxPerfBufferKB + 1, 1 << 30} {
+		_, err := PerfBufferBytes(kb)
+		assert.Error(t, err, "%d KiB", kb)
+	}
+}
+
+// The plain-HTTP programs read the system call's arguments from the
+// registers. A __x64_sys_* wrapper takes a pt_regs pointer instead, so a
+// probe there attaches and then reports garbage; every program the BPF
+// object defines for a system call must be attached, and only to functions
+// that take the arguments directly.
+func TestSyscallProbesAvoidSyscallWrappers(t *testing.T) {
+	spec, err := loadBpf()
+	require.NoError(t, err)
+
+	attached := map[string]bool{}
+	for _, p := range syscallProbes {
+		attached[p.program] = true
+		require.NotEmpty(t, p.symbols, p.program)
+		for _, symbol := range p.symbols {
+			assert.NotContains(t, symbol, "__x64_", "%s must not attach to a syscall wrapper", p.program)
+		}
+		prog, ok := spec.Programs[p.program]
+		require.True(t, ok, "%s is not in the BPF object", p.program)
+		assert.Equal(t, p.ret, strings.HasPrefix(prog.SectionName, "kretprobe/"), p.program)
+	}
+	for name, prog := range spec.Programs {
+		if strings.HasPrefix(prog.SectionName, "kprobe/") || strings.HasPrefix(prog.SectionName, "kretprobe/") {
+			assert.True(t, attached[name], "%s is in the BPF object but is never attached", name)
+		}
+	}
+	assert.True(t, syscallProbes[0].required, "the write probe is the one plain HTTP cannot work without")
 }

@@ -37,6 +37,8 @@ Examples:
   # Filter by minimum latency
   s3slower run --min-latency 100`,
 		Version: version,
+		// main prints the error; without this cobra prints it a second time.
+		SilenceErrors: true,
 	}
 
 	// Add subcommands
@@ -89,6 +91,10 @@ Use --prometheus to also start the Prometheus metrics exporter.
 When running as a systemd service, the --prometheus flag should be used
 to enable metrics collection.`,
 		RunE: func(cmd *cobra.Command, args []string) error {
+			// The flags parsed, so a failure from here on is not a usage
+			// mistake and the flag list would only bury the message.
+			cmd.SilenceUsage = true
+
 			cfg := runner.DefaultConfig()
 
 			// Load config file if provided
@@ -105,6 +111,7 @@ to enable metrics collection.`,
 				if appCfg.PID > 0 {
 					cfg.TargetPID = uint32(appCfg.PID)
 				}
+				cfg.PerfBufferKB = appCfg.PerfBufferKB
 				cfg.Debug = appCfg.Debug
 
 				// Prometheus settings from config
@@ -184,7 +191,9 @@ to enable metrics collection.`,
 			if cmd.Flags().Changed("debug") {
 				cfg.Debug = debug
 			}
-			cfg.PerfBufferKB = perfBufferKB
+			if cmd.Flags().Changed("perf-buffer-kb") {
+				cfg.PerfBufferKB = perfBufferKB
+			}
 
 			// Logging settings
 			if noLog {
@@ -229,7 +238,9 @@ to enable metrics collection.`,
 	cmd.Flags().BoolVar(&noLog, "no-log", false, "Disable file logging")
 	cmd.Flags().BoolVar(&debug, "debug", false, "Enable debug output")
 	cmd.Flags().StringVar(&outputFormat, "output", "table", "Output format: table, simple, json, top (live per-operation summary)")
-	cmd.Flags().IntVar(&perfBufferKB, "perf-buffer-kb", ebpf.DefaultPerfBufferKB, "Per-CPU perf ring size in KB (raise if s3slower_events_dropped_total grows)")
+	cmd.Flags().IntVar(&perfBufferKB, "perf-buffer-kb", ebpf.DefaultPerfBufferKB,
+		fmt.Sprintf("Per-CPU perf ring size in KiB (%d-%d, rounded up to a power of two); "+
+			"raise it if events are being lost", ebpf.MinPerfBufferKB, ebpf.MaxPerfBufferKB))
 
 	return cmd
 }
@@ -255,6 +266,7 @@ The tracer will automatically detect the TLS library used.`,
 			if pid <= 0 {
 				return fmt.Errorf("--pid is required and must be a positive process ID")
 			}
+			cmd.SilenceUsage = true
 
 			cfg := runner.DefaultConfig()
 			if _, ok := ebpf.ParseProbeMode(mode); !ok {
@@ -288,7 +300,8 @@ The tracer will automatically detect the TLS library used.`,
 	cmd.Flags().Uint64Var(&minLatency, "min-latency", 0, "Minimum latency in ms to report")
 	cmd.Flags().StringVar(&logDir, "log-dir", "/var/log/s3slower", "Log directory")
 	cmd.Flags().BoolVar(&noLog, "no-log", false, "Disable file logging")
-	cmd.Flags().IntVar(&perfBufKB, "perf-buffer-kb", ebpf.DefaultPerfBufferKB, "Per-CPU perf ring size in KB")
+	cmd.Flags().IntVar(&perfBufKB, "perf-buffer-kb", ebpf.DefaultPerfBufferKB,
+		fmt.Sprintf("Per-CPU perf ring size in KiB (%d-%d, rounded up to a power of two)", ebpf.MinPerfBufferKB, ebpf.MaxPerfBufferKB))
 
 	return cmd
 }

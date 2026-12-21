@@ -47,3 +47,7 @@ __pycache__/
 .claude/
 step-by-step.md
 monitoring/DASHBOARD_SPEC.md
+
+# Python
+__pycache__/
+*.pyc

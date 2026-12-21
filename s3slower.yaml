@@ -8,6 +8,13 @@
 # Only capture operations slower than this threshold (0 = capture all)
 min_latency_ms: 0
 
+# Kernel perf buffer, in KiB per CPU (16-16384, rounded up to a power of two)
+# Requests arrive from the kernel through one buffer per CPU; a burst that
+# fills it is not reported, and s3slower prints a warning when that happens.
+# Raise it if you see the warning, lower it on hosts with many CPUs and
+# little memory. Memory used = this value x number of CPUs, not swappable.
+# perf_buffer_kb: 512
+
 # Process ID to monitor (optional)
 # If not specified, monitors all processes
 # pid: 1234

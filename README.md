@@ -42,6 +42,7 @@ Edit `/etc/s3slower/s3slower.yaml`. `min_latency_ms` and `debug` are hot-reloade
 
 ```yaml
 min_latency_ms: 0             # Only capture requests slower than this
+perf_buffer_kb: 512           # Kernel perf buffer per CPU, in KiB (see below)
 prometheus:
   prom_exporter_host: "::"    # Listen on all interfaces
   prom_exporter_port: 9000
@@ -50,6 +51,25 @@ file:
   max_backups: 5
   max_size_mb: 100
 ```
+
+### Perf buffer
+
+The kernel passes each request to S3Slower through a buffer, one per CPU. If a burst of requests fills a buffer before S3Slower reads it, the requests that do not fit are not reported. S3Slower prints a warning the first time that happens, and `s3slower_events_dropped_total{reason="perf_lost"}` counts every one.
+
+`perf_buffer_kb` (or `--perf-buffer-kb`) sets the size of each buffer: 16 to 16384 KiB, rounded up to a power of two. The default, 512, holds about 180 requests per CPU.
+
+- **Raise it** (1024, 2048) if you see the warning. Hosts with few CPUs that are busy with the workload itself are the ones that need it.
+- **Lower it** (128, 256) on hosts with many CPUs and little memory to spare.
+
+The memory is taken at startup and cannot be swapped out: the size times the number of CPUs.
+
+| CPUs | 128 KiB | 512 KiB (default) | 1024 KiB |
+|------|---------|-------------------|----------|
+| 4    | 0.5 MiB | 2 MiB  | 4 MiB   |
+| 32   | 4 MiB   | 16 MiB | 32 MiB  |
+| 128  | 16 MiB  | 64 MiB | 128 MiB |
+
+If requests are still lost at a large size, S3Slower is not getting enough CPU to keep up with the request rate, and a bigger buffer only delays the loss. Set `min_latency_ms` so that only slow requests are captured: that filter runs in the kernel, so the fast ones never reach the buffer.
 
 ## Prometheus Metrics
 
@@ -80,11 +100,11 @@ Enable them only if your Prometheus can handle the cardinality of your bucket co
 |------|-----------|----------|--------|
 | `GET_OBJECT`, `GET_OBJECT_RANGE`, `PUT_OBJECT`, `COPY_OBJECT` | `MPU_CREATE`, `MPU_PART`, `MPU_COMPLETE`, `MPU_ABORT`, `MPU_LIST`, `MPU_LIST_PARTS` | `HEAD_OBJECT`, `LIST_PREFIX`, `LIST_OBJECTS`, `LIST_BUCKETS`, `DELETE_OBJECT`, `DELETE_OBJECTS` (batch) | `CREATE_BUCKET`, `DELETE_BUCKET`, `HEAD_BUCKET`, `BUCKET_CONFIG` |
 
-Go clients (`mc`, `s5cmd`, `rclone`, SDK-based services) are traced over TLS through their built-in `crypto/tls`, including stripped release binaries; s3slower attaches when a Go binary starts, so the very first requests of the first run of a new binary can be missed.
+Go clients (`mc`, `s5cmd`, `rclone`, SDK-based services) are traced over TLS through their built-in `crypto/tls`, including stripped release binaries. The binary has to be built with Go 1.17 or later for x86-64; one that cannot be traced gets a one-line warning that says why. s3slower attaches when a Go binary starts, so the very first requests of the first run of a new binary can be missed.
 
 A GET with a `Range` header (or a 206 response) is `GET_OBJECT_RANGE`. Operation detection assumes path-style requests (`/bucket/key`), which the AWS CLI and boto3 use for custom endpoints.
 
-**What latency means.** For GETs, latency is time to first byte: from the request leaving the client to the first bytes of the response. For PUTs and multipart parts it runs from the request head to the response, so it includes uploading the body. Byte counters count payload (bodies), not HTTP headers. Two approximations: responses sent with chunked encoding count only the body bytes that arrive with the response head, and a PUT/POST whose request head is larger than the 2 KB capture with no visible Content-Length reports the size of the write that carried the head.
+**What latency means.** For GETs, latency is time to first byte: from the request leaving the client to the first bytes of the response. For PUTs and multipart parts it runs from the request head to the response, so it includes uploading the body; an interim `100 Continue` is not taken for the response. Time the client spends before it writes the request or after it reads the response is not included, so a client's own timing of the same request can read higher. Only HTTP/1.1 is parsed. Byte counters count payload (bodies), not HTTP headers. Two approximations: responses sent with chunked encoding count only the body bytes that arrive with the response head, and a PUT/POST whose request head is larger than the 2 KB capture with no visible Content-Length reports the size of the write that carried the head.
 
 ## Grafana Dashboard and Demo
 
@@ -152,13 +172,16 @@ Output formats: `--output table` (default), `top`, `simple`, `json`.
 | `--output` | Output format: table, top, simple, json | table |
 | `--log-dir` | Log directory | /var/log/s3slower |
 | `--no-log` | Disable file logging | false |
-| `--perf-buffer-kb` | Per-CPU perf ring size; raise if `s3slower_events_dropped_total{reason="perf_lost"}` grows | 256 |
+| `--perf-buffer-kb` | Kernel perf buffer per CPU, in KiB; raise it if events are lost | 512 |
 | `--debug` | Debug output | false |
 
 ## Requirements
 
 - Linux kernel 4.4+ with eBPF support
 - Root privileges (eBPF and uprobe attachment)
+- Go clients: built with Go 1.17 or later for x86-64. A symbol table is not needed.
+
+See [CHANGELOG.md](CHANGELOG.md) for what changed between versions.
 
 ## Build from Source
 
