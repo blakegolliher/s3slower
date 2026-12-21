@@ -84,8 +84,11 @@ func DefaultConfig() Config {
 
 // Runner manages the s3slower execution.
 type Runner struct {
-	config        Config
-	pipeline      *ebpf.Pipeline
+	config   Config
+	pipeline *ebpf.Pipeline
+	// newPipeline builds the tracing pipeline in Run. Tests replace it to
+	// run without the kernel.
+	newPipeline   func(ebpf.PipelineConfig) (*ebpf.Pipeline, error)
 	terminal      *terminal.Writer
 	logger        *logger.RotatingLogger
 	exporter      *metrics.Exporter
@@ -139,6 +142,7 @@ func New(cfg Config) (*Runner, error) {
 	}
 	r := &Runner{
 		config:       cfg,
+		newPipeline:  ebpf.NewPipeline,
 		minLatencyMs: cfg.MinLatencyMs,
 		localAddrs:   collectLocalAddrsFast(hn),
 	}
@@ -287,12 +291,21 @@ func (r *Runner) handleAppConfigChange(cfg *config.AppConfig) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	// Apply min latency unconditionally so setting min_latency_ms: 0 in
-	// the yaml actually clears a previously non-zero value.
-	newLatency := uint64(cfg.MinLatencyMs)
-	if newLatency != r.minLatencyMs {
-		r.minLatencyMs = newLatency
-		fmt.Fprintf(os.Stderr, "Updated min latency to %dms\n", cfg.MinLatencyMs)
+	// React to an edit of min_latency_ms in the file, not to a difference
+	// between the file and the running value: --min-latency on the command
+	// line has to survive a reload that changed some other setting. Zero is
+	// a valid new value and clears the filter.
+	if prev := r.lastAppCfg; prev == nil || prev.MinLatencyMs != cfg.MinLatencyMs {
+		newLatency := uint64(max(cfg.MinLatencyMs, 0))
+		if newLatency != r.minLatencyMs {
+			r.minLatencyMs = newLatency
+			// The filter runs in the kernel, so the running tracer has to
+			// be told; remembering the number here is not enough.
+			if r.pipeline != nil {
+				r.pipeline.SetMinLatency(newLatency)
+			}
+			fmt.Fprintf(os.Stderr, "Updated min latency to %dms\n", newLatency)
+		}
 	}
 
 	if cfg.Debug != r.config.Debug {
@@ -365,12 +378,6 @@ func (r *Runner) MinLatencyMs() uint64 {
 
 // Run starts the tracer and runs until interrupted.
 func (r *Runner) Run(ctx context.Context) error {
-	// Start config watcher for hot-reload
-	if r.configWatcher != nil {
-		r.configWatcher.Start()
-		defer r.configWatcher.Stop()
-	}
-
 	// Start target watcher for process detection
 	if r.targetWatcher != nil {
 		if err := r.targetWatcher.Start(); err != nil {
@@ -398,31 +405,35 @@ func (r *Runner) Run(ctx context.Context) error {
 		PerfBufferKB: r.config.PerfBufferKB,
 	}
 
-	// Try to create real BPF pipeline, fall back to mock if not available
-	pipeline, err := ebpf.NewPipeline(pipelineCfg)
+	// Without the tracer there is nothing to show, so failing to load it is
+	// an error rather than something to carry on from.
+	pipeline, err := r.newPipeline(pipelineCfg)
 	if err != nil {
-		// Fall back to mock tracer (useful for development/testing without root)
-		if r.config.Debug {
-			fmt.Fprintf(os.Stderr, "BPF tracer unavailable (%v), using mock tracer\n", err)
-		}
-		pipeline, err = ebpf.NewPipelineWithMock(pipelineCfg)
-		if err != nil {
-			return fmt.Errorf("failed to create pipeline: %w", err)
-		}
+		return tracerUnavailable(err)
 	}
-	r.pipeline = pipeline
 	if r.metrics != nil {
-		r.pipeline.SetDropCallback(r.metrics.RecordDrop)
+		pipeline.SetDropCallback(r.metrics.RecordDrop)
 	}
 	r.debugf("Pipeline created with mode=%s targetPID=%d minLatencyMs=%d",
 		mode, r.config.TargetPID, r.config.MinLatencyMs)
 
 	// Start the pipeline
-	if err := r.pipeline.Start(); err != nil {
-		return fmt.Errorf("failed to start pipeline: %w", err)
+	if err := pipeline.Start(); err != nil {
+		return tracerUnavailable(err)
 	}
-	defer r.pipeline.Stop()
+	defer pipeline.Stop()
+	r.mu.Lock()
+	r.pipeline = pipeline
+	r.mu.Unlock()
 	r.debugf("Pipeline started, reading events from perf buffer")
+
+	// Start the config watcher only now, so a reload always finds the
+	// running pipeline. Edits made since the file was first read are not
+	// lost: the file has been watched since New and they are still queued.
+	if r.configWatcher != nil {
+		r.configWatcher.Start()
+		defer r.configWatcher.Stop()
+	}
 
 	// Print startup message
 	fmt.Fprintln(os.Stderr, "s3slower tracer started")
@@ -454,7 +465,7 @@ func (r *Runner) Run(ctx context.Context) error {
 	}
 
 	if r.config.Debug {
-		stats := r.pipeline.Stats()
+		stats := pipeline.Stats()
 		r.debugf("Active probes: %d", stats.TracerStats.ActiveProbes)
 		r.debugf("Target watcher: %v (%d targets)", r.targetWatcher != nil, len(r.targets))
 		r.debugf("Terminal: %v, Logger: %v, Prometheus: %v",
@@ -490,7 +501,7 @@ func (r *Runner) Run(ctx context.Context) error {
 				r.debugf("Cleanup: %d attached PIDs", len(tw.GetAttached()))
 			}
 
-		case evt, ok := <-r.pipeline.Events():
+		case evt, ok := <-pipeline.Events():
 			if !ok {
 				return nil
 			}
@@ -641,6 +652,14 @@ func truncateComm(name string) string {
 		return name[:maxComm]
 	}
 	return name
+}
+
+// tracerUnavailable explains a failure to load or attach the eBPF programs.
+func tracerUnavailable(err error) error {
+	if os.Geteuid() != 0 {
+		return fmt.Errorf("cannot start the eBPF tracer: %w\ns3slower loads eBPF programs into the kernel and has to run as root (try sudo)", err)
+	}
+	return fmt.Errorf("cannot start the eBPF tracer: %w", err)
 }
 
 // validateOptionalLabels returns the subset of requested labels that are

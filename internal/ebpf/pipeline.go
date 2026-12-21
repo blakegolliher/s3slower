@@ -101,11 +101,16 @@ func NewPipeline(config PipelineConfig) (*Pipeline, error) {
 	return newPipeline(tracer, NewLibraryFinder(), config), nil
 }
 
-// NewPipelineWithMock returns a pipeline wired to the mock tracer / finder,
-// used for tests and as a fallback when the real BPF tracer cannot load
-// (e.g. running as non-root in development).
+// NewPipelineWithMock returns a pipeline wired to the mock tracer / finder.
+// It never touches the kernel; tests use it.
 func NewPipelineWithMock(config PipelineConfig) (*Pipeline, error) {
 	return newPipeline(NewMockTracer(), NewMockLibraryFinder(), config), nil
+}
+
+// NewPipelineWithTracer returns a pipeline that uses the given tracer and
+// library finder, so a test can keep hold of its mock and inject events.
+func NewPipelineWithTracer(tracer Tracer, finder LibraryFinder, config PipelineConfig) *Pipeline {
+	return newPipeline(tracer, finder, config)
 }
 
 func newPipeline(tracer Tracer, finder LibraryFinder, config PipelineConfig) *Pipeline {
