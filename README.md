@@ -42,6 +42,7 @@ Edit `/etc/s3slower/s3slower.yaml`. `min_latency_ms` and `debug` are hot-reloade
 
 ```yaml
 min_latency_ms: 0             # Only capture requests slower than this
+perf_buffer_kb: 512           # Kernel perf buffer per CPU, in KiB (see below)
 prometheus:
   prom_exporter_host: "::"    # Listen on all interfaces
   prom_exporter_port: 9000
@@ -50,6 +51,25 @@ file:
   max_backups: 5
   max_size_mb: 100
 ```
+
+### Perf buffer
+
+The kernel passes each request to S3Slower through a buffer, one per CPU. If a burst of requests fills a buffer before S3Slower reads it, the requests that do not fit are not reported. S3Slower prints a warning the first time that happens, and `s3slower_events_dropped_total{reason="perf_lost"}` counts every one.
+
+`perf_buffer_kb` (or `--perf-buffer-kb`) sets the size of each buffer: 16 to 16384 KiB, rounded up to a power of two. The default, 512, holds about 180 requests per CPU.
+
+- **Raise it** (1024, 2048) if you see the warning. Hosts with few CPUs that are busy with the workload itself are the ones that need it.
+- **Lower it** (128, 256) on hosts with many CPUs and little memory to spare.
+
+The memory is taken at startup and cannot be swapped out: the size times the number of CPUs.
+
+| CPUs | 128 KiB | 512 KiB (default) | 1024 KiB |
+|------|---------|-------------------|----------|
+| 4    | 0.5 MiB | 2 MiB  | 4 MiB   |
+| 32   | 4 MiB   | 16 MiB | 32 MiB  |
+| 128  | 16 MiB  | 64 MiB | 128 MiB |
+
+If requests are still lost at a large size, S3Slower is not getting enough CPU to keep up with the request rate, and a bigger buffer only delays the loss. Set `min_latency_ms` so that only slow requests are captured: that filter runs in the kernel, so the fast ones never reach the buffer.
 
 ## Prometheus Metrics
 
@@ -152,7 +172,7 @@ Output formats: `--output table` (default), `top`, `simple`, `json`.
 | `--output` | Output format: table, top, simple, json | table |
 | `--log-dir` | Log directory | /var/log/s3slower |
 | `--no-log` | Disable file logging | false |
-| `--perf-buffer-kb` | Per-CPU perf ring size; raise if `s3slower_events_dropped_total{reason="perf_lost"}` grows | 256 |
+| `--perf-buffer-kb` | Kernel perf buffer per CPU, in KiB; raise it if events are lost | 512 |
 | `--debug` | Debug output | false |
 
 ## Requirements

@@ -4,6 +4,7 @@ package ebpf
 import (
 	"bytes"
 	"encoding/binary"
+	"os"
 	"testing"
 	"time"
 	"unsafe"
@@ -484,4 +485,37 @@ func TestRawEventMatchesBPFLayout(t *testing.T) {
 	assert.Equal(t, len(b.Data), len(r.Data))
 	assert.Equal(t, len(b.RespData), len(r.RespData))
 	assert.Equal(t, len(b.EarlyResp), len(r.EarlyResp))
+}
+
+func TestPerfBufferBytes(t *testing.T) {
+	page := os.Getpagesize()
+	for _, tt := range []struct {
+		kb   int
+		want int
+	}{
+		{0, DefaultPerfBufferKB * 1024}, // not set
+		{64, 64 * 1024},
+		{256, 256 * 1024},
+		{100, 128 * 1024}, // the kernel takes powers of two only
+		{257, 512 * 1024},
+		{MinPerfBufferKB, MinPerfBufferKB * 1024},
+		{MaxPerfBufferKB, MaxPerfBufferKB * 1024},
+	} {
+		got, err := PerfBufferBytes(tt.kb)
+		require.NoError(t, err, "%d KiB", tt.kb)
+		assert.Equal(t, tt.want, got, "%d KiB", tt.kb)
+		assert.Zero(t, got%page, "whole pages")
+		assert.Zero(t, (got/page)&(got/page-1), "a power of two number of pages")
+	}
+
+	// The default must itself be a size the kernel accepts as given, so
+	// that what the documentation says is what gets allocated.
+	def, err := PerfBufferBytes(DefaultPerfBufferKB)
+	require.NoError(t, err)
+	assert.Equal(t, DefaultPerfBufferKB*1024, def)
+
+	for _, kb := range []int{-1, 1, MinPerfBufferKB - 1, MaxPerfBufferKB + 1, 1 << 30} {
+		_, err := PerfBufferBytes(kb)
+		assert.Error(t, err, "%d KiB", kb)
+	}
 }

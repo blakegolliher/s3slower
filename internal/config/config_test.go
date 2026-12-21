@@ -339,6 +339,7 @@ func TestLoadAppConfig(t *testing.T) {
 
 		assert.Equal(t, 0, config.MinLatencyMs)
 		assert.False(t, config.Debug)
+		assert.Zero(t, config.PerfBufferKB, "left out means the built-in default")
 		assert.Equal(t, "::", config.Prometheus.Host)
 		assert.Equal(t, 9000, config.Prometheus.Port)
 	})
@@ -350,6 +351,7 @@ func TestLoadAppConfig(t *testing.T) {
 		content := `
 min_latency_ms: 100
 debug: true
+perf_buffer_kb: 1024
 prometheus:
   prom_exporter_host: "0.0.0.0"
   prom_exporter_port: 9090
@@ -363,6 +365,7 @@ screen:
 		require.NoError(t, err)
 
 		assert.Equal(t, 100, config.MinLatencyMs)
+		assert.Equal(t, 1024, config.PerfBufferKB)
 		assert.True(t, config.Debug)
 		assert.Equal(t, "0.0.0.0", config.Prometheus.Host)
 		assert.Equal(t, 9090, config.Prometheus.Port)

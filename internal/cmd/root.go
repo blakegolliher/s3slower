@@ -111,6 +111,7 @@ to enable metrics collection.`,
 				if appCfg.PID > 0 {
 					cfg.TargetPID = uint32(appCfg.PID)
 				}
+				cfg.PerfBufferKB = appCfg.PerfBufferKB
 				cfg.Debug = appCfg.Debug
 
 				// Prometheus settings from config
@@ -190,7 +191,9 @@ to enable metrics collection.`,
 			if cmd.Flags().Changed("debug") {
 				cfg.Debug = debug
 			}
-			cfg.PerfBufferKB = perfBufferKB
+			if cmd.Flags().Changed("perf-buffer-kb") {
+				cfg.PerfBufferKB = perfBufferKB
+			}
 
 			// Logging settings
 			if noLog {
@@ -235,7 +238,9 @@ to enable metrics collection.`,
 	cmd.Flags().BoolVar(&noLog, "no-log", false, "Disable file logging")
 	cmd.Flags().BoolVar(&debug, "debug", false, "Enable debug output")
 	cmd.Flags().StringVar(&outputFormat, "output", "table", "Output format: table, simple, json, top (live per-operation summary)")
-	cmd.Flags().IntVar(&perfBufferKB, "perf-buffer-kb", ebpf.DefaultPerfBufferKB, "Per-CPU perf ring size in KB (raise if s3slower_events_dropped_total grows)")
+	cmd.Flags().IntVar(&perfBufferKB, "perf-buffer-kb", ebpf.DefaultPerfBufferKB,
+		fmt.Sprintf("Per-CPU perf ring size in KiB (%d-%d, rounded up to a power of two); "+
+			"raise it if events are being lost", ebpf.MinPerfBufferKB, ebpf.MaxPerfBufferKB))
 
 	return cmd
 }
@@ -295,7 +300,8 @@ The tracer will automatically detect the TLS library used.`,
 	cmd.Flags().Uint64Var(&minLatency, "min-latency", 0, "Minimum latency in ms to report")
 	cmd.Flags().StringVar(&logDir, "log-dir", "/var/log/s3slower", "Log directory")
 	cmd.Flags().BoolVar(&noLog, "no-log", false, "Disable file logging")
-	cmd.Flags().IntVar(&perfBufKB, "perf-buffer-kb", ebpf.DefaultPerfBufferKB, "Per-CPU perf ring size in KB")
+	cmd.Flags().IntVar(&perfBufKB, "perf-buffer-kb", ebpf.DefaultPerfBufferKB,
+		fmt.Sprintf("Per-CPU perf ring size in KiB (%d-%d, rounded up to a power of two)", ebpf.MinPerfBufferKB, ebpf.MaxPerfBufferKB))
 
 	return cmd
 }

@@ -41,9 +41,9 @@ type BPFTracer struct {
 	targetPID    uint32
 	minLatencyUs uint64
 
-	// perfBufferBytes is the per-CPU size of the events perf ring.
+	// perfBufferKB is the per-CPU size of the events perf ring in KiB.
 	// Zero means DefaultPerfBufferKB.
-	perfBufferBytes int
+	perfBufferKB int
 
 	attachTime    time.Time
 	eventsRecv    uint64
@@ -51,17 +51,46 @@ type BPFTracer struct {
 	lastEventTime time.Time
 }
 
-// DefaultPerfBufferKB is the default per-CPU size of the events perf ring.
-// Each event is ~1.9 KB, so 256 KB holds ~140 in-flight events per CPU.
-const DefaultPerfBufferKB = 256
+// The kernel hands events to s3slower through one perf ring per CPU. A probe
+// that finds its CPU's ring full drops the event, so the ring has to absorb
+// whatever arrives while the reader is not running: a burst of requests, or
+// a moment when the traced workload has every CPU. The memory is allocated
+// up front and cannot be swapped: the size times the number of CPUs.
+const (
+	// DefaultPerfBufferKB is the default per-CPU size of the events perf
+	// ring in KiB. An event is about 2.8 KiB, so this holds some 180.
+	DefaultPerfBufferKB = 512
+	// MinPerfBufferKB still holds a handful of events.
+	MinPerfBufferKB = 16
+	// MaxPerfBufferKB is far more than a burst needs; larger values are
+	// taken to be mistakes, such as a size given in bytes.
+	MaxPerfBufferKB = 16 * 1024
+)
 
-// SetPerfBufferKB sets the per-CPU perf ring size used by Start. Values
-// <= 0 select DefaultPerfBufferKB. The kernel rounds the size up to a
-// power-of-two number of pages.
+// PerfBufferBytes returns the size in bytes of each CPU's perf ring for a
+// setting in KiB. Zero selects the default. The kernel only takes a power of
+// two number of pages, so other sizes are rounded up to the next one.
+func PerfBufferBytes(kb int) (int, error) {
+	if kb == 0 {
+		kb = DefaultPerfBufferKB
+	}
+	if kb < MinPerfBufferKB || kb > MaxPerfBufferKB {
+		return 0, fmt.Errorf("perf buffer of %d KiB per CPU is outside the supported range of %d to %d",
+			kb, MinPerfBufferKB, MaxPerfBufferKB)
+	}
+	size := os.Getpagesize()
+	for size < kb*1024 {
+		size *= 2
+	}
+	return size, nil
+}
+
+// SetPerfBufferKB sets the per-CPU perf ring size used by Start. Zero
+// selects DefaultPerfBufferKB; Start refuses a size PerfBufferBytes does.
 func (t *BPFTracer) SetPerfBufferKB(kb int) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	t.perfBufferBytes = kb * 1024
+	t.perfBufferKB = kb
 }
 
 // NewBPFTracer creates a new BPF tracer from embedded BPF program.
@@ -488,15 +517,16 @@ func (t *BPFTracer) Start(callback EventCallback) error {
 		return errors.New("events map not found")
 	}
 
-	// Create perf reader
-	perCPU := t.perfBufferBytes
-	if perCPU <= 0 {
-		perCPU = DefaultPerfBufferKB * 1024
+	// One ring of this size is allocated for every CPU.
+	perCPU, err := PerfBufferBytes(t.perfBufferKB)
+	if err != nil {
+		t.mu.Unlock()
+		return err
 	}
 	reader, err := perf.NewReader(eventsMap, perCPU)
 	if err != nil {
 		t.mu.Unlock()
-		return fmt.Errorf("failed to create perf reader: %w", err)
+		return fmt.Errorf("failed to create the perf buffer (%d KiB per CPU): %w", perCPU/1024, err)
 	}
 
 	// Clean up per-thread tracking state when threads exit (non-fatal if

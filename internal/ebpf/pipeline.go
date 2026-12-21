@@ -83,8 +83,8 @@ type PipelineConfig struct {
 	BufferSize   int
 	Debug        bool
 
-	// PerfBufferKB is the per-CPU perf ring size; <= 0 uses
-	// DefaultPerfBufferKB.
+	// PerfBufferKB is the per-CPU perf ring size in KiB; zero selects
+	// DefaultPerfBufferKB. See PerfBufferBytes.
 	PerfBufferKB int
 }
 
