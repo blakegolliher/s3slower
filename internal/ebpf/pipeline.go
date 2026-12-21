@@ -2,7 +2,6 @@
 package ebpf
 
 import (
-	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -36,12 +35,20 @@ type Pipeline struct {
 	libraryPath   string
 	libraryFinder LibraryFinder
 
-	// goBinaries holds the paths of the executables already examined for
-	// Go crypto/tls, whatever the outcome, so each one is analysed, attached
-	// and reported once. It has its own lock because it is used both under
-	// mu (the scan in Start) and from the exec watcher's goroutine.
-	goMu       sync.Mutex
-	goBinaries map[string]bool
+	// procRoot is where the kernel lists the processes of the host: /proc.
+	// It is empty in a pipeline built on mocks, which then takes no notice
+	// of what is running on the machine it is tested on.
+	procRoot string
+
+	// goTraced holds the Go programs with crypto/tls probes on them and
+	// goSkipped the files found to need none, so that each file is
+	// analysed, attached and reported once. See goprograms.go. They have
+	// their own lock because they are used under mu (the scan in Start),
+	// from the exec watcher's goroutine and from the sweep.
+	goMu           sync.Mutex
+	goTraced       map[fileKey]*goProgram
+	goSkipped      map[fileKey]struct{}
+	unreadableOnce sync.Once
 
 	// procNames caches PID -> process name for client labels.
 	procMu    sync.Mutex
@@ -98,7 +105,9 @@ func NewPipeline(config PipelineConfig) (*Pipeline, error) {
 		return nil, fmt.Errorf("failed to create tracer: %w", err)
 	}
 	tracer.SetPerfBufferKB(config.PerfBufferKB)
-	return newPipeline(tracer, NewLibraryFinder(), config), nil
+	pipeline := newPipeline(tracer, NewLibraryFinder(), config)
+	pipeline.procRoot = "/proc"
+	return pipeline, nil
 }
 
 // NewPipelineWithMock returns a pipeline wired to the mock tracer / finder.
@@ -171,6 +180,7 @@ func (p *Pipeline) Start() error {
 		if err := p.tracer.WatchExec(p.onExec); err != nil {
 			fmt.Fprintf(os.Stderr, "warning: exec watcher unavailable, Go TLS auto-discovery disabled: %v\n", err)
 		}
+		go p.watchGoPrograms(p.stopCh)
 	}
 
 	return nil
@@ -208,8 +218,8 @@ func (p *Pipeline) attachProbes() error {
 		if p.libraryPath != "" {
 			return p.tracer.AttachUprobes(p.libraryPath, ProbeModeGoTLS)
 		}
-		// Initial scan; background scanner (started in Start()) picks up
-		// binaries that appear later.
+		// What is installed or running now; the exec watcher (started in
+		// Start()) picks up programs that are started later.
 		p.scanGoTLS()
 		return nil
 
@@ -237,8 +247,9 @@ func (p *Pipeline) attachProbes() error {
 			}
 		}
 
-		// Initial scan for Go binaries with crypto/tls; the background
-		// scanner (started in Start()) picks up binaries that appear later.
+		// Go programs with crypto/tls that are installed or running now;
+		// the exec watcher (started in Start()) picks up those started
+		// later.
 		p.scanGoTLS()
 		return nil
 
@@ -394,55 +405,6 @@ func (p *Pipeline) SetTargetPID(pid uint32) {
 
 	p.targetPID = pid
 	p.tracer.SetTargetPID(pid)
-}
-
-// onExec is called by WatchExec for every newly exec'd process, so a Go
-// program started after s3slower is traced too.
-func (p *Pipeline) onExec(pid uint32) {
-	path, err := os.Readlink(fmt.Sprintf("/proc/%d/exe", pid))
-	if err != nil {
-		return // process may have already exited
-	}
-	p.traceGoBinary(path)
-}
-
-// scanGoTLS traces the Go programs that are already running or installed at
-// known paths when s3slower starts.
-func (p *Pipeline) scanGoTLS() {
-	for _, path := range p.libraryFinder.FindGoTLS() {
-		p.traceGoBinary(path)
-	}
-}
-
-// traceGoBinary attaches the crypto/tls uprobes to the executable at path if
-// it is a Go program that uses crypto/tls. Each path is handled once.
-func (p *Pipeline) traceGoBinary(path string) {
-	p.goMu.Lock()
-	seen := p.goBinaries[path]
-	if p.goBinaries == nil {
-		p.goBinaries = make(map[string]bool)
-	}
-	p.goBinaries[path] = true
-	p.goMu.Unlock()
-	if seen {
-		return
-	}
-
-	points, err := analyzeGoTLSBinary(path)
-	if errors.Is(err, errNoGoTLS) {
-		return
-	}
-	// From here on the program does use crypto/tls, so not tracing it is a
-	// blind spot the operator should hear about, once.
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "warning: HTTPS requests from %s will not be traced: %v\n", path, err)
-		return
-	}
-	if err := p.tracer.AttachGoTLSUprobes(path, points); err != nil {
-		fmt.Fprintf(os.Stderr, "warning: HTTPS requests from %s will not be traced: %v\n", path, err)
-		return
-	}
-	p.debugf("Tracing Go crypto/tls in %s", path)
 }
 
 // SetMinLatency updates the minimum latency filter.

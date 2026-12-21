@@ -95,8 +95,9 @@ type Tracer interface {
 	AttachUprobes(libraryPath string, mode ProbeMode) error
 
 	// AttachGoTLSUprobes attaches the Go crypto/tls uprobes to a binary at
-	// the probe points analyzeGoTLSBinary found in it.
-	AttachGoTLSUprobes(binaryPath string, points *GoTLSProbePoints) error
+	// the probe points analyzeGoTLSBinary found in it, and returns a
+	// function that removes them again.
+	AttachGoTLSUprobes(binaryPath string, points *GoTLSProbePoints) (detach func(), err error)
 
 	// DetachAll detaches all probes.
 	DetachAll() error
@@ -141,7 +142,8 @@ type LibraryFinder interface {
 	// FindS2N returns the path to an s2n-tls library (AWS CRT _awscrt.abi3.so or libs2n.so).
 	FindS2N() (string, error)
 
-	// FindGoTLS returns paths to Go binaries that may use crypto/tls.
+	// FindGoTLS returns the paths of installed Go programs that are known
+	// S3 tools and may use crypto/tls.
 	// Each Go binary needs its own uprobe attachment (not a shared library).
 	FindGoTLS() []string
 

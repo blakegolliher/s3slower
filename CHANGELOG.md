@@ -1,5 +1,29 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **Go programs are traced wherever they are, with nothing to configure.** S3Slower reads a program through the process running it (`/proc/<pid>/exe`) and no longer by its path. That reaches Go programs under `/home` and `/tmp`, which the packaged service cannot see; in directories only their owner may enter; inside containers; and ones deleted since they were started. None of these were traced by the service before, and nothing said so.
+- **A warning when a program cannot be read.** A Go program that S3Slower is not allowed to read cannot be traced. The first such program is reported, with the capability that is missing; the rest are listed with `--debug`.
+
+### Changed
+
+- **The systemd unit grants `CAP_DAC_READ_SEARCH`**, for reading programs that are not readable by everyone. The sandbox settings (`ProtectHome`, `PrivateTmp`, `ProtectSystem`) are unchanged. The package installs the unit as a config file: one you have edited is kept on upgrade, and needs the capability added to `AmbientCapabilities` and `CapabilityBoundingSet` by hand. Without it everything else still works.
+- **Go programs in containers are now traced**, so their TLS reads and writes pass through S3Slower's probes like those of any other Go program on the host.
+- **Probes are removed from Go programs that are gone.** A program that is still at its path keeps its probes. One that is not (deleted, replaced, in a container, or in a directory the service cannot see) keeps them while a process is running it and loses them 30 to 60 seconds after the last one exits. It gets them back when it is started again.
+
+### Fixed
+
+- **A deleted Go program's disk space was held until S3Slower was restarted**, because its probes were never removed.
+- **A Go program replaced at the same path was not traced again until S3Slower was restarted.** Programs were remembered by path, so the new file was taken for the old one. They are now told apart by the file itself, and one rewritten in place has its old probes removed.
+- The list of programs already examined is bounded. It used to grow with every new program run on the host.
+
+### Known issues
+
+- A program that uses a copy of OpenSSL, GnuTLS or NSS other than the host's own (most container images, conda environments) is not traced over HTTPS. Only Go programs are found through their process.
+- A program on an overlay filesystem is identified by its inode number, size and modification time, without the device. Two different Go programs that agree on all three, on different filesystems under two overlays, would be taken for one and the second not traced.
+
 ## 2.1.0
 
 Everything since 2.0.0. The October work was merged on GitHub as pull requests #4 to #8; the December work was done in the internal repository and is combined with it here.
