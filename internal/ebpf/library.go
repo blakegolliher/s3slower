@@ -8,7 +8,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
-	"strconv"
 	"strings"
 )
 
@@ -112,54 +111,17 @@ var knownGoS3Binaries = []string{
 	"s3-benchmark",
 }
 
-// FindGoTLS returns paths to Go binaries that may use crypto/tls: the known
-// S3 tools that are installed, and every Go program running now. Each needs
-// its own uprobes, since Go links crypto/tls statically; the caller works
-// out which of them actually use it (analyzeGoTLSBinary).
+// FindGoTLS returns the paths of the known S3 tools that are installed and
+// built with Go. They get their probes when s3slower starts, so that their
+// first request is not missed. Every other Go program is found through the
+// process running it: see Pipeline.traceProcess.
 func (f *DefaultLibraryFinder) FindGoTLS() []string {
 	var results []string
-	seen := make(map[string]bool)
-
-	// Check known Go-based S3 tools
 	for _, name := range knownGoS3Binaries {
-		path := findExecutable(name)
-		if path == "" {
-			continue
-		}
-		if isGoBinary(path) {
+		if path := findExecutable(name); path != "" && isGoBinary(path) {
 			results = append(results, path)
-			seen[path] = true
 		}
 	}
-
-	// Scan /proc for running Go processes, other than this one
-	self := strconv.Itoa(os.Getpid())
-	entries, err := os.ReadDir("/proc")
-	if err != nil {
-		return results
-	}
-	for _, entry := range entries {
-		if !entry.IsDir() || entry.Name() == self {
-			continue
-		}
-		// Only look at numeric (PID) directories
-		if len(entry.Name()) == 0 || entry.Name()[0] < '0' || entry.Name()[0] > '9' {
-			continue
-		}
-		exePath := filepath.Join("/proc", entry.Name(), "exe")
-		resolved, err := os.Readlink(exePath)
-		if err != nil {
-			continue
-		}
-		if seen[resolved] {
-			continue
-		}
-		if isGoBinary(resolved) {
-			results = append(results, resolved)
-			seen[resolved] = true
-		}
-	}
-
 	return results
 }
 

@@ -33,7 +33,13 @@ type BPFTracer struct {
 	reader     *perf.Reader
 	execReader *perf.Reader
 
-	links    []link.Link
+	links []link.Link
+	// goLinks holds the probes of each Go program apart from the rest, by
+	// a number of its own, so that they can be removed while s3slower
+	// carries on: see AttachGoTLSUprobes.
+	goLinks   map[uint64][]link.Link
+	nextGoKey uint64
+
 	callback EventCallback
 	onDrop   func(reason string, count uint64)
 	running  bool
@@ -174,10 +180,7 @@ func (t *BPFTracer) Close() error {
 	}
 
 	// Detach all probes
-	for _, l := range t.links {
-		l.Close()
-	}
-	t.links = nil
+	t.closeLinks()
 
 	// Close collection
 	if t.collection != nil {
@@ -323,7 +326,12 @@ func (t *BPFTracer) AttachUprobes(libraryPath string, mode ProbeMode) error {
 		if err != nil {
 			return fmt.Errorf("cannot trace Go TLS in %s: %w", libraryPath, err)
 		}
-		return t.attachGoTLS(ex, points)
+		links, err := t.attachGoTLS(ex, points)
+		if err != nil {
+			return err
+		}
+		t.links = append(t.links, links...)
+		return nil
 	default:
 		return fmt.Errorf("unsupported probe mode: %s", mode)
 	}
@@ -360,27 +368,57 @@ func (t *BPFTracer) AttachUprobes(libraryPath string, mode ProbeMode) error {
 // of its RET instructions: uretprobes crash Go programs, since the runtime
 // moves goroutine stacks and with them the return address a uretprobe
 // replaced.
-func (t *BPFTracer) AttachGoTLSUprobes(binaryPath string, points *GoTLSProbePoints) error {
+//
+// The kernel looks binaryPath up once, here, and the probes stay on the file
+// it found, so the path may be one that only works for the moment, such as
+// /proc/self/fd/N. The function returned removes the probes again.
+func (t *BPFTracer) AttachGoTLSUprobes(binaryPath string, points *GoTLSProbePoints) (func(), error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
 	if t.collection == nil {
-		return errors.New("tracer not loaded")
+		return nil, errors.New("tracer not loaded")
 	}
 
 	if err := validateLibraryPath(binaryPath); err != nil {
-		return fmt.Errorf("invalid binary path: %w", err)
+		return nil, fmt.Errorf("invalid binary path: %w", err)
 	}
 
 	ex, err := link.OpenExecutable(binaryPath)
 	if err != nil {
-		return fmt.Errorf("failed to open binary %s: %w", binaryPath, err)
+		return nil, fmt.Errorf("failed to open binary %s: %w", binaryPath, err)
 	}
-	return t.attachGoTLS(ex, points)
+	links, err := t.attachGoTLS(ex, points)
+	if err != nil {
+		return nil, err
+	}
+
+	if t.goLinks == nil {
+		t.goLinks = make(map[uint64][]link.Link)
+	}
+	key := t.nextGoKey
+	t.nextGoKey++
+	t.goLinks[key] = links
+	return func() { t.detachGoTLS(key) }, nil
 }
 
-// attachGoTLS places the Go crypto/tls probes in ex. The caller holds t.mu.
-func (t *BPFTracer) attachGoTLS(ex *link.Executable, points *GoTLSProbePoints) error {
+// detachGoTLS removes the probes of one Go program. It does nothing if they
+// are gone already, as they are once the tracer has been closed.
+func (t *BPFTracer) detachGoTLS(key uint64) {
+	t.mu.Lock()
+	links := t.goLinks[key]
+	delete(t.goLinks, key)
+	t.mu.Unlock()
+
+	// Not under the lock: the kernel can take a while over each one.
+	for _, l := range links {
+		l.Close()
+	}
+}
+
+// attachGoTLS places the Go crypto/tls probes in ex and returns them. The
+// caller holds t.mu.
+func (t *BPFTracer) attachGoTLS(ex *link.Executable, points *GoTLSProbePoints) ([]link.Link, error) {
 	probes := []struct {
 		program string
 		symbol  string // names the probe; Address is what places it
@@ -419,12 +457,11 @@ func (t *BPFTracer) attachGoTLS(ex *link.Executable, points *GoTLSProbePoints) e
 		for _, l := range attached {
 			l.Close()
 		}
-		return err
+		return nil, err
 	}
 
-	t.links = append(t.links, attached...)
 	t.attachTime = time.Now()
-	return nil
+	return attached, nil
 }
 
 // DetachAll detaches all probes.
@@ -432,11 +469,22 @@ func (t *BPFTracer) DetachAll() error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
+	t.closeLinks()
+	return nil
+}
+
+// closeLinks removes every probe. The caller holds t.mu.
+func (t *BPFTracer) closeLinks() {
 	for _, l := range t.links {
 		l.Close()
 	}
-	t.links = make([]link.Link, 0)
-	return nil
+	t.links = nil
+	for _, links := range t.goLinks {
+		for _, l := range links {
+			l.Close()
+		}
+	}
+	t.goLinks = nil
 }
 
 // Start begins reading events from the perf buffer.
@@ -683,12 +731,16 @@ func (t *BPFTracer) Stats() ProbeStats {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
 
+	activeProbes := len(t.links)
+	for _, links := range t.goLinks {
+		activeProbes += len(links)
+	}
 	return ProbeStats{
 		EventsReceived: t.eventsRecv,
 		EventsDropped:  t.eventsDrop,
 		AttachTime:     t.attachTime,
 		LastEventTime:  t.lastEventTime,
-		ActiveProbes:   len(t.links),
+		ActiveProbes:   activeProbes,
 	}
 }
 

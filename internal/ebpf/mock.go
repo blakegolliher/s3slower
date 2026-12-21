@@ -102,21 +102,34 @@ func (m *MockTracer) AttachUprobes(libraryPath string, mode ProbeMode) error {
 	return nil
 }
 
-// AttachGoTLSUprobes attaches mock Go TLS uprobes.
-func (m *MockTracer) AttachGoTLSUprobes(binaryPath string, points *GoTLSProbePoints) error {
+// AttachGoTLSUprobes attaches mock Go TLS uprobes. The function it returns
+// removes them.
+func (m *MockTracer) AttachGoTLSUprobes(binaryPath string, points *GoTLSProbePoints) (func(), error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
 	if !m.loaded {
-		return errors.New("tracer not loaded")
+		return nil, errors.New("tracer not loaded")
 	}
 	if m.uprobeErr != nil {
-		return m.uprobeErr
+		return nil, m.uprobeErr
 	}
 
-	m.probes = append(m.probes, "crypto/tls.(*Conn).Write", "crypto/tls.(*Conn).Read")
+	names := []string{goTLSWrite, goTLSRead}
+	m.probes = append(m.probes, names...)
 	m.attachTime = time.Now()
-	return nil
+	return func() {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		for _, name := range names {
+			for i, probe := range m.probes {
+				if probe == name {
+					m.probes = append(m.probes[:i], m.probes[i+1:]...)
+					break
+				}
+			}
+		}
+	}, nil
 }
 
 // WatchExec is a no-op in mock mode.
