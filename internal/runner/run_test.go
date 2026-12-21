@@ -228,3 +228,103 @@ func TestRunFailsWhenTracerCannotLoad(t *testing.T) {
 		assert.Contains(t, err.Error(), "operation not permitted")
 	})
 }
+
+// captureStderr returns what fn writes to standard error.
+func captureStderr(t *testing.T, fn func()) string {
+	t.Helper()
+	read, write, err := os.Pipe()
+	require.NoError(t, err)
+	saved := os.Stderr
+	os.Stderr = write
+	defer func() { os.Stderr = saved }()
+
+	done := make(chan string)
+	go func() {
+		var buf bytes.Buffer
+		_, _ = buf.ReadFrom(read)
+		done <- buf.String()
+	}()
+	fn()
+	require.NoError(t, write.Close())
+	return <-done
+}
+
+func TestRunPassesEventBufferSizeToTracer(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.EnableLogging = false
+	cfg.EventBufferKB = 512
+	r, err := New(cfg)
+	require.NoError(t, err)
+	defer r.Close()
+
+	var got ebpf.PipelineConfig
+	r.newPipeline = func(cfg ebpf.PipelineConfig) (*ebpf.Pipeline, error) {
+		got = cfg
+		return nil, errors.New("stop here")
+	}
+	require.Error(t, r.Run(context.Background()))
+	assert.Equal(t, 512, got.EventBufferKB)
+}
+
+// A size the kernel cannot be given has to stop s3slower at start-up, with
+// the limits spelled out, rather than surface later as a failed load.
+func TestNewRejectsEventBufferOutOfRange(t *testing.T) {
+	for _, kb := range []int{-64, 1, ebpf.MinEventBufferKB - 1, ebpf.MaxEventBufferKB + 1, 262144} {
+		cfg := DefaultConfig()
+		cfg.EnableLogging = false
+		cfg.EventBufferKB = kb
+		_, err := New(cfg)
+		require.Error(t, err, "%d KiB", kb)
+		assert.Contains(t, err.Error(), fmt.Sprintf("%d to %d", ebpf.MinEventBufferKB, ebpf.MaxEventBufferKB))
+	}
+}
+
+// Someone watching the terminal has no other way to learn that requests are
+// missing, or which setting cures it. Once is enough: losses come in bursts.
+func TestLostEventsAreReportedOnceWithTheSettingToRaise(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.EnableLogging = false
+	cfg.EventBufferKB = 128
+	r, err := New(cfg)
+	require.NoError(t, err)
+	defer r.Close()
+
+	stderr := captureStderr(t, func() {
+		r.recordDrop("channel_full", 5) // a different cause: a bigger buffer would not help
+		r.recordDrop("perf_lost", 0)
+	})
+	assert.Empty(t, stderr)
+
+	stderr = captureStderr(t, func() {
+		r.recordDrop("perf_lost", 3)
+		r.recordDrop("perf_lost", 40)
+	})
+	assert.Equal(t, 1, strings.Count(stderr, "warning:"), stderr)
+	assert.Contains(t, stderr, "128 KiB per CPU")
+	assert.Contains(t, stderr, "--event-buffer-kb")
+	assert.Contains(t, stderr, "event_buffer_kb")
+
+	t.Run("names the default when none was set", func(t *testing.T) {
+		r := &Runner{}
+		stderr := captureStderr(t, func() { r.recordDrop("perf_lost", 1) })
+		assert.Contains(t, stderr, fmt.Sprintf("%d KiB per CPU", ebpf.DefaultEventBufferKB))
+	})
+}
+
+// The buffer is allocated when the tracer starts, so an edit to the file
+// cannot take effect; the operator is told to restart instead of left to
+// wonder why nothing changed.
+func TestReloadSaysEventBufferNeedsRestart(t *testing.T) {
+	fileCfg := config.DefaultConfig()
+	r := &Runner{lastAppCfg: fileCfg}
+
+	edited := *fileCfg
+	edited.EventBufferKB = 1024
+	stderr := captureStderr(t, func() { r.handleAppConfigChange(&edited) })
+	assert.Contains(t, stderr, "event_buffer_kb")
+	assert.Contains(t, stderr, "restart")
+
+	again := edited
+	stderr = captureStderr(t, func() { r.handleAppConfigChange(&again) })
+	assert.NotContains(t, stderr, "event_buffer_kb", "no change, nothing to say")
+}

@@ -63,20 +63,21 @@ func newVersionCommand(version, commit, buildDate string) *cobra.Command {
 
 func newRunCommand() *cobra.Command {
 	var (
-		configFile   string
-		targetsFile  string
-		prometheus   bool
-		port         int
-		host         string
-		minLatency   uint64
-		mode         string
-		libraryPath  string
-		watchProcs   []string
-		logDir       string
-		logMaxSizeMB int
-		noLog        bool
-		debug        bool
-		outputFormat string
+		configFile    string
+		targetsFile   string
+		prometheus    bool
+		port          int
+		host          string
+		minLatency    uint64
+		eventBufferKB int
+		mode          string
+		libraryPath   string
+		watchProcs    []string
+		logDir        string
+		logMaxSizeMB  int
+		noLog         bool
+		debug         bool
+		outputFormat  string
 	)
 
 	cmd := &cobra.Command{
@@ -110,6 +111,7 @@ to enable metrics collection.`,
 				if appCfg.PID > 0 {
 					cfg.TargetPID = uint32(appCfg.PID)
 				}
+				cfg.EventBufferKB = appCfg.EventBufferKB
 				cfg.Debug = appCfg.Debug
 
 				// Prometheus settings from config
@@ -168,6 +170,9 @@ to enable metrics collection.`,
 			if cmd.Flags().Changed("min-latency") {
 				cfg.MinLatencyMs = minLatency
 			}
+			if cmd.Flags().Changed("event-buffer-kb") {
+				cfg.EventBufferKB = eventBufferKB
+			}
 			if cmd.Flags().Changed("prometheus") {
 				cfg.EnablePrometheus = prometheus
 			}
@@ -219,6 +224,9 @@ to enable metrics collection.`,
 	cmd.Flags().IntVarP(&port, "port", "p", 9000, "Prometheus exporter port")
 	cmd.Flags().StringVar(&host, "host", "::", "Prometheus exporter host")
 	cmd.Flags().Uint64Var(&minLatency, "min-latency", 0, "Minimum latency in ms to report")
+	cmd.Flags().IntVar(&eventBufferKB, "event-buffer-kb", ebpf.DefaultEventBufferKB,
+		fmt.Sprintf("Kernel event buffer in KiB per CPU (%d-%d, rounded up to a power of two); "+
+			"raise it if events are being lost", ebpf.MinEventBufferKB, ebpf.MaxEventBufferKB))
 	cmd.Flags().StringVar(&mode, "mode", "auto", "Probe mode: auto, http, openssl, gnutls, nss, s2n, gotls")
 	cmd.Flags().StringVar(&libraryPath, "library", "", "Path to TLS library or Go binary (for gotls/openssl/gnutls/nss/s2n modes)")
 	cmd.Flags().StringSliceVar(&watchProcs, "watch", nil, "Process names to watch (e.g., mc,warp)")

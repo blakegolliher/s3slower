@@ -62,8 +62,12 @@ type PipelineConfig struct {
 	TargetPID    uint32
 	MinLatencyMs uint64
 	LibraryPath  string
-	BufferSize   int
-	Debug        bool
+	// BufferSize is how many parsed events may wait for the consumer.
+	BufferSize int
+	// EventBufferKB is the size in KiB of each CPU's kernel event ring;
+	// zero selects DefaultEventBufferKB. See EventBufferBytes.
+	EventBufferKB int
+	Debug         bool
 }
 
 const defaultBufferSize = 100
@@ -71,7 +75,7 @@ const defaultBufferSize = 100
 // NewPipeline creates a new event processing pipeline backed by the real
 // eBPF tracer and library finder.
 func NewPipeline(config PipelineConfig) (*Pipeline, error) {
-	tracer, err := NewBPFTracer()
+	tracer, err := NewBPFTracer(config.EventBufferKB)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create tracer: %w", err)
 	}

@@ -38,6 +38,9 @@ type BPFTracer struct {
 	running  bool
 	stopCh   chan struct{}
 
+	// eventBufferBytes is the size of each CPU's event ring.
+	eventBufferBytes int
+
 	attachTime    time.Time
 	eventsRecv    uint64
 	eventsDrop    uint64
@@ -45,15 +48,22 @@ type BPFTracer struct {
 }
 
 // NewBPFTracer creates a new BPF tracer from embedded BPF program.
-func NewBPFTracer() (*BPFTracer, error) {
+// eventBufferKB sizes each CPU's event ring; zero selects the default.
+func NewBPFTracer(eventBufferKB int) (*BPFTracer, error) {
+	eventBufferBytes, err := EventBufferBytes(eventBufferKB)
+	if err != nil {
+		return nil, err
+	}
+
 	// Remove memlock limit for BPF
 	if err := rlimit.RemoveMemlock(); err != nil {
 		return nil, fmt.Errorf("failed to remove memlock limit: %w", err)
 	}
 
 	return &BPFTracer{
-		links:  make([]link.Link, 0),
-		stopCh: make(chan struct{}),
+		links:            make([]link.Link, 0),
+		stopCh:           make(chan struct{}),
+		eventBufferBytes: eventBufferBytes,
 	}, nil
 }
 
@@ -364,11 +374,11 @@ func (t *BPFTracer) Start(callback EventCallback) error {
 		return errors.New("events map not found")
 	}
 
-	// Create perf reader
-	reader, err := perf.NewReader(eventsMap, os.Getpagesize()*16)
+	// One ring of this size is allocated for every CPU.
+	reader, err := perf.NewReader(eventsMap, t.eventBufferBytes)
 	if err != nil {
 		t.mu.Unlock()
-		return fmt.Errorf("failed to create perf reader: %w", err)
+		return fmt.Errorf("failed to create the event buffer (%d KiB per CPU): %w", t.eventBufferBytes/1024, err)
 	}
 
 	stopCh := make(chan struct{})

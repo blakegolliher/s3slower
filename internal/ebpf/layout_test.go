@@ -3,6 +3,7 @@ package ebpf
 import (
 	"bytes"
 	"encoding/binary"
+	"os"
 	"testing"
 	"unsafe"
 
@@ -83,4 +84,44 @@ func TestParseRawEventDecodesKernelSample(t *testing.T) {
 
 	_, err = parseRawEvent(buf.Bytes()[:buf.Len()-1])
 	assert.Error(t, err, "a truncated sample is rejected")
+}
+
+func TestEventBufferBytes(t *testing.T) {
+	page := os.Getpagesize()
+	for _, tt := range []struct {
+		kb   int
+		want int
+	}{
+		{0, DefaultEventBufferKB * 1024}, // not set
+		{64, 64 * 1024},
+		{256, 256 * 1024},
+		{100, 128 * 1024}, // the kernel takes powers of two only
+		{257, 512 * 1024},
+		{MinEventBufferKB, MinEventBufferKB * 1024},
+		{MaxEventBufferKB, MaxEventBufferKB * 1024},
+	} {
+		got, err := EventBufferBytes(tt.kb)
+		require.NoError(t, err, "%d KiB", tt.kb)
+		assert.Equal(t, tt.want, got, "%d KiB", tt.kb)
+		assert.Zero(t, got%page, "whole pages")
+		assert.Zero(t, (got/page)&(got/page-1), "a power of two number of pages")
+	}
+
+	// The default must itself be a size the kernel accepts as given, so
+	// that what the documentation says is what gets allocated.
+	def, err := EventBufferBytes(DefaultEventBufferKB)
+	require.NoError(t, err)
+	assert.Equal(t, DefaultEventBufferKB*1024, def)
+
+	for _, kb := range []int{-1, 1, MinEventBufferKB - 1, MaxEventBufferKB + 1, 1 << 30} {
+		_, err := EventBufferBytes(kb)
+		assert.Error(t, err, "%d KiB", kb)
+	}
+}
+
+// An out-of-range size must be refused before anything touches the kernel.
+func TestNewBPFTracerRejectsBadEventBuffer(t *testing.T) {
+	_, err := NewBPFTracer(MaxEventBufferKB + 1)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "event buffer")
 }

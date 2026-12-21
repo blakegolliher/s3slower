@@ -7,6 +7,7 @@ import (
 	"net"
 	"os"
 	"os/signal"
+	"runtime"
 	"strings"
 	"sync"
 	"syscall"
@@ -29,6 +30,10 @@ type Config struct {
 	TargetPID    uint32
 	MinLatencyMs uint64
 	LibraryPath  string
+
+	// EventBufferKB is the size in KiB of each CPU's kernel event buffer.
+	// Zero selects ebpf.DefaultEventBufferKB.
+	EventBufferKB int
 
 	// Output settings
 	EnableTerminal   bool
@@ -102,6 +107,9 @@ type Runner struct {
 	// can warn about changes to settings that only take effect at startup.
 	lastAppCfg *config.AppConfig
 
+	// lostWarning makes the hint about a full event buffer appear once.
+	lostWarning sync.Once
+
 	// optionalLabelKeys is the set of high-cardinality labels (bucket,
 	// endpoint) the operator has opted into via config.metrics.labels.
 	// Frozen at Runner creation because the Prometheus vectors are
@@ -125,6 +133,10 @@ type Runner struct {
 
 // New creates a new runner.
 func New(cfg Config) (*Runner, error) {
+	if _, err := ebpf.EventBufferBytes(cfg.EventBufferKB); err != nil {
+		return nil, err
+	}
+
 	hn, err := os.Hostname()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "warning: failed to read hostname: %v\n", err)
@@ -312,6 +324,9 @@ func (r *Runner) handleAppConfigChange(cfg *config.AppConfig) {
 		if prev.Screen != cfg.Screen {
 			warnStatic("screen")
 		}
+		if prev.EventBufferKB != cfg.EventBufferKB {
+			warnStatic("event_buffer_kb")
+		}
 		if prev.PID != cfg.PID {
 			warnStatic("pid")
 		}
@@ -367,12 +382,13 @@ func (r *Runner) Run(ctx context.Context) error {
 
 	// Create pipeline configuration
 	pipelineCfg := ebpf.PipelineConfig{
-		Mode:         mode,
-		TargetPID:    r.config.TargetPID,
-		MinLatencyMs: r.config.MinLatencyMs,
-		LibraryPath:  r.config.LibraryPath,
-		BufferSize:   1000,
-		Debug:        r.config.Debug,
+		Mode:          mode,
+		TargetPID:     r.config.TargetPID,
+		MinLatencyMs:  r.config.MinLatencyMs,
+		LibraryPath:   r.config.LibraryPath,
+		BufferSize:    1000,
+		EventBufferKB: r.config.EventBufferKB,
+		Debug:         r.config.Debug,
 	}
 
 	// Without the tracer there is nothing to show, so failing to load it is
@@ -381,11 +397,13 @@ func (r *Runner) Run(ctx context.Context) error {
 	if err != nil {
 		return tracerUnavailable(err)
 	}
-	if r.metrics != nil {
-		pipeline.SetDropCallback(r.metrics.RecordDrop)
-	}
+	pipeline.SetDropCallback(r.recordDrop)
 	r.debugf("Pipeline created with mode=%s targetPID=%d minLatencyMs=%d",
 		mode, r.config.TargetPID, r.config.MinLatencyMs)
+	if perCPU, err := ebpf.EventBufferBytes(r.config.EventBufferKB); err == nil {
+		r.debugf("Event buffer: %d KiB per CPU, %d KiB for %d CPUs",
+			perCPU/1024, perCPU/1024*runtime.NumCPU(), runtime.NumCPU())
+	}
 
 	// Start the pipeline
 	if err := pipeline.Start(); err != nil {
@@ -680,6 +698,29 @@ func (r *Runner) isLocalEndpoint(endpoint string) bool {
 	r.localAddrsMu.RLock()
 	defer r.localAddrsMu.RUnlock()
 	return r.localAddrs[host]
+}
+
+// recordDrop is told about every event that was lost before it could be
+// reported. It counts them for Prometheus and, the first time the kernel
+// event buffer overflows, says which setting to raise: without that, someone
+// watching the terminal has no way to know requests are missing.
+func (r *Runner) recordDrop(reason string, count uint64) {
+	if r.metrics != nil {
+		r.metrics.RecordDrop(reason, count)
+	}
+	if reason != metrics.DropReasonPerfLost || count == 0 {
+		return
+	}
+	r.lostWarning.Do(func() {
+		size := r.config.EventBufferKB
+		if size == 0 {
+			size = ebpf.DefaultEventBufferKB
+		}
+		fmt.Fprintf(os.Stderr, "warning: some requests are not being reported: the kernel event buffer "+
+			"(%d KiB per CPU) filled up faster than it was read. Raise --event-buffer-kb or event_buffer_kb "+
+			"and restart. This is shown once; %s counts every lost event.\n",
+			size, "s3slower_events_dropped_total")
+	})
 }
 
 // debugf prints a debug message if debug mode is enabled.

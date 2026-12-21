@@ -143,13 +143,16 @@ func CollectExtraLabelKeys(targets []TargetConfig) []string {
 
 // AppConfig represents the main application configuration.
 type AppConfig struct {
-	MinLatencyMs int              `yaml:"min_latency_ms"`
-	PID          int              `yaml:"pid,omitempty"`
-	Debug        bool             `yaml:"debug"`
-	Prometheus   PrometheusConfig `yaml:"prometheus"`
-	Metrics      MetricsConfig    `yaml:"metrics"`
-	File         FileConfig       `yaml:"file"`
-	Screen       ScreenConfig     `yaml:"screen"`
+	MinLatencyMs int  `yaml:"min_latency_ms"`
+	PID          int  `yaml:"pid,omitempty"`
+	Debug        bool `yaml:"debug"`
+	// EventBufferKB is the size in KiB of each CPU's kernel event buffer.
+	// Zero, or leaving it out, keeps the built-in default.
+	EventBufferKB int              `yaml:"event_buffer_kb,omitempty"`
+	Prometheus    PrometheusConfig `yaml:"prometheus"`
+	Metrics       MetricsConfig    `yaml:"metrics"`
+	File          FileConfig       `yaml:"file"`
+	Screen        ScreenConfig     `yaml:"screen"`
 }
 
 // PrometheusConfig holds Prometheus exporter settings.

@@ -42,6 +42,7 @@ Edit `/etc/s3slower/s3slower.yaml`. `min_latency_ms` and `debug` are hot-reloade
 
 ```yaml
 min_latency_ms: 0             # Only capture requests slower than this
+event_buffer_kb: 512          # Kernel event buffer per CPU, in KiB (see below)
 prometheus:
   prom_exporter_host: "::"    # Listen on all interfaces
   prom_exporter_port: 9000
@@ -50,6 +51,25 @@ file:
   max_backups: 5
   max_size_mb: 100
 ```
+
+### Event buffer
+
+The kernel passes each request to S3Slower through a buffer, one per CPU. If a burst of requests fills a buffer before S3Slower reads it, the requests that do not fit are not reported. S3Slower prints a warning the first time that happens, and `s3slower_events_dropped_total{reason="perf_lost"}` counts every one.
+
+`event_buffer_kb` (or `--event-buffer-kb`) sets the size of each buffer: 16 to 16384 KiB, rounded up to a power of two. The default, 512, holds about 280 requests per CPU.
+
+- **Raise it** (1024, 2048) if you see the warning. Hosts with few CPUs that are busy with the workload itself are the ones that need it.
+- **Lower it** (128, 256) on hosts with many CPUs and little memory to spare.
+
+The memory is taken at startup and cannot be swapped out: the size times the number of CPUs.
+
+| CPUs | 128 KiB | 512 KiB (default) | 1024 KiB |
+|------|---------|-------------------|----------|
+| 4    | 0.5 MiB | 2 MiB  | 4 MiB   |
+| 32   | 4 MiB   | 16 MiB | 32 MiB  |
+| 128  | 16 MiB  | 64 MiB | 128 MiB |
+
+If requests are still lost at a large size, S3Slower is not getting enough CPU to keep up with the request rate, and a bigger buffer only delays the loss. Set `min_latency_ms` so that only slow requests are captured: that filter runs in the kernel, so the fast ones never reach the buffer.
 
 ## Prometheus Metrics
 
@@ -110,6 +130,7 @@ Output formats: `--output table` (default), `simple`, `json`.
 | `--prometheus` | Enable Prometheus exporter | false |
 | `-p, --port` | Prometheus port | 9000 |
 | `--min-latency` | Min latency (ms) to report | 0 |
+| `--event-buffer-kb` | Kernel event buffer per CPU, in KiB; raise it if events are lost | 512 |
 | `--watch` | Comma-separated process names to watch | - |
 | `--mode` | Probe mode: auto, http, openssl, gnutls, nss, s2n, gotls | auto |
 | `--output` | Output format: table, simple, json | table |

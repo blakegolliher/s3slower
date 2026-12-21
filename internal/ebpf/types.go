@@ -2,6 +2,8 @@
 package ebpf
 
 import (
+	"fmt"
+	"os"
 	"time"
 )
 
@@ -96,6 +98,41 @@ type ProbeStats struct {
 	AttachTime     time.Time
 	LastEventTime  time.Time
 	ActiveProbes   int
+}
+
+// The kernel hands events to s3slower through one ring buffer per CPU. A
+// probe that finds its CPU's ring full drops the event, so the ring has to
+// absorb whatever arrives while the reader is not running: a burst of
+// requests, or a moment when the traced workload has every CPU. The memory
+// is allocated up front and is not swappable: the size times the number of
+// CPUs.
+const (
+	// DefaultEventBufferKB is the size of each CPU's ring in KiB. An event
+	// is about 1.8 KiB, so this holds some 280 of them.
+	DefaultEventBufferKB = 512
+	// MinEventBufferKB still holds a handful of events.
+	MinEventBufferKB = 16
+	// MaxEventBufferKB is far more than a burst needs; larger values are
+	// taken to be mistakes, such as a size given in bytes.
+	MaxEventBufferKB = 16 * 1024
+)
+
+// EventBufferBytes returns the size in bytes of each CPU's ring for a
+// setting in KiB. Zero selects the default. The kernel only takes a power of
+// two number of pages, so other sizes are rounded up to the next one.
+func EventBufferBytes(kb int) (int, error) {
+	if kb == 0 {
+		kb = DefaultEventBufferKB
+	}
+	if kb < MinEventBufferKB || kb > MaxEventBufferKB {
+		return 0, fmt.Errorf("event buffer of %d KiB per CPU is outside the supported range of %d to %d",
+			kb, MinEventBufferKB, MaxEventBufferKB)
+	}
+	size := os.Getpagesize()
+	for size < kb*1024 {
+		size *= 2
+	}
+	return size, nil
 }
 
 // Tracer manages eBPF program loading and event collection.
