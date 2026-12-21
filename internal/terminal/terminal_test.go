@@ -3,6 +3,7 @@ package terminal
 
 import (
 	"bytes"
+	"os"
 	"testing"
 	"time"
 
@@ -14,18 +15,10 @@ import (
 
 // TestNewWriter tests the NewWriter function.
 func TestNewWriter(t *testing.T) {
-	t.Run("creates_with_defaults", func(t *testing.T) {
-		w := NewWriter(nil, OutputModeTable, 0)
+	t.Run("defaults_to_stdout", func(t *testing.T) {
+		w := NewWriter(nil, OutputModeTable)
 
-		assert.NotNil(t, w)
-		assert.Equal(t, 50, w.maxURLLen)
-	})
-
-	t.Run("respects_custom_max_url_len", func(t *testing.T) {
-		var buf bytes.Buffer
-		w := NewWriter(&buf, OutputModeTable, 100)
-
-		assert.Equal(t, 100, w.maxURLLen)
+		assert.Equal(t, os.Stdout, w.out)
 	})
 }
 
@@ -33,7 +26,7 @@ func TestNewWriter(t *testing.T) {
 func TestWriteHeader(t *testing.T) {
 	t.Run("table_mode_writes_header", func(t *testing.T) {
 		var buf bytes.Buffer
-		w := NewWriter(&buf, OutputModeTable, 50)
+		w := NewWriter(&buf, OutputModeTable)
 
 		w.WriteHeader()
 
@@ -49,7 +42,7 @@ func TestWriteHeader(t *testing.T) {
 
 	t.Run("header_only_written_once", func(t *testing.T) {
 		var buf bytes.Buffer
-		w := NewWriter(&buf, OutputModeTable, 50)
+		w := NewWriter(&buf, OutputModeTable)
 
 		w.WriteHeader()
 		firstLen := buf.Len()
@@ -62,7 +55,7 @@ func TestWriteHeader(t *testing.T) {
 
 	t.Run("simple_mode_no_header", func(t *testing.T) {
 		var buf bytes.Buffer
-		w := NewWriter(&buf, OutputModeSimple, 50)
+		w := NewWriter(&buf, OutputModeSimple)
 
 		w.WriteHeader()
 
@@ -89,7 +82,7 @@ func TestWriteEvent(t *testing.T) {
 
 	t.Run("table_mode", func(t *testing.T) {
 		var buf bytes.Buffer
-		w := NewWriter(&buf, OutputModeTable, 50)
+		w := NewWriter(&buf, OutputModeTable)
 
 		e := makeTestEvent()
 		e.Path = "/mybucket/data/mykey.json"
@@ -107,7 +100,7 @@ func TestWriteEvent(t *testing.T) {
 
 	t.Run("simple_mode", func(t *testing.T) {
 		var buf bytes.Buffer
-		w := NewWriter(&buf, OutputModeSimple, 50)
+		w := NewWriter(&buf, OutputModeSimple)
 
 		e := makeTestEvent()
 		e.Path = "/mybucket/mykey"
@@ -122,7 +115,7 @@ func TestWriteEvent(t *testing.T) {
 
 	t.Run("json_mode", func(t *testing.T) {
 		var buf bytes.Buffer
-		w := NewWriter(&buf, OutputModeJSON, 50)
+		w := NewWriter(&buf, OutputModeJSON)
 
 		e := makeTestEvent()
 		e.Path = "/mybucket/mykey"

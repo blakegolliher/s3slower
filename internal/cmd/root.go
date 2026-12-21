@@ -37,6 +37,8 @@ Examples:
   # Filter by minimum latency
   s3slower run --min-latency 100`,
 		Version: version,
+		// main prints the error; without this cobra prints it a second time.
+		SilenceErrors: true,
 	}
 
 	// Add subcommands
@@ -88,6 +90,10 @@ Use --prometheus to also start the Prometheus metrics exporter.
 When running as a systemd service, the --prometheus flag should be used
 to enable metrics collection.`,
 		RunE: func(cmd *cobra.Command, args []string) error {
+			// The flags parsed, so a failure from here on is not a usage
+			// mistake and the flag list would only bury the message.
+			cmd.SilenceUsage = true
+
 			cfg := runner.DefaultConfig()
 
 			// Load config file if provided
@@ -117,7 +123,6 @@ to enable metrics collection.`,
 
 				// Apply screen settings from config file
 				cfg.TableFormat = appCfg.Screen.TableFormat
-				cfg.MaxURLLength = appCfg.Screen.MaxURLLength
 
 				// Apply file driver settings from config file.
 				// samples_path encodes both the directory and the log file
@@ -246,6 +251,7 @@ The tracer will automatically detect the TLS library used.`,
 			if pid <= 0 {
 				return fmt.Errorf("--pid is required and must be a positive process ID")
 			}
+			cmd.SilenceUsage = true
 
 			cfg := runner.DefaultConfig()
 			if _, ok := ebpf.ParseProbeMode(mode); !ok {

@@ -24,8 +24,10 @@ type ConfigWatcher struct {
 	onAppConfigChange func(*AppConfig)
 	onTargetsChange   func([]TargetConfig)
 
-	stopCh chan struct{}
-	doneCh chan struct{}
+	startOnce sync.Once
+	stopOnce  sync.Once
+	stopCh    chan struct{}
+	doneCh    chan struct{}
 }
 
 // NewConfigWatcher creates a new config watcher.
@@ -78,16 +80,26 @@ func NewConfigWatcher(configPath, targetsPath string) (*ConfigWatcher, error) {
 	return cw, nil
 }
 
-// Start begins watching for file changes.
+// Start begins watching for file changes. Calling it again has no effect.
 func (cw *ConfigWatcher) Start() {
-	go cw.watch()
+	cw.startOnce.Do(func() { go cw.watch() })
 }
 
-// Stop stops the watcher.
+// Stop stops the watcher and waits for it to finish. It is safe to call more
+// than once, and on a watcher that was never started.
 func (cw *ConfigWatcher) Stop() {
-	close(cw.stopCh)
-	<-cw.doneCh
-	cw.watcher.Close()
+	cw.stopOnce.Do(func() {
+		// Claim startOnce so a watcher that never ran is not waited for
+		// (and cannot be started after it has been stopped).
+		started := true
+		cw.startOnce.Do(func() { started = false })
+
+		close(cw.stopCh)
+		if started {
+			<-cw.doneCh
+		}
+		cw.watcher.Close()
+	})
 }
 
 // AppConfig returns the current app configuration.

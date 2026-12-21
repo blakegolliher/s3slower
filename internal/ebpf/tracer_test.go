@@ -33,23 +33,17 @@ func TestProbeMode(t *testing.T) {
 func TestRawEvent(t *testing.T) {
 	t.Run("creates_event_with_fields", func(t *testing.T) {
 		event := RawEvent{
-			TimestampUs:     1000000,
-			LatencyUs:       5000,
-			PID:             12345,
-			TID:             12345,
-			FD:              3,
-			Comm:            [16]byte{'a', 'w', 's'},
-			ReqSize:         1024,
-			RespSize:        2048,
-			ActualRespBytes: 2048,
-			IsPartial:       0,
-			ClientType:      ClientAWSCLI,
+			LatencyUs:  5000,
+			PID:        12345,
+			TID:        12345,
+			Comm:       [16]byte{'a', 'w', 's'},
+			ReqSize:    1024,
+			RespSize:   2048,
+			ClientType: ClientAWSCLI,
 		}
 
-		assert.Equal(t, uint64(1000000), event.TimestampUs)
 		assert.Equal(t, uint64(5000), event.LatencyUs)
 		assert.Equal(t, uint32(12345), event.PID)
-		assert.Equal(t, uint32(3), event.FD)
 		assert.Equal(t, uint32(1024), event.ReqSize)
 		assert.Equal(t, uint32(2048), event.RespSize)
 		assert.Equal(t, uint8(ClientAWSCLI), event.ClientType)
@@ -65,12 +59,25 @@ func TestRawEvent(t *testing.T) {
 		assert.Equal(t, "python3", comm)
 	})
 
-	t.Run("data_field", func(t *testing.T) {
+	t.Run("request_and_response_are_bounded_by_their_lengths", func(t *testing.T) {
 		event := RawEvent{}
-		copy(event.Data[:], []byte("GET /bucket/key HTTP/1.1"))
+		// Bytes left in the capture buffers by an earlier, longer request
+		// must not be read as part of this one.
+		copy(event.Data[:], "GET /other-bucket/other-key HTTP/1.1\r\nHost: stale\r\n\r\n")
+		copy(event.RespData[:], "HTTP/1.1 500 Internal Server Error\r\n\r\n")
 
-		data := string(event.Data[:24])
-		assert.Equal(t, "GET /bucket/key HTTP/1.1", data)
+		event.SetRequest([]byte("GET /bucket/key HTTP/1.1"))
+		event.SetResponse([]byte("HTTP/1.1 200"))
+
+		assert.Equal(t, "GET /bucket/key HTTP/1.1", string(event.Request()))
+		assert.Equal(t, "HTTP/1.1 200", string(event.Response()))
+	})
+
+	t.Run("lengths_beyond_the_buffers_are_clamped", func(t *testing.T) {
+		event := RawEvent{ReqLen: 0xffff, RespLen: 0xffff}
+
+		assert.Len(t, event.Request(), len(event.Data))
+		assert.Len(t, event.Response(), len(event.RespData))
 	})
 }
 

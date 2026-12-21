@@ -25,22 +25,17 @@ const (
 type Writer struct {
 	out           io.Writer
 	mode          OutputMode
-	maxURLLen     int
 	headerPrinted bool
 }
 
 // NewWriter creates a new terminal writer.
-func NewWriter(out io.Writer, mode OutputMode, maxURLLen int) *Writer {
+func NewWriter(out io.Writer, mode OutputMode) *Writer {
 	if out == nil {
 		out = os.Stdout
 	}
-	if maxURLLen <= 0 {
-		maxURLLen = 50
-	}
 	return &Writer{
-		out:       out,
-		mode:      mode,
-		maxURLLen: maxURLLen,
+		out:  out,
+		mode: mode,
 	}
 }
 

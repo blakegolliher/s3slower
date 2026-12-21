@@ -2,10 +2,12 @@
 package ebpf
 
 import (
+	"os"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // TestPipelineConfig tests pipeline configuration.
@@ -172,13 +174,12 @@ func TestPipelineEvents(t *testing.T) {
 		rawEvent := &RawEvent{
 			PID:       12345,
 			TID:       12345,
-			FD:        3,
 			LatencyUs: 5000,
 			ReqSize:   1024,
 			RespSize:  2048,
 		}
 		copy(rawEvent.Comm[:], "aws")
-		copy(rawEvent.Data[:], "GET /bucket/key HTTP/1.1")
+		rawEvent.SetRequest([]byte("GET /bucket/key HTTP/1.1"))
 
 		mockTracer.InjectEvent(rawEvent)
 
@@ -220,24 +221,6 @@ func TestPipelineStats(t *testing.T) {
 
 // TestPipelineFilters tests dynamic filter updates.
 func TestPipelineFilters(t *testing.T) {
-	t.Run("updates_target_pid", func(t *testing.T) {
-		config := PipelineConfig{
-			Mode: ProbeModeHTTP,
-		}
-
-		pipeline, err := NewPipelineWithMock(config)
-		assert.NoError(t, err)
-
-		err = pipeline.Start()
-		assert.NoError(t, err)
-		defer pipeline.Stop()
-
-		pipeline.SetTargetPID(12345)
-
-		stats := pipeline.Stats()
-		assert.Equal(t, uint32(12345), stats.TargetPID)
-	})
-
 	t.Run("updates_min_latency", func(t *testing.T) {
 		config := PipelineConfig{
 			Mode: ProbeModeHTTP,
@@ -254,6 +237,8 @@ func TestPipelineFilters(t *testing.T) {
 
 		stats := pipeline.Stats()
 		assert.Equal(t, uint64(200000), stats.MinLatencyUs) // 200ms = 200000us
+		// The filter is applied by the tracer, so it has to hear about it.
+		assert.Equal(t, uint64(200000), pipeline.tracer.(*MockTracer).MinLatency())
 	})
 }
 
@@ -330,10 +315,79 @@ func BenchmarkPipelineEvent(b *testing.B) {
 		PID:       12345,
 		LatencyUs: 5000,
 	}
-	copy(rawEvent.Data[:], "GET /bucket/key HTTP/1.1")
+	rawEvent.SetRequest([]byte("GET /bucket/key HTTP/1.1"))
 
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		mockTracer.InjectEvent(rawEvent)
+	}
+}
+
+// The capture buffers are reused, so whatever follows the reported lengths
+// belongs to an earlier request. None of it may reach the parsed event.
+func TestPipelineIgnoresBytesBeyondCapturedLengths(t *testing.T) {
+	pipeline, err := NewPipelineWithMock(PipelineConfig{Mode: ProbeModeHTTP, BufferSize: 10})
+	require.NoError(t, err)
+	require.NoError(t, pipeline.Start())
+	defer pipeline.Stop()
+
+	raw := &RawEvent{PID: 1, LatencyUs: 5000, RespSize: 12}
+	copy(raw.Data[:], "PUT /old-bucket/old-key HTTP/1.1\r\nHost: old.example.com\r\nContent-Length: 999999\r\nx-amz-date: 20260101T000000Z\r\n\r\n")
+	copy(raw.RespData[:], "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 12345\r\n\r\n")
+	raw.SetRequest([]byte("GET /bucket/key HTTP/1.1\r\nHost: s3.example.com\r\n\r\n"))
+	raw.SetResponse([]byte("HTTP/1.1 404"))
+
+	pipeline.tracer.(*MockTracer).InjectEvent(raw)
+
+	select {
+	case event := <-pipeline.Events():
+		assert.Equal(t, "GET", event.Method)
+		assert.Equal(t, "/bucket/key", event.Path)
+		assert.Equal(t, "bucket", event.Bucket)
+		assert.Equal(t, "s3.example.com", event.Endpoint)
+		assert.Equal(t, 404, event.StatusCode)
+		assert.True(t, event.IsError)
+		assert.Equal(t, uint32(12), event.ResponseSize, "Content-Length of the stale response must not be used")
+		assert.False(t, event.IsS3Traffic, "x-amz header of the stale request must not be seen")
+	case <-time.After(time.Second):
+		t.Fatal("expected event not received")
+	}
+}
+
+// execDuringStopTracer behaves like the real tracer at shutdown: Stop waits
+// for the exec watcher, whose callback takes the pipeline's lock.
+type execDuringStopTracer struct {
+	*MockTracer
+	onExec func(pid uint32)
+}
+
+func (t *execDuringStopTracer) WatchExec(callback func(pid uint32)) error {
+	t.onExec = callback
+	return nil
+}
+
+func (t *execDuringStopTracer) Stop() {
+	if t.onExec != nil {
+		t.onExec(uint32(os.Getpid()))
+	}
+	t.MockTracer.Stop()
+}
+
+func TestPipelineStopDoesNotDeadlockWithExecWatcher(t *testing.T) {
+	tracer := &execDuringStopTracer{MockTracer: NewMockTracer()}
+	pipeline := NewPipelineWithTracer(tracer, NewMockLibraryFinder(), PipelineConfig{Mode: ProbeModeAuto})
+	require.NoError(t, pipeline.Start())
+
+	done := make(chan struct{})
+	go func() {
+		pipeline.Stop()
+		pipeline.Stop() // a second Stop is a no-op
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Pipeline.Stop deadlocked against an exec event")
 	}
 }

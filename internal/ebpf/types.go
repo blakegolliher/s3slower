@@ -36,22 +36,44 @@ func ParseProbeMode(s string) (ProbeMode, bool) {
 	return ProbeModeAuto, false
 }
 
-// RawEvent represents a raw event from the BPF perf buffer.
+// RawEvent is one request/response pair as the BPF program reports it. Its
+// layout mirrors struct event_t in bpf/s3slower.c; TestRawEventMatchesBPFLayout
+// fails if the two drift apart.
 type RawEvent struct {
-	TimestampUs     uint64
-	LatencyUs       uint64
-	PID             uint32
-	TID             uint32
-	FD              uint32
-	Comm            [16]byte
-	ReqSize         uint32
-	RespSize        uint32
-	ActualRespBytes uint32
-	IsPartial       uint8
-	ClientType      uint8
-	_               [2]byte // padding
-	Data            [1024]byte
-	RespData        [768]byte
+	LatencyUs  uint64
+	PID        uint32
+	TID        uint32
+	ReqSize    uint32 // bytes in the write that started the request
+	RespSize   uint32 // bytes returned by the read that completed the status line
+	ReqLen     uint16 // valid bytes in Data
+	RespLen    uint16 // valid bytes in RespData
+	ClientType uint8
+	_          [3]byte
+	Comm       [16]byte
+	Data       [1024]byte
+	RespData   [768]byte
+}
+
+// Request returns the captured head of the HTTP request.
+func (e *RawEvent) Request() []byte {
+	return e.Data[:min(int(e.ReqLen), len(e.Data))]
+}
+
+// Response returns the captured head of the HTTP response.
+func (e *RawEvent) Response() []byte {
+	return e.RespData[:min(int(e.RespLen), len(e.RespData))]
+}
+
+// SetRequest stores b as the captured request head, truncating it to the
+// capture size. Used to build events by hand (tests, the mock tracer).
+func (e *RawEvent) SetRequest(b []byte) {
+	e.ReqLen = uint16(copy(e.Data[:], b))
+}
+
+// SetResponse stores b as the captured response head, truncating it to the
+// capture size.
+func (e *RawEvent) SetResponse(b []byte) {
+	e.RespLen = uint16(copy(e.RespData[:], b))
 }
 
 // ClientType constants matching BPF program.
@@ -90,10 +112,9 @@ type Tracer interface {
 	// AttachUprobes attaches uprobes to a TLS library.
 	AttachUprobes(libraryPath string, mode ProbeMode) error
 
-	// AttachGoTLSUprobes attaches Go crypto/tls uprobes with pre-computed
-	// RET offsets for crypto/tls.(*Conn).Read. This avoids re-opening
-	// the ELF binary to find RET offsets.
-	AttachGoTLSUprobes(binaryPath string, readRetOffsets []uint64) error
+	// AttachGoTLSUprobes attaches the Go crypto/tls uprobes to a binary at
+	// the probe points analyzeGoTLSBinary found in it.
+	AttachGoTLSUprobes(binaryPath string, points *GoTLSProbePoints) error
 
 	// DetachAll detaches all probes.
 	DetachAll() error
@@ -138,7 +159,7 @@ type LibraryFinder interface {
 	// FindS2N returns the path to an s2n-tls library (AWS CRT _awscrt.abi3.so or libs2n.so).
 	FindS2N() (string, error)
 
-	// FindGoTLS returns paths to Go binaries that use crypto/tls.
+	// FindGoTLS returns paths to Go binaries that may use crypto/tls.
 	// Each Go binary needs its own uprobe attachment (not a shared library).
 	FindGoTLS() []string
 

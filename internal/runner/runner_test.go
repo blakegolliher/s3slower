@@ -126,7 +126,7 @@ func TestHandleEvent(t *testing.T) {
 		var buf bytes.Buffer
 		r := &Runner{
 			config:   DefaultConfig(),
-			terminal: terminal.NewWriter(&buf, terminal.OutputModeTable, 50),
+			terminal: terminal.NewWriter(&buf, terminal.OutputModeTable),
 		}
 
 		evt := &event.S3Event{
@@ -386,7 +386,7 @@ func BenchmarkHandleEvent(b *testing.B) {
 	var buf bytes.Buffer
 	r := &Runner{
 		config:   DefaultConfig(),
-		terminal: terminal.NewWriter(&buf, terminal.OutputModeTable, 50),
+		terminal: terminal.NewWriter(&buf, terminal.OutputModeTable),
 	}
 
 	evt := &event.S3Event{

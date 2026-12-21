@@ -177,8 +177,7 @@ type FileConfig struct {
 
 // ScreenConfig holds screen output settings.
 type ScreenConfig struct {
-	TableFormat  bool `yaml:"table_format"`
-	MaxURLLength int  `yaml:"max_url_length"`
+	TableFormat bool `yaml:"table_format"`
 }
 
 // LoadAppConfig loads application configuration from a YAML file.
@@ -215,8 +214,7 @@ func DefaultConfig() *AppConfig {
 			MaxSizeMB:   100,
 		},
 		Screen: ScreenConfig{
-			TableFormat:  true,
-			MaxURLLength: 50,
+			TableFormat: true,
 		},
 	}
 }

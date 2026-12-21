@@ -338,7 +338,6 @@ func TestParseBucketEndpoint_Unicode(t *testing.T) {
 	assert.Equal(t, "s3.amazonaws.com", endpoint)
 }
 
-
 // TestDetectS3Operation tests the DetectS3Operation function.
 func TestDetectS3Operation(t *testing.T) {
 	tests := []struct {

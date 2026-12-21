@@ -45,7 +45,7 @@ targets:
 	if err != nil {
 		t.Fatalf("Failed to create config watcher: %v", err)
 	}
-	cw.Start() // Must start before Stop() will work
+	cw.Start()
 	defer cw.Stop()
 
 	// Check initial config
@@ -339,4 +339,43 @@ func TestNewConfigWatcher_InvalidConfigPath(t *testing.T) {
 	if err == nil {
 		t.Error("Expected error for non-existent config file")
 	}
+}
+
+// Shutdown reaches Stop twice (once from Run, once from Close), and Close can
+// run on a watcher that was never started. Neither may panic or hang.
+func TestConfigWatcherStopIsIdempotent(t *testing.T) {
+	newWatcher := func(t *testing.T) *ConfigWatcher {
+		configPath := filepath.Join(t.TempDir(), "s3slower.yaml")
+		if err := os.WriteFile(configPath, []byte("min_latency_ms: 1\n"), 0644); err != nil {
+			t.Fatalf("Failed to write config file: %v", err)
+		}
+		cw, err := NewConfigWatcher(configPath, "")
+		if err != nil {
+			t.Fatalf("NewConfigWatcher: %v", err)
+		}
+		return cw
+	}
+	stopTwice := func(t *testing.T, cw *ConfigWatcher) {
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			cw.Stop()
+			cw.Stop()
+		}()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatal("Stop did not return")
+		}
+	}
+
+	t.Run("after_start", func(t *testing.T) {
+		cw := newWatcher(t)
+		cw.Start()
+		stopTwice(t, cw)
+	})
+
+	t.Run("never_started", func(t *testing.T) {
+		stopTwice(t, newWatcher(t))
+	})
 }

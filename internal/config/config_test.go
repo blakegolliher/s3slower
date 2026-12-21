@@ -355,7 +355,7 @@ prometheus:
   prom_exporter_port: 9090
 screen:
   table_format: false
-  max_url_length: 100
+  max_url_length: 100 # no longer a setting; files that still carry it must load
 `
 		require.NoError(t, os.WriteFile(configPath, []byte(content), 0644))
 
@@ -367,7 +367,6 @@ screen:
 		assert.Equal(t, "0.0.0.0", config.Prometheus.Host)
 		assert.Equal(t, 9090, config.Prometheus.Port)
 		assert.False(t, config.Screen.TableFormat)
-		assert.Equal(t, 100, config.Screen.MaxURLLength)
 	})
 }
 
@@ -381,5 +380,4 @@ func TestDefaultConfig(t *testing.T) {
 	assert.Equal(t, "::", config.Prometheus.Host)
 	assert.Equal(t, 9000, config.Prometheus.Port)
 	assert.True(t, config.Screen.TableFormat)
-	assert.Equal(t, 50, config.Screen.MaxURLLength)
 }

@@ -4,11 +4,11 @@ package ebpf
 import (
 	"debug/elf"
 	"errors"
-	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 )
 
@@ -100,16 +100,22 @@ func (f *DefaultLibraryFinder) FindAll() map[ProbeMode]string {
 	return result
 }
 
-// knownGoS3Binaries lists S3 client tools written in Go that use crypto/tls.
+// knownGoS3Binaries lists S3 client tools written in Go. Those installed are
+// probed when s3slower starts, so that a short run of one is traced from its
+// first request; any other Go program is picked up when it is started.
 var knownGoS3Binaries = []string{
 	"mc",
+	"mcli", // the MinIO client where "mc" is Midnight Commander
+	"rclone",
+	"s5cmd",
 	"warp",
 	"s3-benchmark",
 }
 
-// FindGoTLS returns paths to Go binaries that use crypto/tls.
-// Each Go binary needs its own uprobe attachment since Go statically links
-// crypto/tls (it's not a shared library).
+// FindGoTLS returns paths to Go binaries that may use crypto/tls: the known
+// S3 tools that are installed, and every Go program running now. Each needs
+// its own uprobes, since Go links crypto/tls statically; the caller works
+// out which of them actually use it (analyzeGoTLSBinary).
 func (f *DefaultLibraryFinder) FindGoTLS() []string {
 	var results []string
 	seen := make(map[string]bool)
@@ -120,19 +126,20 @@ func (f *DefaultLibraryFinder) FindGoTLS() []string {
 		if path == "" {
 			continue
 		}
-		if hasGoTLSSymbols(path) {
+		if isGoBinary(path) {
 			results = append(results, path)
 			seen[path] = true
 		}
 	}
 
-	// Scan /proc for running Go processes that use crypto/tls
+	// Scan /proc for running Go processes, other than this one
+	self := strconv.Itoa(os.Getpid())
 	entries, err := os.ReadDir("/proc")
 	if err != nil {
 		return results
 	}
 	for _, entry := range entries {
-		if !entry.IsDir() {
+		if !entry.IsDir() || entry.Name() == self {
 			continue
 		}
 		// Only look at numeric (PID) directories
@@ -147,127 +154,13 @@ func (f *DefaultLibraryFinder) FindGoTLS() []string {
 		if seen[resolved] {
 			continue
 		}
-		if hasGoTLSSymbols(resolved) {
+		if isGoBinary(resolved) {
 			results = append(results, resolved)
 			seen[resolved] = true
 		}
 	}
 
 	return results
-}
-
-// goTLSAnalysis holds the results of analyzing a Go binary for crypto/tls.
-type goTLSAnalysis struct {
-	isGo       bool
-	hasTLS     bool
-	retOffsets []uint64
-}
-
-// analyzeGoTLSBinary opens an ELF binary once and determines whether it
-// is a Go binary using crypto/tls, and if so, finds the RET instruction
-// offsets in crypto/tls.(*Conn).Read for uprobe-at-RET attachment.
-// This replaces the separate isGoBinary + hasGoTLSSymbols + findRetOffsets
-// calls, cutting discovery time from ~40ms (3 ELF opens + objdump fork)
-// to ~5ms (single ELF open + in-process decode).
-func analyzeGoTLSBinary(path string) (*goTLSAnalysis, error) {
-	f, err := elf.Open(path)
-	if err != nil {
-		return &goTLSAnalysis{}, nil
-	}
-	defer f.Close()
-
-	// Fast check: .gopclntab is present in all Go binaries.
-	if f.Section(".gopclntab") == nil {
-		return &goTLSAnalysis{}, nil
-	}
-
-	syms, err := f.Symbols()
-	if err != nil {
-		return &goTLSAnalysis{isGo: true}, nil
-	}
-
-	// Scan for crypto/tls symbols and record Read's address/size.
-	var hasWrite, hasRead bool
-	var readAddr, readSize uint64
-	for _, s := range syms {
-		switch s.Name {
-		case "crypto/tls.(*Conn).Write":
-			hasWrite = true
-		case "crypto/tls.(*Conn).Read":
-			hasRead = true
-			readAddr = s.Value
-			readSize = s.Size
-		}
-		if hasWrite && hasRead {
-			break
-		}
-	}
-
-	if !hasWrite || !hasRead {
-		return &goTLSAnalysis{isGo: true}, nil
-	}
-
-	// If size is 0, estimate from next symbol.
-	if readSize == 0 {
-		nextAddr := uint64(0)
-		for _, s := range syms {
-			if s.Value > readAddr && (nextAddr == 0 || s.Value < nextAddr) {
-				nextAddr = s.Value
-			}
-		}
-		if nextAddr > readAddr {
-			readSize = nextAddr - readAddr
-		} else {
-			return nil, fmt.Errorf("cannot determine size of crypto/tls.(*Conn).Read")
-		}
-	}
-
-	// Read just the function bytes from .text (not the whole section).
-	text := f.Section(".text")
-	if text == nil {
-		return nil, fmt.Errorf(".text section not found")
-	}
-	if readAddr < text.Addr {
-		return nil, fmt.Errorf("symbol address before .text start")
-	}
-	funcOffset := int64(readAddr - text.Addr)
-	code := make([]byte, readSize)
-	n, err := text.ReadAt(code, funcOffset)
-	if err != nil && n == 0 {
-		return nil, fmt.Errorf("failed to read function bytes: %w", err)
-	}
-	code = code[:n]
-
-	// Walk the instruction stream to find actual RET (0xC3) instructions.
-	var retOffsets []uint64
-	pos := 0
-	for pos < len(code) {
-		insnLen := x86InsnLen(code[pos:])
-		if insnLen == 0 {
-			break // unknown instruction, stop decoding
-		}
-		if code[pos] == 0xC3 {
-			retOffsets = append(retOffsets, uint64(pos))
-		}
-		pos += insnLen
-	}
-
-	if len(retOffsets) == 0 {
-		return nil, fmt.Errorf("no RET instructions found in crypto/tls.(*Conn).Read")
-	}
-
-	return &goTLSAnalysis{
-		isGo:       true,
-		hasTLS:     true,
-		retOffsets: retOffsets,
-	}, nil
-}
-
-// hasGoTLSSymbols checks whether an ELF binary contains Go crypto/tls
-// symbols (crypto/tls.(*Conn).Write and Read), indicating a Go program
-// that uses the built-in TLS package.
-func hasGoTLSSymbols(path string) bool {
-	return hasDefinedSymbols(path, false, "crypto/tls.(*Conn).Write", "crypto/tls.(*Conn).Read")
 }
 
 // hasDefinedSymbols reports whether the ELF file at path defines (Value != 0)

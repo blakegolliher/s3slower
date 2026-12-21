@@ -2,6 +2,7 @@
 package ebpf
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"sync"
@@ -21,7 +22,6 @@ type Pipeline struct {
 	tracer    Tracer
 	processor *event.EventProcessor
 	running   bool
-	stopCh    chan struct{}
 	debug     bool
 
 	onDrop DropCallback
@@ -33,11 +33,12 @@ type Pipeline struct {
 	libraryPath   string
 	libraryFinder LibraryFinder
 
-	// checkedGoTLS caches binary paths we've already inspected for
-	// Go crypto/tls symbols (true = has them, false = doesn't).
-	// attachedGoTLS tracks binaries with uprobes successfully attached.
-	checkedGoTLS  map[string]bool
-	attachedGoTLS map[string]bool
+	// goBinaries holds the paths of the executables already examined for
+	// Go crypto/tls, whatever the outcome, so each one is analysed, attached
+	// and reported once. It has its own lock because it is used both under
+	// mu (the scan in Start) and from the exec watcher's goroutine.
+	goMu       sync.Mutex
+	goBinaries map[string]bool
 }
 
 // SetDropCallback registers a callback invoked on every dropped event.
@@ -74,17 +75,18 @@ func NewPipeline(config PipelineConfig) (*Pipeline, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to create tracer: %w", err)
 	}
-	return newPipeline(tracer, NewLibraryFinder(), config), nil
+	return NewPipelineWithTracer(tracer, NewLibraryFinder(), config), nil
 }
 
-// NewPipelineWithMock returns a pipeline wired to the mock tracer / finder,
-// used for tests and as a fallback when the real BPF tracer cannot load
-// (e.g. running as non-root in development).
+// NewPipelineWithMock returns a pipeline wired to a mock tracer and finder.
+// It never touches the kernel; tests use it.
 func NewPipelineWithMock(config PipelineConfig) (*Pipeline, error) {
-	return newPipeline(NewMockTracer(), NewMockLibraryFinder(), config), nil
+	return NewPipelineWithTracer(NewMockTracer(), NewMockLibraryFinder(), config), nil
 }
 
-func newPipeline(tracer Tracer, finder LibraryFinder, config PipelineConfig) *Pipeline {
+// NewPipelineWithTracer returns a pipeline that uses the given tracer and
+// library finder, so a test can keep hold of its mock and inject events.
+func NewPipelineWithTracer(tracer Tracer, finder LibraryFinder, config PipelineConfig) *Pipeline {
 	bufferSize := config.BufferSize
 	if bufferSize <= 0 {
 		bufferSize = defaultBufferSize
@@ -98,7 +100,6 @@ func newPipeline(tracer Tracer, finder LibraryFinder, config PipelineConfig) *Pi
 		libraryPath:   config.LibraryPath,
 		libraryFinder: finder,
 		debug:         config.Debug,
-		stopCh:        make(chan struct{}),
 	}
 }
 
@@ -134,7 +135,6 @@ func (p *Pipeline) Start() error {
 	}
 
 	p.running = true
-	p.stopCh = make(chan struct{})
 
 	// In auto or gotls mode (without an explicit path), watch for new
 	// process starts so Go TLS binaries are discovered instantly.
@@ -232,11 +232,10 @@ func (p *Pipeline) handleEvent(raw *RawEvent) {
 	// Set latency
 	s3event.SetLatency(raw.LatencyUs)
 
-	// Parse HTTP data
-	s3event.ParseFromRaw(raw.Data[:])
-
-	// Parse response status code from response data
-	s3event.ParseStatusCode(raw.RespData[:])
+	// Parse only the bytes the kernel captured for this request and response;
+	// the rest of each buffer is not ours.
+	s3event.ParseFromRaw(raw.Request())
+	s3event.ParseStatusCode(raw.Response())
 
 	// Set client type
 	s3event.ClientType = clientTypeToString(raw.ClientType)
@@ -268,17 +267,18 @@ func clientTypeToString(ct uint8) string {
 	}
 }
 
-// Stop stops the pipeline.
+// Stop stops the pipeline. It is safe to call more than once.
 func (p *Pipeline) Stop() {
 	p.mu.Lock()
-	defer p.mu.Unlock()
-
 	if !p.running {
+		p.mu.Unlock()
 		return
 	}
-
-	close(p.stopCh)
 	p.running = false
+	// Do not hold the lock while waiting for the tracer's goroutines: their
+	// callbacks run pipeline code, and one that needed the lock would never
+	// finish.
+	p.mu.Unlock()
 
 	p.tracer.Stop()
 	p.tracer.DetachAll()
@@ -313,98 +313,57 @@ type PipelineStats struct {
 	Running      bool
 }
 
-// SetTargetPID updates the target PID filter.
-func (p *Pipeline) SetTargetPID(pid uint32) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-
-	p.targetPID = pid
-	p.tracer.SetTargetPID(pid)
-}
-
-// onExec is called by WatchExec for every newly exec'd process.
-// It checks if the binary is a Go program using crypto/tls and
-// attaches uprobes if so.
+// onExec is called by WatchExec for every newly exec'd process, so a Go
+// program started after s3slower is traced too.
 func (p *Pipeline) onExec(pid uint32) {
-	exePath := fmt.Sprintf("/proc/%d/exe", pid)
-	resolved, err := os.Readlink(exePath)
+	path, err := os.Readlink(fmt.Sprintf("/proc/%d/exe", pid))
 	if err != nil {
 		return // process may have already exited
 	}
-
-	p.mu.Lock()
-	// Fast path: we've already inspected this binary.
-	if p.checkedGoTLS != nil {
-		if _, ok := p.checkedGoTLS[resolved]; ok {
-			alreadyAttached := p.attachedGoTLS[resolved]
-			p.mu.Unlock()
-			if alreadyAttached {
-				return
-			}
-			// Previously analyzed but attach failed; fall through to retry.
-		} else {
-			p.mu.Unlock()
-		}
-	} else {
-		p.mu.Unlock()
-	}
-
-	// Single-pass analysis: open ELF once, check Go + TLS + find RET offsets.
-	analysis, err := analyzeGoTLSBinary(resolved)
-	if err != nil {
-		p.debugf("Go TLS analysis failed for %s: %v", resolved, err)
-		return
-	}
-
-	p.mu.Lock()
-	if p.checkedGoTLS == nil {
-		p.checkedGoTLS = make(map[string]bool)
-	}
-	p.checkedGoTLS[resolved] = analysis.hasTLS
-	p.mu.Unlock()
-
-	if !analysis.hasTLS {
-		return
-	}
-
-	p.debugf("Discovered Go TLS binary: %s (PID %d)", resolved, pid)
-	if err := p.tracer.AttachGoTLSUprobes(resolved, analysis.retOffsets); err != nil {
-		fmt.Fprintf(os.Stderr, "warning: failed to attach Go TLS uprobes to %s: %v\n", resolved, err)
-		return
-	}
-
-	p.mu.Lock()
-	if p.attachedGoTLS == nil {
-		p.attachedGoTLS = make(map[string]bool)
-	}
-	p.attachedGoTLS[resolved] = true
-	p.mu.Unlock()
+	p.traceGoBinary(path)
 }
 
-// scanGoTLS does an initial one-shot scan for Go TLS binaries that
-// are already running or installed at known paths.
+// scanGoTLS traces the Go programs that are already running or installed at
+// known paths when s3slower starts.
 func (p *Pipeline) scanGoTLS() {
-	for _, binPath := range p.libraryFinder.FindGoTLS() {
-		if p.attachedGoTLS[binPath] {
-			continue
-		}
-		analysis, err := analyzeGoTLSBinary(binPath)
-		if err != nil || !analysis.hasTLS {
-			continue
-		}
-		p.debugf("Found Go TLS binary: %s", binPath)
-		if err := p.tracer.AttachGoTLSUprobes(binPath, analysis.retOffsets); err != nil {
-			fmt.Fprintf(os.Stderr, "warning: failed to attach Go TLS uprobes to %s: %v\n", binPath, err)
-			continue
-		}
-		if p.attachedGoTLS == nil {
-			p.attachedGoTLS = make(map[string]bool)
-		}
-		p.attachedGoTLS[binPath] = true
+	for _, path := range p.libraryFinder.FindGoTLS() {
+		p.traceGoBinary(path)
 	}
 }
 
-// SetMinLatency updates the minimum latency filter.
+// traceGoBinary attaches the crypto/tls uprobes to the executable at path if
+// it is a Go program that uses crypto/tls. Each path is handled once.
+func (p *Pipeline) traceGoBinary(path string) {
+	p.goMu.Lock()
+	seen := p.goBinaries[path]
+	if p.goBinaries == nil {
+		p.goBinaries = make(map[string]bool)
+	}
+	p.goBinaries[path] = true
+	p.goMu.Unlock()
+	if seen {
+		return
+	}
+
+	points, err := analyzeGoTLSBinary(path)
+	if errors.Is(err, errNoGoTLS) {
+		return
+	}
+	// From here on the program does use crypto/tls, so not tracing it is a
+	// blind spot the operator should hear about, once.
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "warning: HTTPS requests from %s will not be traced: %v\n", path, err)
+		return
+	}
+	if err := p.tracer.AttachGoTLSUprobes(path, points); err != nil {
+		fmt.Fprintf(os.Stderr, "warning: HTTPS requests from %s will not be traced: %v\n", path, err)
+		return
+	}
+	p.debugf("Tracing Go crypto/tls in %s", path)
+}
+
+// SetMinLatency updates the minimum latency filter, including on a running
+// pipeline (config hot-reload).
 func (p *Pipeline) SetMinLatency(latencyMs uint64) {
 	p.mu.Lock()
 	defer p.mu.Unlock()

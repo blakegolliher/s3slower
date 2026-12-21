@@ -43,4 +43,3 @@ file:
 # Outputs statistics directly to the console (when running in foreground).
 screen:
   table_format: true    # Display statistics in a tabular format
-  max_url_length: 50    # Truncate URLs longer than this in table output

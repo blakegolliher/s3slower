@@ -14,42 +14,46 @@ import (
 )
 
 type bpfEventT struct {
-	_               structs.HostLayout
-	TimestampUs     uint64
-	LatencyUs       uint64
-	Pid             uint32
-	Tid             uint32
-	Fd              uint32
-	Comm            [16]int8
-	ReqSize         uint32
-	RespSize        uint32
-	ActualRespBytes uint32
-	IsPartial       uint8
-	ClientType      uint8
-	Pad             [2]uint8
-	Data            [1024]int8
-	RespData        [768]int8
-	_               [4]byte
+	_          structs.HostLayout
+	LatencyUs  uint64
+	Pid        uint32
+	Tid        uint32
+	ReqSize    uint32
+	RespSize   uint32
+	ReqLen     uint16
+	RespLen    uint16
+	ClientType uint8
+	Pad        [3]uint8
+	Comm       [16]int8
+	Data       [1024]int8
+	RespData   [768]int8
+}
+
+type bpfProbeKeyT struct {
+	_    structs.HostLayout
+	Id   uint64
+	Pid  uint32
+	Kind uint32
 }
 
 type bpfReadArgsT struct {
 	_            structs.HostLayout
 	BufPtr       uint64
 	ReadbytesPtr uint64
-	Fd           uint32
-	Source       uint8
-	Pad          [3]uint8
+	Conn         bpfProbeKeyT
 }
 
 type bpfReqInfoT struct {
 	_          structs.HostLayout
 	StartTime  uint64
 	ReqSize    uint32
-	Fd         uint32
+	DataLen    uint16
 	ClientType uint8
+	StatusHave uint8
+	StatusLine [12]int8
 	Comm       [16]int8
 	Data       [1024]int8
-	_          [7]byte
+	_          [4]byte
 }
 
 // loadBpf returns the embedded CollectionSpec for bpf.
