@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 2.2.0
 
 ### Added
 
@@ -23,6 +23,8 @@
 
 - A program that uses a copy of OpenSSL, GnuTLS or NSS other than the host's own (most container images, conda environments) is not traced over HTTPS. Only Go programs are found through their process.
 - A program on an overlay filesystem is identified by its inode number, size and modification time, without the device. Two different Go programs that agree on all three, on different filesystems under two overlays, would be taken for one and the second not traced.
+- Not tested with container storage other than overlay, nor on hosts with many containers. A container's storage stays in use for up to 60 seconds after it exits; a storage driver that cannot remove storage in use could fail to remove the container in that time.
+- `bpftool perf list` shows the probes of Go programs under `/proc/self/fd/N`, not under the program's path. `s3slower run --debug` names each program as its probes are attached and removed.
 
 ## 2.1.0
 
