@@ -37,8 +37,6 @@ Examples:
   # Filter by minimum latency
   s3slower run --min-latency 100`,
 		Version: version,
-		// main prints the error; without this cobra prints it a second time.
-		SilenceErrors: true,
 	}
 
 	// Add subcommands
@@ -63,21 +61,21 @@ func newVersionCommand(version, commit, buildDate string) *cobra.Command {
 
 func newRunCommand() *cobra.Command {
 	var (
-		configFile    string
-		targetsFile   string
-		prometheus    bool
-		port          int
-		host          string
-		minLatency    uint64
-		eventBufferKB int
-		mode          string
-		libraryPath   string
-		watchProcs    []string
-		logDir        string
-		logMaxSizeMB  int
-		noLog         bool
-		debug         bool
-		outputFormat  string
+		configFile   string
+		targetsFile  string
+		prometheus   bool
+		port         int
+		host         string
+		minLatency   uint64
+		mode         string
+		libraryPath  string
+		watchProcs   []string
+		logDir       string
+		logMaxSizeMB int
+		noLog        bool
+		debug        bool
+		outputFormat string
+		perfBufferKB int
 	)
 
 	cmd := &cobra.Command{
@@ -91,10 +89,6 @@ Use --prometheus to also start the Prometheus metrics exporter.
 When running as a systemd service, the --prometheus flag should be used
 to enable metrics collection.`,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			// The flags parsed, so a failure from here on is not a usage
-			// mistake and the flag list would only bury the message.
-			cmd.SilenceUsage = true
-
 			cfg := runner.DefaultConfig()
 
 			// Load config file if provided
@@ -111,7 +105,6 @@ to enable metrics collection.`,
 				if appCfg.PID > 0 {
 					cfg.TargetPID = uint32(appCfg.PID)
 				}
-				cfg.EventBufferKB = appCfg.EventBufferKB
 				cfg.Debug = appCfg.Debug
 
 				// Prometheus settings from config
@@ -125,6 +118,7 @@ to enable metrics collection.`,
 
 				// Apply screen settings from config file
 				cfg.TableFormat = appCfg.Screen.TableFormat
+				cfg.MaxURLLength = appCfg.Screen.MaxURLLength
 
 				// Apply file driver settings from config file.
 				// samples_path encodes both the directory and the log file
@@ -156,6 +150,11 @@ to enable metrics collection.`,
 
 			// Apply CLI flags (override config file)
 			if cmd.Flags().Changed("output") {
+				switch outputFormat {
+				case "table", "simple", "json", "top":
+				default:
+					return fmt.Errorf("invalid --output %q (valid: table, simple, json, top)", outputFormat)
+				}
 				cfg.OutputFormat = outputFormat
 			}
 			if cmd.Flags().Changed("mode") {
@@ -169,9 +168,6 @@ to enable metrics collection.`,
 			}
 			if cmd.Flags().Changed("min-latency") {
 				cfg.MinLatencyMs = minLatency
-			}
-			if cmd.Flags().Changed("event-buffer-kb") {
-				cfg.EventBufferKB = eventBufferKB
 			}
 			if cmd.Flags().Changed("prometheus") {
 				cfg.EnablePrometheus = prometheus
@@ -188,6 +184,7 @@ to enable metrics collection.`,
 			if cmd.Flags().Changed("debug") {
 				cfg.Debug = debug
 			}
+			cfg.PerfBufferKB = perfBufferKB
 
 			// Logging settings
 			if noLog {
@@ -224,17 +221,15 @@ to enable metrics collection.`,
 	cmd.Flags().IntVarP(&port, "port", "p", 9000, "Prometheus exporter port")
 	cmd.Flags().StringVar(&host, "host", "::", "Prometheus exporter host")
 	cmd.Flags().Uint64Var(&minLatency, "min-latency", 0, "Minimum latency in ms to report")
-	cmd.Flags().IntVar(&eventBufferKB, "event-buffer-kb", ebpf.DefaultEventBufferKB,
-		fmt.Sprintf("Kernel event buffer in KiB per CPU (%d-%d, rounded up to a power of two); "+
-			"raise it if events are being lost", ebpf.MinEventBufferKB, ebpf.MaxEventBufferKB))
 	cmd.Flags().StringVar(&mode, "mode", "auto", "Probe mode: auto, http, openssl, gnutls, nss, s2n, gotls")
 	cmd.Flags().StringVar(&libraryPath, "library", "", "Path to TLS library or Go binary (for gotls/openssl/gnutls/nss/s2n modes)")
-	cmd.Flags().StringSliceVar(&watchProcs, "watch", nil, "Process names to watch (e.g., mc,warp)")
+	cmd.Flags().StringSliceVar(&watchProcs, "watch", nil, "Only report these process names or client labels (e.g., python3,aws,boto3)")
 	cmd.Flags().StringVar(&logDir, "log-dir", "/var/log/s3slower", "Log directory")
 	cmd.Flags().IntVar(&logMaxSizeMB, "log-max-size", 100, "Max log size in MB before rotation")
 	cmd.Flags().BoolVar(&noLog, "no-log", false, "Disable file logging")
 	cmd.Flags().BoolVar(&debug, "debug", false, "Enable debug output")
-	cmd.Flags().StringVar(&outputFormat, "output", "table", "Output format: table, simple, json")
+	cmd.Flags().StringVar(&outputFormat, "output", "table", "Output format: table, simple, json, top (live per-operation summary)")
+	cmd.Flags().IntVar(&perfBufferKB, "perf-buffer-kb", ebpf.DefaultPerfBufferKB, "Per-CPU perf ring size in KB (raise if s3slower_events_dropped_total grows)")
 
 	return cmd
 }
@@ -246,6 +241,7 @@ func newAttachCommand() *cobra.Command {
 		minLatency uint64
 		logDir     string
 		noLog      bool
+		perfBufKB  int
 	)
 
 	cmd := &cobra.Command{
@@ -259,7 +255,6 @@ The tracer will automatically detect the TLS library used.`,
 			if pid <= 0 {
 				return fmt.Errorf("--pid is required and must be a positive process ID")
 			}
-			cmd.SilenceUsage = true
 
 			cfg := runner.DefaultConfig()
 			if _, ok := ebpf.ParseProbeMode(mode); !ok {
@@ -269,6 +264,7 @@ The tracer will automatically detect the TLS library used.`,
 			cfg.TargetPID = uint32(pid)
 			cfg.MinLatencyMs = minLatency
 			cfg.EnablePrometheus = false
+			cfg.PerfBufferKB = perfBufKB
 
 			if noLog {
 				cfg.EnableLogging = false
@@ -292,6 +288,7 @@ The tracer will automatically detect the TLS library used.`,
 	cmd.Flags().Uint64Var(&minLatency, "min-latency", 0, "Minimum latency in ms to report")
 	cmd.Flags().StringVar(&logDir, "log-dir", "/var/log/s3slower", "Log directory")
 	cmd.Flags().BoolVar(&noLog, "no-log", false, "Disable file logging")
+	cmd.Flags().IntVar(&perfBufKB, "perf-buffer-kb", ebpf.DefaultPerfBufferKB, "Per-CPU perf ring size in KB")
 
 	return cmd
 }

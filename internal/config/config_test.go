@@ -339,7 +339,6 @@ func TestLoadAppConfig(t *testing.T) {
 
 		assert.Equal(t, 0, config.MinLatencyMs)
 		assert.False(t, config.Debug)
-		assert.Zero(t, config.EventBufferKB, "left out means the built-in default")
 		assert.Equal(t, "::", config.Prometheus.Host)
 		assert.Equal(t, 9000, config.Prometheus.Port)
 	})
@@ -351,13 +350,12 @@ func TestLoadAppConfig(t *testing.T) {
 		content := `
 min_latency_ms: 100
 debug: true
-event_buffer_kb: 512
 prometheus:
   prom_exporter_host: "0.0.0.0"
   prom_exporter_port: 9090
 screen:
   table_format: false
-  max_url_length: 100 # no longer a setting; files that still carry it must load
+  max_url_length: 100
 `
 		require.NoError(t, os.WriteFile(configPath, []byte(content), 0644))
 
@@ -365,11 +363,11 @@ screen:
 		require.NoError(t, err)
 
 		assert.Equal(t, 100, config.MinLatencyMs)
-		assert.Equal(t, 512, config.EventBufferKB)
 		assert.True(t, config.Debug)
 		assert.Equal(t, "0.0.0.0", config.Prometheus.Host)
 		assert.Equal(t, 9090, config.Prometheus.Port)
 		assert.False(t, config.Screen.TableFormat)
+		assert.Equal(t, 100, config.Screen.MaxURLLength)
 	})
 }
 
@@ -383,4 +381,5 @@ func TestDefaultConfig(t *testing.T) {
 	assert.Equal(t, "::", config.Prometheus.Host)
 	assert.Equal(t, 9000, config.Prometheus.Port)
 	assert.True(t, config.Screen.TableFormat)
+	assert.Equal(t, 50, config.Screen.MaxURLLength)
 }

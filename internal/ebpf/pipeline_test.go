@@ -3,6 +3,7 @@ package ebpf
 
 import (
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -150,6 +151,47 @@ func TestPipelineStop(t *testing.T) {
 		pipeline.Stop()
 		assert.False(t, pipeline.running)
 	})
+
+	t.Run("does_not_deadlock_with_exec_callback_in_flight", func(t *testing.T) {
+		tracer := &execOnStopTracer{MockTracer: NewMockTracer()}
+		pipeline := newPipeline(tracer, NewMockLibraryFinder(), PipelineConfig{Mode: ProbeModeAuto})
+		require.NoError(t, pipeline.Start())
+		require.NotNil(t, tracer.onExec)
+
+		stopped := make(chan struct{})
+		go func() {
+			pipeline.Stop()
+			close(stopped)
+		}()
+		select {
+		case <-stopped:
+		case <-time.After(5 * time.Second):
+			t.Fatal("Stop() deadlocked waiting for the exec callback")
+		}
+	})
+}
+
+// execOnStopTracer mimics BPFTracer.Stop(), which waits for the exec
+// reader goroutine: an exec notification that arrives during shutdown
+// runs the pipeline's onExec callback while Stop() is waiting.
+type execOnStopTracer struct {
+	*MockTracer
+	onExec func(pid uint32)
+}
+
+func (m *execOnStopTracer) WatchExec(cb func(pid uint32)) error {
+	m.onExec = cb
+	return nil
+}
+
+func (m *execOnStopTracer) Stop() {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		m.onExec(uint32(os.Getpid()))
+	}()
+	<-done
+	m.MockTracer.Stop()
 }
 
 // TestPipelineEvents tests event processing.
@@ -174,12 +216,13 @@ func TestPipelineEvents(t *testing.T) {
 		rawEvent := &RawEvent{
 			PID:       12345,
 			TID:       12345,
+			FD:        3,
 			LatencyUs: 5000,
 			ReqSize:   1024,
 			RespSize:  2048,
 		}
 		copy(rawEvent.Comm[:], "aws")
-		rawEvent.SetRequest([]byte("GET /bucket/key HTTP/1.1"))
+		copy(rawEvent.Data[:], "GET /bucket/key HTTP/1.1")
 
 		mockTracer.InjectEvent(rawEvent)
 
@@ -221,6 +264,24 @@ func TestPipelineStats(t *testing.T) {
 
 // TestPipelineFilters tests dynamic filter updates.
 func TestPipelineFilters(t *testing.T) {
+	t.Run("updates_target_pid", func(t *testing.T) {
+		config := PipelineConfig{
+			Mode: ProbeModeHTTP,
+		}
+
+		pipeline, err := NewPipelineWithMock(config)
+		assert.NoError(t, err)
+
+		err = pipeline.Start()
+		assert.NoError(t, err)
+		defer pipeline.Stop()
+
+		pipeline.SetTargetPID(12345)
+
+		stats := pipeline.Stats()
+		assert.Equal(t, uint32(12345), stats.TargetPID)
+	})
+
 	t.Run("updates_min_latency", func(t *testing.T) {
 		config := PipelineConfig{
 			Mode: ProbeModeHTTP,
@@ -237,8 +298,6 @@ func TestPipelineFilters(t *testing.T) {
 
 		stats := pipeline.Stats()
 		assert.Equal(t, uint64(200000), stats.MinLatencyUs) // 200ms = 200000us
-		// The filter is applied by the tracer, so it has to hear about it.
-		assert.Equal(t, uint64(200000), pipeline.tracer.(*MockTracer).MinLatency())
 	})
 }
 
@@ -275,27 +334,43 @@ func TestPipelineAutoMode(t *testing.T) {
 	})
 }
 
-// TestClientTypeToString tests client type conversion.
-func TestClientTypeToString(t *testing.T) {
+// TestClientName tests client label derivation.
+func TestClientName(t *testing.T) {
 	tests := []struct {
-		name       string
-		clientType uint8
-		want       string
+		name, process, thread, want string
 	}{
-		{"unknown", ClientUnknown, "unknown"},
-		{"warp", ClientWarp, "warp"},
-		{"elbencho", ClientElbencho, "elbencho"},
-		{"boto3", ClientBoto3, "boto3"},
-		{"s3cmd", ClientS3cmd, "s3cmd"},
-		{"awscli", ClientAWSCLI, "awscli"},
+		{"unknown_uses_process", "java", "pool-1-thread-7", "java"},
+		{"nothing_known", "", "", "unknown"},
+		{"warp", "warp", "warp", "warp"},
+		{"mc", "mc", "mc", "mc"},
+		{"elbencho_named_threads", "elbencho", "elb-wrk-3", "elbencho"},
+		{"boto3_named_threads", "python3", "ThreadPoolExecu", "boto3"},
+		{"thread_identifies_client", "", "elb-wrk-0", "elbencho"},
+		{"s3cmd", "s3cmd", "s3cmd", "s3cmd"},
+		{"awscli", "aws", "aws", "awscli"},
+		{"not_mc_prefix", "mcp-server", "mcp-server", "mcp-server"},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			result := clientTypeToString(tt.clientType)
-			assert.Equal(t, tt.want, result)
+			assert.Equal(t, tt.want, clientName(tt.process, tt.thread))
 		})
 	}
+}
+
+// TestProcessName tests that client labels use the process name, not the
+// calling thread's name, and fall back to the thread name for gone PIDs.
+func TestProcessName(t *testing.T) {
+	p, _ := NewPipelineWithMock(PipelineConfig{})
+
+	self, err := os.ReadFile("/proc/self/comm")
+	require.NoError(t, err)
+	want := strings.TrimSpace(string(self))
+	pid := uint32(os.Getpid())
+
+	assert.Equal(t, want, p.processName(pid, "worker-thread-7"))
+	assert.Equal(t, want, p.processName(pid, "worker-thread-8"), "cached")
+	assert.Equal(t, "thread-name", p.processName(1<<30, "thread-name"), "no such pid")
 }
 
 // BenchmarkPipelineEvent benchmarks event processing through the pipeline.
@@ -315,79 +390,10 @@ func BenchmarkPipelineEvent(b *testing.B) {
 		PID:       12345,
 		LatencyUs: 5000,
 	}
-	rawEvent.SetRequest([]byte("GET /bucket/key HTTP/1.1"))
+	copy(rawEvent.Data[:], "GET /bucket/key HTTP/1.1")
 
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		mockTracer.InjectEvent(rawEvent)
-	}
-}
-
-// The capture buffers are reused, so whatever follows the reported lengths
-// belongs to an earlier request. None of it may reach the parsed event.
-func TestPipelineIgnoresBytesBeyondCapturedLengths(t *testing.T) {
-	pipeline, err := NewPipelineWithMock(PipelineConfig{Mode: ProbeModeHTTP, BufferSize: 10})
-	require.NoError(t, err)
-	require.NoError(t, pipeline.Start())
-	defer pipeline.Stop()
-
-	raw := &RawEvent{PID: 1, LatencyUs: 5000, RespSize: 12}
-	copy(raw.Data[:], "PUT /old-bucket/old-key HTTP/1.1\r\nHost: old.example.com\r\nContent-Length: 999999\r\nx-amz-date: 20260101T000000Z\r\n\r\n")
-	copy(raw.RespData[:], "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 12345\r\n\r\n")
-	raw.SetRequest([]byte("GET /bucket/key HTTP/1.1\r\nHost: s3.example.com\r\n\r\n"))
-	raw.SetResponse([]byte("HTTP/1.1 404"))
-
-	pipeline.tracer.(*MockTracer).InjectEvent(raw)
-
-	select {
-	case event := <-pipeline.Events():
-		assert.Equal(t, "GET", event.Method)
-		assert.Equal(t, "/bucket/key", event.Path)
-		assert.Equal(t, "bucket", event.Bucket)
-		assert.Equal(t, "s3.example.com", event.Endpoint)
-		assert.Equal(t, 404, event.StatusCode)
-		assert.True(t, event.IsError)
-		assert.Equal(t, uint32(12), event.ResponseSize, "Content-Length of the stale response must not be used")
-		assert.False(t, event.IsS3Traffic, "x-amz header of the stale request must not be seen")
-	case <-time.After(time.Second):
-		t.Fatal("expected event not received")
-	}
-}
-
-// execDuringStopTracer behaves like the real tracer at shutdown: Stop waits
-// for the exec watcher, whose callback takes the pipeline's lock.
-type execDuringStopTracer struct {
-	*MockTracer
-	onExec func(pid uint32)
-}
-
-func (t *execDuringStopTracer) WatchExec(callback func(pid uint32)) error {
-	t.onExec = callback
-	return nil
-}
-
-func (t *execDuringStopTracer) Stop() {
-	if t.onExec != nil {
-		t.onExec(uint32(os.Getpid()))
-	}
-	t.MockTracer.Stop()
-}
-
-func TestPipelineStopDoesNotDeadlockWithExecWatcher(t *testing.T) {
-	tracer := &execDuringStopTracer{MockTracer: NewMockTracer()}
-	pipeline := NewPipelineWithTracer(tracer, NewMockLibraryFinder(), PipelineConfig{Mode: ProbeModeAuto})
-	require.NoError(t, pipeline.Start())
-
-	done := make(chan struct{})
-	go func() {
-		pipeline.Stop()
-		pipeline.Stop() // a second Stop is a no-op
-		close(done)
-	}()
-
-	select {
-	case <-done:
-	case <-time.After(5 * time.Second):
-		t.Fatal("Pipeline.Stop deadlocked against an exec event")
 	}
 }

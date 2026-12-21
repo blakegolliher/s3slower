@@ -143,16 +143,13 @@ func CollectExtraLabelKeys(targets []TargetConfig) []string {
 
 // AppConfig represents the main application configuration.
 type AppConfig struct {
-	MinLatencyMs int  `yaml:"min_latency_ms"`
-	PID          int  `yaml:"pid,omitempty"`
-	Debug        bool `yaml:"debug"`
-	// EventBufferKB is the size in KiB of each CPU's kernel event buffer.
-	// Zero, or leaving it out, keeps the built-in default.
-	EventBufferKB int              `yaml:"event_buffer_kb,omitempty"`
-	Prometheus    PrometheusConfig `yaml:"prometheus"`
-	Metrics       MetricsConfig    `yaml:"metrics"`
-	File          FileConfig       `yaml:"file"`
-	Screen        ScreenConfig     `yaml:"screen"`
+	MinLatencyMs int              `yaml:"min_latency_ms"`
+	PID          int              `yaml:"pid,omitempty"`
+	Debug        bool             `yaml:"debug"`
+	Prometheus   PrometheusConfig `yaml:"prometheus"`
+	Metrics      MetricsConfig    `yaml:"metrics"`
+	File         FileConfig       `yaml:"file"`
+	Screen       ScreenConfig     `yaml:"screen"`
 }
 
 // PrometheusConfig holds Prometheus exporter settings.
@@ -180,7 +177,8 @@ type FileConfig struct {
 
 // ScreenConfig holds screen output settings.
 type ScreenConfig struct {
-	TableFormat bool `yaml:"table_format"`
+	TableFormat  bool `yaml:"table_format"`
+	MaxURLLength int  `yaml:"max_url_length"`
 }
 
 // LoadAppConfig loads application configuration from a YAML file.
@@ -217,7 +215,8 @@ func DefaultConfig() *AppConfig {
 			MaxSizeMB:   100,
 		},
 		Screen: ScreenConfig{
-			TableFormat: true,
+			TableFormat:  true,
+			MaxURLLength: 50,
 		},
 	}
 }

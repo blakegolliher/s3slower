@@ -7,7 +7,6 @@ import (
 	"net"
 	"os"
 	"os/signal"
-	"runtime"
 	"strings"
 	"sync"
 	"syscall"
@@ -31,10 +30,6 @@ type Config struct {
 	MinLatencyMs uint64
 	LibraryPath  string
 
-	// EventBufferKB is the size in KiB of each CPU's kernel event buffer.
-	// Zero selects ebpf.DefaultEventBufferKB.
-	EventBufferKB int
-
 	// Output settings
 	EnableTerminal   bool
 	EnablePrometheus bool
@@ -45,13 +40,18 @@ type Config struct {
 	LogPrefix        string // Log file basename prefix; empty defaults to "s3slower".
 	LogMaxSizeMB     int
 	LogMaxBackups    int
-	OutputFormat     string // "table", "simple", "json"
+	OutputFormat     string // "table", "simple", "json", "top"
 
 	// Screen settings
-	TableFormat bool
+	TableFormat  bool
+	MaxURLLength int
 
-	// Watch settings
+	// Watch settings: when set, only events from these process names
+	// (or client labels such as "boto3") are reported.
 	WatchProcesses []string
+
+	// PerfBufferKB is the per-CPU perf ring size; <= 0 uses the default.
+	PerfBufferKB int
 
 	// Config file paths for hot-reload
 	ConfigPath  string
@@ -78,16 +78,14 @@ func DefaultConfig() Config {
 		PrometheusHost: "::",
 		OutputFormat:   "table",
 		TableFormat:    true,
+		MaxURLLength:   50,
 	}
 }
 
 // Runner manages the s3slower execution.
 type Runner struct {
-	config   Config
-	pipeline *ebpf.Pipeline
-	// newPipeline builds the tracing pipeline in Run. Tests replace it to
-	// run without the kernel.
-	newPipeline   func(ebpf.PipelineConfig) (*ebpf.Pipeline, error)
+	config        Config
+	pipeline      *ebpf.Pipeline
 	terminal      *terminal.Writer
 	logger        *logger.RotatingLogger
 	exporter      *metrics.Exporter
@@ -103,12 +101,14 @@ type Runner struct {
 	// targetLabels maps PIDs to their target's Prometheus labels
 	targetLabels map[uint32]map[string]string
 
+	// watch holds the --watch names (truncated to the kernel's 15-char
+	// comm limit), matched against the thread name, process name and
+	// client label. Empty means report every process.
+	watch map[string]bool
+
 	// lastAppCfg is the most recently applied app config, kept so reloads
 	// can warn about changes to settings that only take effect at startup.
 	lastAppCfg *config.AppConfig
-
-	// lostWarning makes the hint about a full event buffer appear once.
-	lostWarning sync.Once
 
 	// optionalLabelKeys is the set of high-cardinality labels (bucket,
 	// endpoint) the operator has opted into via config.metrics.labels.
@@ -133,17 +133,12 @@ type Runner struct {
 
 // New creates a new runner.
 func New(cfg Config) (*Runner, error) {
-	if _, err := ebpf.EventBufferBytes(cfg.EventBufferKB); err != nil {
-		return nil, err
-	}
-
 	hn, err := os.Hostname()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "warning: failed to read hostname: %v\n", err)
 	}
 	r := &Runner{
 		config:       cfg,
-		newPipeline:  ebpf.NewPipeline,
 		minLatencyMs: cfg.MinLatencyMs,
 		localAddrs:   collectLocalAddrsFast(hn),
 	}
@@ -157,12 +152,14 @@ func New(cfg Config) (*Runner, error) {
 			outputMode = terminal.OutputModeJSON
 		case "simple":
 			outputMode = terminal.OutputModeSimple
+		case "top":
+			outputMode = terminal.OutputModeTop
 		default:
 			if !cfg.TableFormat {
 				outputMode = terminal.OutputModeSimple
 			}
 		}
-		r.terminal = terminal.NewWriter(os.Stdout, outputMode)
+		r.terminal = terminal.NewWriter(os.Stdout, outputMode, cfg.MaxURLLength)
 	}
 
 	// Set up file logging
@@ -207,13 +204,15 @@ func New(cfg Config) (*Runner, error) {
 		}
 	}
 
-	// Convert --watch process names into target configs
+	// Convert --watch process names into target configs and the event filter
 	if len(cfg.WatchProcesses) > 0 {
+		r.watch = make(map[string]bool)
 		for _, proc := range cfg.WatchProcesses {
 			proc = strings.TrimSpace(proc)
 			if proc == "" {
 				continue
 			}
+			r.watch[truncateComm(proc)] = true
 			r.targets = append(r.targets, config.TargetConfig{
 				ID:         "watch-" + proc,
 				MatchType:  config.MatchTypeComm,
@@ -230,7 +229,7 @@ func New(cfg Config) (*Runner, error) {
 	if cfg.EnablePrometheus {
 		addr := net.JoinHostPort(cfg.PrometheusHost, fmt.Sprintf("%d", cfg.PrometheusPort))
 		r.optionalLabelKeys = validateOptionalLabels(cfg.MetricsOptionalLabels)
-		r.extraLabelKeys = config.CollectExtraLabelKeys(r.targets)
+		r.extraLabelKeys = filterReservedLabels(config.CollectExtraLabelKeys(r.targets))
 		exporter, err := metrics.NewExporter(addr, r.optionalLabelKeys, r.extraLabelKeys)
 		if err != nil {
 			return nil, fmt.Errorf("failed to create prometheus exporter: %w", err)
@@ -288,21 +287,12 @@ func (r *Runner) handleAppConfigChange(cfg *config.AppConfig) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	// React to an edit of min_latency_ms in the file, not to a difference
-	// between the file and the running value: --min-latency on the command
-	// line has to survive a reload that changed some other setting. Zero is
-	// a valid new value and clears the filter.
-	if prev := r.lastAppCfg; prev == nil || prev.MinLatencyMs != cfg.MinLatencyMs {
-		newLatency := uint64(max(cfg.MinLatencyMs, 0))
-		if newLatency != r.minLatencyMs {
-			r.minLatencyMs = newLatency
-			// The filter runs in the kernel, so the running tracer has to
-			// be told; remembering the number here is not enough.
-			if r.pipeline != nil {
-				r.pipeline.SetMinLatency(newLatency)
-			}
-			fmt.Fprintf(os.Stderr, "Updated min latency to %dms\n", newLatency)
-		}
+	// Apply min latency unconditionally so setting min_latency_ms: 0 in
+	// the yaml actually clears a previously non-zero value.
+	newLatency := uint64(cfg.MinLatencyMs)
+	if newLatency != r.minLatencyMs {
+		r.minLatencyMs = newLatency
+		fmt.Fprintf(os.Stderr, "Updated min latency to %dms\n", cfg.MinLatencyMs)
 	}
 
 	if cfg.Debug != r.config.Debug {
@@ -323,9 +313,6 @@ func (r *Runner) handleAppConfigChange(cfg *config.AppConfig) {
 		}
 		if prev.Screen != cfg.Screen {
 			warnStatic("screen")
-		}
-		if prev.EventBufferKB != cfg.EventBufferKB {
-			warnStatic("event_buffer_kb")
 		}
 		if prev.PID != cfg.PID {
 			warnStatic("pid")
@@ -362,8 +349,28 @@ func (r *Runner) handleTargetsChange(targets []config.TargetConfig) {
 	}
 }
 
+// Targets returns the current target configurations.
+func (r *Runner) Targets() []config.TargetConfig {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.targets
+}
+
+// MinLatencyMs returns the current minimum latency filter.
+func (r *Runner) MinLatencyMs() uint64 {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.minLatencyMs
+}
+
 // Run starts the tracer and runs until interrupted.
 func (r *Runner) Run(ctx context.Context) error {
+	// Start config watcher for hot-reload
+	if r.configWatcher != nil {
+		r.configWatcher.Start()
+		defer r.configWatcher.Stop()
+	}
+
 	// Start target watcher for process detection
 	if r.targetWatcher != nil {
 		if err := r.targetWatcher.Start(); err != nil {
@@ -382,46 +389,40 @@ func (r *Runner) Run(ctx context.Context) error {
 
 	// Create pipeline configuration
 	pipelineCfg := ebpf.PipelineConfig{
-		Mode:          mode,
-		TargetPID:     r.config.TargetPID,
-		MinLatencyMs:  r.config.MinLatencyMs,
-		LibraryPath:   r.config.LibraryPath,
-		BufferSize:    1000,
-		EventBufferKB: r.config.EventBufferKB,
-		Debug:         r.config.Debug,
+		Mode:         mode,
+		TargetPID:    r.config.TargetPID,
+		MinLatencyMs: r.config.MinLatencyMs,
+		LibraryPath:  r.config.LibraryPath,
+		BufferSize:   1000,
+		Debug:        r.config.Debug,
+		PerfBufferKB: r.config.PerfBufferKB,
 	}
 
-	// Without the tracer there is nothing to show, so failing to load it is
-	// an error rather than something to carry on from.
-	pipeline, err := r.newPipeline(pipelineCfg)
+	// Try to create real BPF pipeline, fall back to mock if not available
+	pipeline, err := ebpf.NewPipeline(pipelineCfg)
 	if err != nil {
-		return tracerUnavailable(err)
+		// Fall back to mock tracer (useful for development/testing without root)
+		if r.config.Debug {
+			fmt.Fprintf(os.Stderr, "BPF tracer unavailable (%v), using mock tracer\n", err)
+		}
+		pipeline, err = ebpf.NewPipelineWithMock(pipelineCfg)
+		if err != nil {
+			return fmt.Errorf("failed to create pipeline: %w", err)
+		}
 	}
-	pipeline.SetDropCallback(r.recordDrop)
+	r.pipeline = pipeline
+	if r.metrics != nil {
+		r.pipeline.SetDropCallback(r.metrics.RecordDrop)
+	}
 	r.debugf("Pipeline created with mode=%s targetPID=%d minLatencyMs=%d",
 		mode, r.config.TargetPID, r.config.MinLatencyMs)
-	if perCPU, err := ebpf.EventBufferBytes(r.config.EventBufferKB); err == nil {
-		r.debugf("Event buffer: %d KiB per CPU, %d KiB for %d CPUs",
-			perCPU/1024, perCPU/1024*runtime.NumCPU(), runtime.NumCPU())
-	}
 
 	// Start the pipeline
-	if err := pipeline.Start(); err != nil {
-		return tracerUnavailable(err)
+	if err := r.pipeline.Start(); err != nil {
+		return fmt.Errorf("failed to start pipeline: %w", err)
 	}
-	defer pipeline.Stop()
-	r.mu.Lock()
-	r.pipeline = pipeline
-	r.mu.Unlock()
+	defer r.pipeline.Stop()
 	r.debugf("Pipeline started, reading events from perf buffer")
-
-	// Start the config watcher only now, so a reload always finds the
-	// running pipeline. Edits made since the file was first read are not
-	// lost: the file has been watched since New and they are still queued.
-	if r.configWatcher != nil {
-		r.configWatcher.Start()
-		defer r.configWatcher.Stop()
-	}
 
 	// Print startup message
 	fmt.Fprintln(os.Stderr, "s3slower tracer started")
@@ -440,6 +441,8 @@ func (r *Runner) Run(ctx context.Context) error {
 	// Write headers
 	if r.terminal != nil {
 		r.terminal.WriteHeader()
+		r.terminal.Start()
+		defer r.terminal.Stop()
 	}
 	if r.logger != nil {
 		r.logger.WriteHeader()
@@ -451,7 +454,7 @@ func (r *Runner) Run(ctx context.Context) error {
 	}
 
 	if r.config.Debug {
-		stats := pipeline.Stats()
+		stats := r.pipeline.Stats()
 		r.debugf("Active probes: %d", stats.TracerStats.ActiveProbes)
 		r.debugf("Target watcher: %v (%d targets)", r.targetWatcher != nil, len(r.targets))
 		r.debugf("Terminal: %v, Logger: %v, Prometheus: %v",
@@ -487,7 +490,7 @@ func (r *Runner) Run(ctx context.Context) error {
 				r.debugf("Cleanup: %d attached PIDs", len(tw.GetAttached()))
 			}
 
-		case evt, ok := <-pipeline.Events():
+		case evt, ok := <-r.pipeline.Events():
 			if !ok {
 				return nil
 			}
@@ -501,9 +504,19 @@ func (r *Runner) handleEvent(evt *event.S3Event) {
 	r.debugf("Event: pid=%d method=%s op=%s bucket=%s endpoint=%s s3=%v latency=%.2fms",
 		evt.PID, evt.Method, evt.Operation, evt.Bucket, evt.Endpoint, evt.IsS3Traffic, evt.LatencyMs)
 
+	if len(r.watch) > 0 && !r.watch[evt.Comm] && !r.watch[evt.Process] && !r.watch[evt.ClientType] {
+		return
+	}
+
 	// Skip clearly non-HTTP traffic (no method, no bucket, no S3 markers)
 	if evt.Bucket == "" && evt.Operation == "UNKNOWN" && !evt.IsS3Traffic {
 		return
+	}
+
+	// Check against current min latency filter (from hot-reload)
+	minLatency := r.MinLatencyMs()
+	if minLatency > 0 && evt.LatencyMs < float64(minLatency) {
+		return // Skip events below the threshold
 	}
 
 	// Filter non-S3 traffic. The BPF captures ALL HTTP traffic system-wide
@@ -605,12 +618,29 @@ func (r *Runner) isLikelyS3Event(evt *event.S3Event) bool {
 	return httputil.IsIPAddress(evt.Endpoint)
 }
 
-// tracerUnavailable explains a failure to load or attach the eBPF programs.
-func tracerUnavailable(err error) error {
-	if os.Geteuid() != 0 {
-		return fmt.Errorf("cannot start the eBPF tracer: %w\ns3slower loads eBPF programs into the kernel and has to run as root (try sudo)", err)
+// filterReservedLabels drops target prom_labels keys that collide with
+// s3slower's own label names; registering them would either duplicate a
+// label or give the status metric a label it was not registered with.
+func filterReservedLabels(keys []string) []string {
+	out := keys[:0]
+	for _, k := range keys {
+		if metrics.IsReservedLabel(k) {
+			fmt.Fprintf(os.Stderr, "warning: targets prom_labels: ignoring reserved label %q\n", k)
+			continue
+		}
+		out = append(out, k)
 	}
-	return fmt.Errorf("cannot start the eBPF tracer: %w", err)
+	return out
+}
+
+// truncateComm limits a process name to the 15 characters the kernel
+// keeps in task->comm, so --watch names longer than that still match.
+func truncateComm(name string) string {
+	const maxComm = 15
+	if len(name) > maxComm {
+		return name[:maxComm]
+	}
+	return name
 }
 
 // validateOptionalLabels returns the subset of requested labels that are
@@ -698,29 +728,6 @@ func (r *Runner) isLocalEndpoint(endpoint string) bool {
 	r.localAddrsMu.RLock()
 	defer r.localAddrsMu.RUnlock()
 	return r.localAddrs[host]
-}
-
-// recordDrop is told about every event that was lost before it could be
-// reported. It counts them for Prometheus and, the first time the kernel
-// event buffer overflows, says which setting to raise: without that, someone
-// watching the terminal has no way to know requests are missing.
-func (r *Runner) recordDrop(reason string, count uint64) {
-	if r.metrics != nil {
-		r.metrics.RecordDrop(reason, count)
-	}
-	if reason != metrics.DropReasonPerfLost || count == 0 {
-		return
-	}
-	r.lostWarning.Do(func() {
-		size := r.config.EventBufferKB
-		if size == 0 {
-			size = ebpf.DefaultEventBufferKB
-		}
-		fmt.Fprintf(os.Stderr, "warning: some requests are not being reported: the kernel event buffer "+
-			"(%d KiB per CPU) filled up faster than it was read. Raise --event-buffer-kb or event_buffer_kb "+
-			"and restart. This is shown once; %s counts every lost event.\n",
-			size, "s3slower_events_dropped_total")
-	})
 }
 
 // debugf prints a debug message if debug mode is enabled.

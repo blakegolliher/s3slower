@@ -2,8 +2,6 @@
 package ebpf
 
 import (
-	"fmt"
-	"os"
 	"time"
 )
 
@@ -38,44 +36,26 @@ func ParseProbeMode(s string) (ProbeMode, bool) {
 	return ProbeModeAuto, false
 }
 
-// RawEvent is one request/response pair as the BPF program reports it. Its
-// layout mirrors struct event_t in bpf/s3slower.c; TestRawEventMatchesBPFLayout
-// fails if the two drift apart.
+// RawEvent represents a raw event from the BPF perf buffer.
 type RawEvent struct {
-	LatencyUs  uint64
-	PID        uint32
-	TID        uint32
-	ReqSize    uint32 // bytes in the write that started the request
-	RespSize   uint32 // bytes returned by the read that completed the status line
-	ReqLen     uint16 // valid bytes in Data
-	RespLen    uint16 // valid bytes in RespData
-	ClientType uint8
-	_          [3]byte
-	Comm       [16]byte
-	Data       [1024]byte
-	RespData   [768]byte
-}
-
-// Request returns the captured head of the HTTP request.
-func (e *RawEvent) Request() []byte {
-	return e.Data[:min(int(e.ReqLen), len(e.Data))]
-}
-
-// Response returns the captured head of the HTTP response.
-func (e *RawEvent) Response() []byte {
-	return e.RespData[:min(int(e.RespLen), len(e.RespData))]
-}
-
-// SetRequest stores b as the captured request head, truncating it to the
-// capture size. Used to build events by hand (tests, the mock tracer).
-func (e *RawEvent) SetRequest(b []byte) {
-	e.ReqLen = uint16(copy(e.Data[:], b))
-}
-
-// SetResponse stores b as the captured response head, truncating it to the
-// capture size.
-func (e *RawEvent) SetResponse(b []byte) {
-	e.RespLen = uint16(copy(e.RespData[:], b))
+	TimestampUs     uint64
+	LatencyUs       uint64
+	PID             uint32
+	TID             uint32
+	FD              uint32
+	Comm            [16]byte
+	ReqSize         uint32
+	RespSize        uint32
+	ActualRespBytes uint32
+	IsPartial       uint8
+	ClientType      uint8
+	EarlyLen        uint8 // bytes of EarlyResp in use
+	_               uint8 // padding
+	Data            [2048]byte
+	RespData        [768]byte
+	// EarlyResp holds the first bytes of tiny reads that preceded the
+	// response read, e.g. a status line the client read byte by byte.
+	EarlyResp [16]byte
 }
 
 // ClientType constants matching BPF program.
@@ -88,6 +68,13 @@ const (
 	ClientAWSCLI   uint8 = 5
 )
 
+// GoTLSOffsets locates crypto/tls functions in a Go binary as file offsets.
+type GoTLSOffsets struct {
+	Write    uint64   // crypto/tls.(*Conn).Write entry
+	Read     uint64   // crypto/tls.(*Conn).Read entry
+	ReadRets []uint64 // RET instructions in Read, relative to Read
+}
+
 // EventCallback is called for each captured event.
 type EventCallback func(event *RawEvent)
 
@@ -98,41 +85,6 @@ type ProbeStats struct {
 	AttachTime     time.Time
 	LastEventTime  time.Time
 	ActiveProbes   int
-}
-
-// The kernel hands events to s3slower through one ring buffer per CPU. A
-// probe that finds its CPU's ring full drops the event, so the ring has to
-// absorb whatever arrives while the reader is not running: a burst of
-// requests, or a moment when the traced workload has every CPU. The memory
-// is allocated up front and is not swappable: the size times the number of
-// CPUs.
-const (
-	// DefaultEventBufferKB is the size of each CPU's ring in KiB. An event
-	// is about 1.8 KiB, so this holds some 280 of them.
-	DefaultEventBufferKB = 512
-	// MinEventBufferKB still holds a handful of events.
-	MinEventBufferKB = 16
-	// MaxEventBufferKB is far more than a burst needs; larger values are
-	// taken to be mistakes, such as a size given in bytes.
-	MaxEventBufferKB = 16 * 1024
-)
-
-// EventBufferBytes returns the size in bytes of each CPU's ring for a
-// setting in KiB. Zero selects the default. The kernel only takes a power of
-// two number of pages, so other sizes are rounded up to the next one.
-func EventBufferBytes(kb int) (int, error) {
-	if kb == 0 {
-		kb = DefaultEventBufferKB
-	}
-	if kb < MinEventBufferKB || kb > MaxEventBufferKB {
-		return 0, fmt.Errorf("event buffer of %d KiB per CPU is outside the supported range of %d to %d",
-			kb, MinEventBufferKB, MaxEventBufferKB)
-	}
-	size := os.Getpagesize()
-	for size < kb*1024 {
-		size *= 2
-	}
-	return size, nil
 }
 
 // Tracer manages eBPF program loading and event collection.
@@ -149,9 +101,9 @@ type Tracer interface {
 	// AttachUprobes attaches uprobes to a TLS library.
 	AttachUprobes(libraryPath string, mode ProbeMode) error
 
-	// AttachGoTLSUprobes attaches the Go crypto/tls uprobes to a binary at
-	// the probe points analyzeGoTLSBinary found in it.
-	AttachGoTLSUprobes(binaryPath string, points *GoTLSProbePoints) error
+	// AttachGoTLSUprobes attaches Go crypto/tls uprobes at pre-computed
+	// file offsets, which also works for stripped binaries.
+	AttachGoTLSUprobes(binaryPath string, offs GoTLSOffsets) error
 
 	// DetachAll detaches all probes.
 	DetachAll() error
@@ -196,7 +148,7 @@ type LibraryFinder interface {
 	// FindS2N returns the path to an s2n-tls library (AWS CRT _awscrt.abi3.so or libs2n.so).
 	FindS2N() (string, error)
 
-	// FindGoTLS returns paths to Go binaries that may use crypto/tls.
+	// FindGoTLS returns paths to Go binaries that use crypto/tls.
 	// Each Go binary needs its own uprobe attachment (not a shared library).
 	FindGoTLS() []string
 

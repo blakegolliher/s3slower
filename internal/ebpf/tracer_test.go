@@ -2,10 +2,14 @@
 package ebpf
 
 import (
+	"bytes"
+	"encoding/binary"
 	"testing"
 	"time"
+	"unsafe"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // TestProbeMode tests probe mode constants.
@@ -33,17 +37,23 @@ func TestProbeMode(t *testing.T) {
 func TestRawEvent(t *testing.T) {
 	t.Run("creates_event_with_fields", func(t *testing.T) {
 		event := RawEvent{
-			LatencyUs:  5000,
-			PID:        12345,
-			TID:        12345,
-			Comm:       [16]byte{'a', 'w', 's'},
-			ReqSize:    1024,
-			RespSize:   2048,
-			ClientType: ClientAWSCLI,
+			TimestampUs:     1000000,
+			LatencyUs:       5000,
+			PID:             12345,
+			TID:             12345,
+			FD:              3,
+			Comm:            [16]byte{'a', 'w', 's'},
+			ReqSize:         1024,
+			RespSize:        2048,
+			ActualRespBytes: 2048,
+			IsPartial:       0,
+			ClientType:      ClientAWSCLI,
 		}
 
+		assert.Equal(t, uint64(1000000), event.TimestampUs)
 		assert.Equal(t, uint64(5000), event.LatencyUs)
 		assert.Equal(t, uint32(12345), event.PID)
+		assert.Equal(t, uint32(3), event.FD)
 		assert.Equal(t, uint32(1024), event.ReqSize)
 		assert.Equal(t, uint32(2048), event.RespSize)
 		assert.Equal(t, uint8(ClientAWSCLI), event.ClientType)
@@ -59,25 +69,12 @@ func TestRawEvent(t *testing.T) {
 		assert.Equal(t, "python3", comm)
 	})
 
-	t.Run("request_and_response_are_bounded_by_their_lengths", func(t *testing.T) {
+	t.Run("data_field", func(t *testing.T) {
 		event := RawEvent{}
-		// Bytes left in the capture buffers by an earlier, longer request
-		// must not be read as part of this one.
-		copy(event.Data[:], "GET /other-bucket/other-key HTTP/1.1\r\nHost: stale\r\n\r\n")
-		copy(event.RespData[:], "HTTP/1.1 500 Internal Server Error\r\n\r\n")
+		copy(event.Data[:], []byte("GET /bucket/key HTTP/1.1"))
 
-		event.SetRequest([]byte("GET /bucket/key HTTP/1.1"))
-		event.SetResponse([]byte("HTTP/1.1 200"))
-
-		assert.Equal(t, "GET /bucket/key HTTP/1.1", string(event.Request()))
-		assert.Equal(t, "HTTP/1.1 200", string(event.Response()))
-	})
-
-	t.Run("lengths_beyond_the_buffers_are_clamped", func(t *testing.T) {
-		event := RawEvent{ReqLen: 0xffff, RespLen: 0xffff}
-
-		assert.Len(t, event.Request(), len(event.Data))
-		assert.Len(t, event.Response(), len(event.RespData))
+		data := string(event.Data[:24])
+		assert.Equal(t, "GET /bucket/key HTTP/1.1", data)
 	})
 }
 
@@ -433,4 +430,58 @@ func BenchmarkEventProcessing(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		tracer.InjectEvent(events[i%len(events)])
 	}
+}
+
+// TestParseRawEvent checks the fixed-offset decoder against the
+// reflection-based encoding/binary layout of the same struct.
+func TestParseRawEvent(t *testing.T) {
+	want := RawEvent{
+		TimestampUs:     1111,
+		LatencyUs:       2222,
+		PID:             3333,
+		TID:             4444,
+		FD:              5,
+		Comm:            [16]byte{'p', 'y', 't', 'h', 'o', 'n', '3'},
+		ReqSize:         760,
+		RespSize:        4096,
+		ActualRespBytes: 4096,
+		IsPartial:       1,
+		ClientType:      ClientBoto3,
+		EarlyLen:        5,
+	}
+	copy(want.Data[:], "GET /b/k HTTP/1.1\r\n")
+	want.Data[len(want.Data)-1] = 'X'
+	copy(want.RespData[:], "HTTP/1.1 200 OK\r\n")
+	want.RespData[len(want.RespData)-1] = 'Y'
+	copy(want.EarlyResp[:], "HTTP/")
+	want.EarlyResp[len(want.EarlyResp)-1] = 'Z'
+
+	var buf bytes.Buffer
+	require.NoError(t, binary.Write(&buf, binary.LittleEndian, &want))
+	buf.Write([]byte{0, 0, 0, 0}) // C struct tail padding
+
+	got, err := parseRawEvent(buf.Bytes())
+	require.NoError(t, err)
+	assert.Equal(t, want, *got)
+
+	_, err = parseRawEvent(buf.Bytes()[:100])
+	assert.Error(t, err)
+}
+
+// TestRawEventMatchesBPFLayout pins RawEvent to the bpf2go-generated
+// struct event_t so a change to either side fails here, not in production.
+func TestRawEventMatchesBPFLayout(t *testing.T) {
+	var r RawEvent
+	var b bpfEventT
+	assert.Equal(t, unsafe.Sizeof(b), unsafe.Sizeof(r))
+	assert.Equal(t, unsafe.Offsetof(b.Comm), unsafe.Offsetof(r.Comm))
+	assert.Equal(t, unsafe.Offsetof(b.ReqSize), unsafe.Offsetof(r.ReqSize))
+	assert.Equal(t, unsafe.Offsetof(b.ClientType), unsafe.Offsetof(r.ClientType))
+	assert.Equal(t, unsafe.Offsetof(b.EarlyLen), unsafe.Offsetof(r.EarlyLen))
+	assert.Equal(t, unsafe.Offsetof(b.Data), unsafe.Offsetof(r.Data))
+	assert.Equal(t, unsafe.Offsetof(b.RespData), unsafe.Offsetof(r.RespData))
+	assert.Equal(t, unsafe.Offsetof(b.EarlyResp), unsafe.Offsetof(r.EarlyResp))
+	assert.Equal(t, len(b.Data), len(r.Data))
+	assert.Equal(t, len(b.RespData), len(r.RespData))
+	assert.Equal(t, len(b.EarlyResp), len(r.EarlyResp))
 }
