@@ -100,11 +100,11 @@ Enable them only if your Prometheus can handle the cardinality of your bucket co
 |------|-----------|----------|--------|
 | `GET_OBJECT`, `GET_OBJECT_RANGE`, `PUT_OBJECT`, `COPY_OBJECT` | `MPU_CREATE`, `MPU_PART`, `MPU_COMPLETE`, `MPU_ABORT`, `MPU_LIST`, `MPU_LIST_PARTS` | `HEAD_OBJECT`, `LIST_PREFIX`, `LIST_OBJECTS`, `LIST_BUCKETS`, `DELETE_OBJECT`, `DELETE_OBJECTS` (batch) | `CREATE_BUCKET`, `DELETE_BUCKET`, `HEAD_BUCKET`, `BUCKET_CONFIG` |
 
-Go clients (`mc`, `s5cmd`, `rclone`, SDK-based services) are traced over TLS through their built-in `crypto/tls`, including stripped release binaries; s3slower attaches when a Go binary starts, so the very first requests of the first run of a new binary can be missed.
+Go clients (`mc`, `s5cmd`, `rclone`, SDK-based services) are traced over TLS through their built-in `crypto/tls`, including stripped release binaries. The binary has to be built with Go 1.17 or later for x86-64; one that cannot be traced gets a one-line warning that says why. s3slower attaches when a Go binary starts, so the very first requests of the first run of a new binary can be missed.
 
 A GET with a `Range` header (or a 206 response) is `GET_OBJECT_RANGE`. Operation detection assumes path-style requests (`/bucket/key`), which the AWS CLI and boto3 use for custom endpoints.
 
-**What latency means.** For GETs, latency is time to first byte: from the request leaving the client to the first bytes of the response. For PUTs and multipart parts it runs from the request head to the response, so it includes uploading the body. Byte counters count payload (bodies), not HTTP headers. Two approximations: responses sent with chunked encoding count only the body bytes that arrive with the response head, and a PUT/POST whose request head is larger than the 2 KB capture with no visible Content-Length reports the size of the write that carried the head.
+**What latency means.** For GETs, latency is time to first byte: from the request leaving the client to the first bytes of the response. For PUTs and multipart parts it runs from the request head to the response, so it includes uploading the body; an interim `100 Continue` is not taken for the response. Time the client spends before it writes the request or after it reads the response is not included, so a client's own timing of the same request can read higher. Only HTTP/1.1 is parsed. Byte counters count payload (bodies), not HTTP headers. Two approximations: responses sent with chunked encoding count only the body bytes that arrive with the response head, and a PUT/POST whose request head is larger than the 2 KB capture with no visible Content-Length reports the size of the write that carried the head.
 
 ## Grafana Dashboard and Demo
 
@@ -179,6 +179,9 @@ Output formats: `--output table` (default), `top`, `simple`, `json`.
 
 - Linux kernel 4.4+ with eBPF support
 - Root privileges (eBPF and uprobe attachment)
+- Go clients: built with Go 1.17 or later for x86-64. A symbol table is not needed.
+
+See [CHANGELOG.md](CHANGELOG.md) for what changed between versions.
 
 ## Build from Source
 
