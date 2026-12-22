@@ -77,7 +77,7 @@ If requests are still lost at a large size, S3Slower is not getting enough CPU t
 
 An S3 client names the bucket in the path (`https://endpoint/bucket/key`, path-style) or in the hostname (`https://bucket.endpoint/key`, virtual-hosted style). S3Slower reports both the same way: the bucket, the endpoint without the bucket, and the path as `/bucket/key`.
 
-- **AWS needs no setup.** Its S3 hostnames are recognised with the bucket in either place: regional, dual-stack, FIPS, accelerate, access points, directory buckets and interface endpoints (PrivateLink), in the commercial, GovCloud, China, European Sovereign Cloud and isolated regions. Calls to other AWS services (DynamoDB, STS, ...) are signed the same way as S3's and are left out.
+- **AWS needs no setup.** Its S3 hostnames are recognised with the bucket in either place: regional, dual-stack, FIPS, accelerate, access points, directory buckets and interface endpoints (PrivateLink), in the commercial, GovCloud, China, European Sovereign Cloud and isolated regions. Calls to other AWS services (DynamoDB, STS, ...) are signed the same way as S3's and are left out. A load balancer or an EC2 instance of your own that is reached by its AWS name (`….elb.amazonaws.com`, `….compute.amazonaws.com`) is treated like any other hostname.
 - **An endpoint of your own is read as path-style** unless you list it. Path-style is what the AWS CLI and boto3 send to an endpoint given by URL. Other SDKs put the bucket in the hostname when the endpoint has a wildcard DNS record. If clients reach yours that way, name it:
 
 ```yaml

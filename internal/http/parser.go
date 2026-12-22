@@ -245,9 +245,27 @@ func splitPath(target string) (path string, params map[string]bool) {
 		if eq := strings.Index(kv, "="); eq != -1 {
 			kv = kv[:eq]
 		}
-		params[strings.ToLower(kv)] = true
+		// What signs a request in its URL is left out: a presigned
+		// request is for what the same request with its signature in
+		// the headers is for.
+		if name := strings.ToLower(kv); !isAuthParam(name) {
+			params[name] = true
+		}
 	}
 	return path, params
+}
+
+// isAuthParam reports whether a (lowercased) query parameter is one that
+// a presigned URL adds: X-Amz-Algorithm, X-Amz-Credential,
+// X-Amz-Signature, X-Amz-Security-Token and the headers signed along
+// with them, the same for Google's interoperable API, and the three of
+// the older signature. They say who is asking, not what for.
+func isAuthParam(name string) bool {
+	switch name {
+	case "awsaccesskeyid", "signature", "expires", "googleaccessid":
+		return true
+	}
+	return strings.HasPrefix(name, "x-amz-") || strings.HasPrefix(name, "x-goog-")
 }
 
 // isBucketOnlyPath returns true if the path contains only a bucket name

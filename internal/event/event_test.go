@@ -491,6 +491,17 @@ func TestParseFromRaw_IsS3Traffic(t *testing.T) {
 			want:    false,
 		},
 		{
+			name: "s3_server_behind_an_aws_load_balancer_signed",
+			request: "PUT /my-bucket/report.csv HTTP/1.1\r\nHost: minio-1234567890.us-east-1.elb.amazonaws.com\r\n" +
+				"Authorization: AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20260101/us-east-1/s3/aws4_request\r\n\r\n",
+			want: true,
+		},
+		{
+			name:    "web_server_behind_an_aws_load_balancer",
+			request: "GET /index.html HTTP/1.1\r\nHost: web-1234567890.us-east-1.elb.amazonaws.com\r\nUser-Agent: curl/8.0\r\n\r\n",
+			want:    false,
+		},
+		{
 			name:      "listed_endpoint_unsigned",
 			endpoints: []string{"s3.example.com"},
 			request:   "GET /a.jpg HTTP/1.1\r\nHost: photos.s3.example.com\r\n\r\n",

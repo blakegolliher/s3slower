@@ -12,7 +12,8 @@
 ### Fixed
 
 - **Requests with the bucket in the hostname were misreported**, which is how AWS SDKs address AWS. `PUT /report.csv` to `my-bucket.s3.us-east-1.amazonaws.com` was reported as `CREATE_BUCKET` on a bucket named `report.csv`; a GET of the same key as `LIST_OBJECTS`, a DELETE as `DELETE_BUCKET`; and `/logs/2026/app.log` as an object in bucket `logs`. The bucket is now taken from the hostname for AWS's S3 endpoints and for the ones listed in `s3_endpoints`.
-- **Calls to other AWS services were reported as S3.** DynamoDB, STS, Lambda and the rest sign their requests the way S3 does, and showed up as `UNKNOWN` or as object operations on made-up buckets. Requests to an AWS hostname that is not an S3 endpoint are now left out.
+- **Presigned requests about a bucket were reported as `BUCKET_CONFIG`.** The parameters that sign a URL were taken for a request for one of the bucket's settings, so a presigned listing of a bucket, and a presigned create or delete of one, got that name. What signs a request no longer has a say in what it is.
+- **Calls to other AWS services were reported as S3.** DynamoDB, STS, Lambda and the rest sign their requests the way S3 does, and showed up as `UNKNOWN` or as object operations on made-up buckets. Requests to an AWS hostname that is not an S3 endpoint are now left out. The names of load balancers, EC2 instances and endpoint services under AWS's domain are not taken for AWS services: an S3 server of your own behind one is reported as before.
 - **Unsigned requests to AWS S3 were not reported**, for example `aws s3 cp --no-sign-request` from a public bucket. A request to a hostname known to be an S3 endpoint is now reported whether or not it is signed.
 - `LIST_BUCKETS` on an endpoint reached by name was reported with the first part of the hostname as its bucket and the rest as its endpoint.
 
