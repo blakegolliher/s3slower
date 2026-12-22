@@ -139,7 +139,7 @@ type LibraryFinder interface {
 	// FindNSS returns the path to libnspr4.so.
 	FindNSS() (string, error)
 
-	// FindS2N returns the path to an s2n-tls library (AWS CRT _awscrt.abi3.so or libs2n.so).
+	// FindS2N returns the path to an s2n-tls library (a copy of the AWS CRT, or libs2n.so).
 	FindS2N() (string, error)
 
 	// FindGoTLS returns the paths of installed Go programs that are known

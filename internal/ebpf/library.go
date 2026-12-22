@@ -34,32 +34,45 @@ func (f *DefaultLibraryFinder) FindNSS() (string, error) {
 	return findLibrary(ProbeModeNSS)
 }
 
-// FindS2N returns the path to an s2n-tls library (AWS CRT or system libs2n).
-func (f *DefaultLibraryFinder) FindS2N() (string, error) {
-	// AWS CLI v2 bundles s2n inside _awscrt.abi3.so
-	awsCRTPaths := []string{
-		"/usr/local/aws-cli/v2/current/dist/_awscrt.abi3.so",
+// awsCRTCandidates lists the copies of the AWS Common Runtime that are
+// installed for every program on the host, under root ("" for the host
+// itself): the one the AWS CLI v2 installer brings, then those that pip
+// or a distribution package put into Python's packages directory. The
+// file is _awscrt.abi3.so or, from older builds, a name such as
+// _awscrt.cpython-39-x86_64-linux-gnu.so, and it sits in the packages
+// directory or in awscrt/ under it.
+func awsCRTCandidates(root string) []string {
+	patterns := []string{
+		"/usr/local/aws-cli/v2/current/dist/_awscrt*.so",
+		"/usr/local/aws-cli/v2/*/dist/_awscrt*.so",
 	}
-
-	// Check versioned AWS CLI installs
-	if matches, err := filepath.Glob("/usr/local/aws-cli/v2/*/dist/_awscrt.abi3.so"); err == nil {
-		awsCRTPaths = append(awsCRTPaths, matches...)
-	}
-
-	// Check pip-installed awscrt
-	pipPatterns := []string{
-		"/usr/lib/python*/site-packages/awscrt/_awscrt.abi3.so",
-		"/usr/lib64/python*/site-packages/awscrt/_awscrt.abi3.so",
-		"/usr/local/lib/python*/site-packages/awscrt/_awscrt.abi3.so",
-		"/usr/local/lib/python*/dist-packages/awscrt/_awscrt.abi3.so",
-	}
-	for _, pattern := range pipPatterns {
-		if matches, err := filepath.Glob(pattern); err == nil {
-			awsCRTPaths = append(awsCRTPaths, matches...)
+	for _, lib := range []string{"/usr/lib", "/usr/lib64", "/usr/local/lib", "/usr/local/lib64"} {
+		for _, packages := range []string{"site-packages", "dist-packages"} {
+			dir := lib + "/python3*/" + packages
+			patterns = append(patterns, dir+"/_awscrt*.so", dir+"/awscrt/_awscrt*.so")
 		}
 	}
+	var found []string
+	seen := map[string]bool{}
+	for _, pattern := range patterns {
+		matches, err := filepath.Glob(filepath.Join(root, pattern))
+		if err != nil {
+			continue
+		}
+		for _, path := range matches {
+			if !seen[path] {
+				seen[path] = true
+				found = append(found, path)
+			}
+		}
+	}
+	return found
+}
 
-	for _, path := range awsCRTPaths {
+// FindS2N returns the path to an s2n-tls library: the first copy of the
+// AWS Common Runtime that has s2n in it, or else the system's libs2n.
+func (f *DefaultLibraryFinder) FindS2N() (string, error) {
+	for _, path := range awsCRTCandidates("") {
 		if hasS2NSymbols(path) {
 			return path, nil
 		}

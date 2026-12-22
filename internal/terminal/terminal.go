@@ -299,6 +299,8 @@ func abbreviateOp(op string) string {
 		return "HEAD_BKT"
 	case "BUCKET_CONFIG":
 		return "BKT_CFG"
+	case "OBJECT_CONFIG":
+		return "OBJ_CFG"
 	default:
 		return op
 	}
