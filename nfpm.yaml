@@ -63,11 +63,11 @@ contents:
       owner: root
       group: root
 
-  # Create log directory
+  # Create log directory. The log names every user's buckets and keys.
   - dst: /var/log/s3slower
     type: dir
     file_info:
-      mode: 0755
+      mode: 0750
       owner: root
       group: root
 

@@ -2,6 +2,7 @@
 package http
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -242,145 +243,6 @@ func TestParseResponse_HeaderLen(t *testing.T) {
 	assert.Equal(t, 0, r.HeaderLen, "truncated head has no known header length")
 }
 
-// TestParseBucketEndpoint tests the ParseBucketEndpoint function.
-func TestParseBucketEndpoint(t *testing.T) {
-	tests := []struct {
-		name         string
-		host         string
-		path         string
-		wantBucket   string
-		wantEndpoint string
-	}{
-		// Path-style URLs
-		{
-			name:         "path_style_simple",
-			host:         "s3.amazonaws.com",
-			path:         "/mybucket/mykey.txt",
-			wantBucket:   "mybucket",
-			wantEndpoint: "s3.amazonaws.com",
-		},
-		{
-			name:         "path_style_nested_key",
-			host:         "s3.amazonaws.com",
-			path:         "/bucket/dir/subdir/key.txt",
-			wantBucket:   "bucket",
-			wantEndpoint: "s3.amazonaws.com",
-		},
-		{
-			name:         "path_style_bucket_only",
-			host:         "s3.amazonaws.com",
-			path:         "/mybucket",
-			wantBucket:   "mybucket",
-			wantEndpoint: "s3.amazonaws.com",
-		},
-		{
-			name:         "path_style_with_query_string",
-			host:         "s3.amazonaws.com",
-			path:         "/mybucket/mykey?uploadId=abc123",
-			wantBucket:   "mybucket",
-			wantEndpoint: "s3.amazonaws.com",
-		},
-
-		// Virtual-host style (used only for root path)
-		{
-			name:         "virtual_host_style_root_path",
-			host:         "mybucket.s3.amazonaws.com",
-			path:         "/",
-			wantBucket:   "mybucket",
-			wantEndpoint: "s3.amazonaws.com",
-		},
-		{
-			name:         "virtual_host_style_regional",
-			host:         "mybucket.s3.us-west-2.amazonaws.com",
-			path:         "/",
-			wantBucket:   "mybucket",
-			wantEndpoint: "s3.us-west-2.amazonaws.com",
-		},
-		{
-			name:         "virtual_host_style_minio",
-			host:         "mybucket.minio.local",
-			path:         "/",
-			wantBucket:   "mybucket",
-			wantEndpoint: "minio.local",
-		},
-
-		// Path-style takes precedence
-		{
-			name:         "path_style_takes_precedence",
-			host:         "mybucket.s3.amazonaws.com",
-			path:         "/otherbucket/key",
-			wantBucket:   "otherbucket",
-			wantEndpoint: "mybucket.s3.amazonaws.com",
-		},
-
-		// Edge cases
-		{
-			name:         "empty_host_and_path",
-			host:         "",
-			path:         "",
-			wantBucket:   "",
-			wantEndpoint: "",
-		},
-		{
-			name:         "simple_host_no_subdomain",
-			host:         "localhost",
-			path:         "/mybucket/key",
-			wantBucket:   "mybucket",
-			wantEndpoint: "localhost",
-		},
-		{
-			name:         "host_with_port",
-			host:         "localhost:9000",
-			path:         "/mybucket/key",
-			wantBucket:   "mybucket",
-			wantEndpoint: "localhost:9000",
-		},
-		{
-			name:         "list_operation_path",
-			host:         "s3.amazonaws.com",
-			path:         "/mybucket?list-type=2&prefix=myprefix/",
-			wantBucket:   "mybucket",
-			wantEndpoint: "s3.amazonaws.com",
-		},
-		{
-			name:         "multipart_upload_path",
-			host:         "s3.amazonaws.com",
-			path:         "/mybucket/mykey?uploads",
-			wantBucket:   "mybucket",
-			wantEndpoint: "s3.amazonaws.com",
-		},
-		{
-			name:         "ipv4_host",
-			host:         "192.168.1.100",
-			path:         "/mybucket/key",
-			wantBucket:   "mybucket",
-			wantEndpoint: "192.168.1.100",
-		},
-		{
-			name:         "ipv6_host",
-			host:         "[::1]",
-			path:         "/mybucket/key",
-			wantBucket:   "mybucket",
-			wantEndpoint: "[::1]",
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			bucket, endpoint := ParseBucketEndpoint(tt.host, tt.path)
-			assert.Equal(t, tt.wantBucket, bucket, "bucket mismatch")
-			assert.Equal(t, tt.wantEndpoint, endpoint, "endpoint mismatch")
-		})
-	}
-}
-
-// TestParseBucketEndpoint_Unicode tests Unicode bucket name handling.
-func TestParseBucketEndpoint_Unicode(t *testing.T) {
-	bucket, endpoint := ParseBucketEndpoint("s3.amazonaws.com", "/тест/key")
-	assert.Equal(t, "тест", bucket)
-	assert.Equal(t, "s3.amazonaws.com", endpoint)
-}
-
 // TestDetectS3Operation tests the DetectS3Operation function.
 func TestDetectS3Operation(t *testing.T) {
 	tests := []struct {
@@ -476,4 +338,52 @@ func TestParseResponse_InterimThenFinal(t *testing.T) {
 
 	r = ParseResponse([]byte(interim))
 	assert.Equal(t, 100, r.StatusCode, "a lone interim head is still reported as such")
+}
+
+// TestDetectS3OperationIgnoresHowARequestIsSigned: a presigned request,
+// with its signature in the query, is the operation that the same
+// request signed in its headers is.
+func TestDetectS3OperationIgnoresHowARequestIsSigned(t *testing.T) {
+	signatures := map[string]string{
+		"sigv4": "X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKIAIOSFODNN7EXAMPLE%2F20260101%2Fus-east-1%2Fs3%2Faws4_request" +
+			"&X-Amz-Date=20260101T000000Z&X-Amz-Expires=600&X-Amz-SignedHeaders=host&X-Amz-Security-Token=FwoGZXIvYXdzEXAMPLE&X-Amz-Signature=abc123",
+		"sigv2":  "AWSAccessKeyId=AKIAIOSFODNN7EXAMPLE&Signature=abc%3D&Expires=1790000000",
+		"google": "X-Goog-Algorithm=GOOG4-RSA-SHA256&X-Goog-Credential=example&X-Goog-Date=20260101T000000Z&X-Goog-Expires=600&X-Goog-SignedHeaders=host&X-Goog-Signature=abc123",
+	}
+	requests := []struct{ method, target string }{
+		{"GET", "/"},
+		{"GET", "/?max-buckets=100"},
+		{"GET", "/bucket"},
+		{"GET", "/bucket/"},
+		{"GET", "/bucket?prefix=a%2F"},
+		{"GET", "/bucket?list-type=2"},
+		{"GET", "/bucket?location"},
+		{"GET", "/bucket?uploads"},
+		{"PUT", "/bucket"},
+		{"DELETE", "/bucket"},
+		{"HEAD", "/bucket"},
+		{"GET", "/bucket/key"},
+		{"GET", "/bucket/key?versionId=3"},
+		{"PUT", "/bucket/key"},
+		{"PUT", "/bucket/key?partNumber=1&uploadId=abc"},
+		{"DELETE", "/bucket/key"},
+		{"DELETE", "/bucket/key?uploadId=abc"},
+		{"POST", "/bucket/key?uploads"},
+		{"POST", "/bucket?delete"},
+	}
+	for name, signature := range signatures {
+		for _, r := range requests {
+			signed := r.target + "?" + signature
+			if strings.Contains(r.target, "?") {
+				signed = r.target + "&" + signature
+			}
+			assert.Equal(t, DetectS3Operation(r.method, r.target), DetectS3Operation(r.method, signed),
+				"%s %s, presigned with %s", r.method, r.target, name)
+		}
+	}
+	// And the unsigned ones are what they should be.
+	assert.Equal(t, OpListBuckets, DetectS3Operation("GET", "/"))
+	assert.Equal(t, OpListObjects, DetectS3Operation("GET", "/bucket"))
+	assert.Equal(t, OpCreateBucket, DetectS3Operation("PUT", "/bucket"))
+	assert.Equal(t, OpDeleteBucket, DetectS3Operation("DELETE", "/bucket"))
 }

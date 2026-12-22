@@ -39,9 +39,21 @@ func (b *syncBuffer) Lines() []string {
 	return strings.Split(strings.TrimSpace(b.buf.String()), "\n")
 }
 
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
 // startRunner runs r with a mock tracer and JSON output captured in the
 // returned buffer. stop cancels Run and returns its error.
 func startRunner(t *testing.T, r *Runner) (tracer *ebpf.MockTracer, out *syncBuffer, stop func() error) {
+	t.Helper()
+	return startRunnerWithOutput(t, r, terminal.OutputModeJSON)
+}
+
+// startRunnerWithOutput is startRunner with the output format of choice.
+func startRunnerWithOutput(t *testing.T, r *Runner, mode terminal.OutputMode) (tracer *ebpf.MockTracer, out *syncBuffer, stop func() error) {
 	t.Helper()
 
 	tracer = ebpf.NewMockTracer()
@@ -49,7 +61,7 @@ func startRunner(t *testing.T, r *Runner) (tracer *ebpf.MockTracer, out *syncBuf
 		return ebpf.NewPipelineWithTracer(tracer, ebpf.NewMockLibraryFinder(), cfg), nil
 	}
 	out = &syncBuffer{}
-	r.terminal = terminal.NewWriter(out, terminal.OutputModeJSON, 0)
+	r.terminal = terminal.NewWriter(out, mode, 0)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	runErr := make(chan error, 1)

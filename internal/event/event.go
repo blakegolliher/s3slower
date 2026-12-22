@@ -23,7 +23,11 @@ type S3Event struct {
 	ClientType string // well-known client (awscli, boto3, ...) or Process
 
 	// Request details
-	Method    string
+	Method string
+	// Path is the request target in path-style form, /bucket/key?query,
+	// also for a request that had its bucket in the hostname. Of the
+	// query only S3's own parameters are kept (http.SanitizeTarget), so
+	// that no output can leak the signature of a presigned URL.
 	Path      string
 	Range     string // Range header of a ranged GET, e.g. "bytes=0-65535"
 	Operation http.S3Operation
@@ -50,12 +54,15 @@ func NewS3Event() *S3Event {
 	}
 }
 
-// ParseFromRaw populates the event from raw HTTP request data.
-func (e *S3Event) ParseFromRaw(data []byte) {
+// ParseFromRaw populates the event from raw HTTP request data. endpoints
+// are the S3 endpoints the operator listed; nil is fine.
+func (e *S3Event) ParseFromRaw(data []byte, endpoints http.Endpoints) {
 	req := http.ParseRequest(data)
+	addr := endpoints.Resolve(req.Method, req.Host, req.Path)
+	req.Path = addr.Target
 
 	e.Method = req.Method
-	e.Path = req.Path
+	e.Path = http.SanitizeTarget(addr.Target)
 	e.Range = req.Range
 
 	// RequestSize arrives as the size of the write that carried the
@@ -72,8 +79,19 @@ func (e *S3Event) ParseFromRaw(data []byte) {
 	}
 
 	e.Operation = http.ClassifyRequest(req)
-	e.Bucket, e.Endpoint = http.ParseBucketEndpoint(req.Host, req.Path)
-	e.IsS3Traffic = http.IsLikelyS3Traffic(data)
+	e.Bucket, e.Endpoint = addr.Bucket, addr.Endpoint
+
+	// The host settles it when it is known. Other AWS services sign their
+	// requests the way S3 does, so the headers cannot tell them apart; and
+	// an unsigned read of a public bucket has no such headers at all.
+	switch addr.Host {
+	case http.HostS3:
+		e.IsS3Traffic = true
+	case http.HostNotS3:
+		e.IsS3Traffic = false
+	default:
+		e.IsS3Traffic = http.IsLikelyS3Traffic(data)
+	}
 }
 
 // ParseStatusCode extracts the status code and payload size from response

@@ -78,6 +78,7 @@ func newRunCommand() *cobra.Command {
 		debug        bool
 		outputFormat string
 		perfBufferKB int
+		s3Endpoints  []string
 	)
 
 	cmd := &cobra.Command{
@@ -153,6 +154,7 @@ to enable metrics collection.`,
 				// default to keep cardinality bounded; the operator opts
 				// in via metrics.labels.
 				cfg.MetricsOptionalLabels = appCfg.Metrics.Labels
+				cfg.S3Endpoints = appCfg.S3Endpoints
 			}
 
 			// Apply CLI flags (override config file)
@@ -193,6 +195,9 @@ to enable metrics collection.`,
 			}
 			if cmd.Flags().Changed("perf-buffer-kb") {
 				cfg.PerfBufferKB = perfBufferKB
+			}
+			if cmd.Flags().Changed("s3-endpoints") {
+				cfg.S3Endpoints = s3Endpoints
 			}
 
 			// Logging settings
@@ -241,6 +246,8 @@ to enable metrics collection.`,
 	cmd.Flags().IntVar(&perfBufferKB, "perf-buffer-kb", ebpf.DefaultPerfBufferKB,
 		fmt.Sprintf("Per-CPU perf ring size in KiB (%d-%d, rounded up to a power of two); "+
 			"raise it if events are being lost", ebpf.MinPerfBufferKB, ebpf.MaxPerfBufferKB))
+	cmd.Flags().StringSliceVar(&s3Endpoints, "s3-endpoints", nil,
+		"S3 endpoints that are also reached as <bucket>.<endpoint> (e.g., s3.example.com); AWS needs none")
 
 	return cmd
 }
@@ -253,6 +260,7 @@ func newAttachCommand() *cobra.Command {
 		logDir     string
 		noLog      bool
 		perfBufKB  int
+		endpoints  []string
 	)
 
 	cmd := &cobra.Command{
@@ -277,6 +285,7 @@ The tracer will automatically detect the TLS library used.`,
 			cfg.MinLatencyMs = minLatency
 			cfg.EnablePrometheus = false
 			cfg.PerfBufferKB = perfBufKB
+			cfg.S3Endpoints = endpoints
 
 			if noLog {
 				cfg.EnableLogging = false
@@ -302,6 +311,8 @@ The tracer will automatically detect the TLS library used.`,
 	cmd.Flags().BoolVar(&noLog, "no-log", false, "Disable file logging")
 	cmd.Flags().IntVar(&perfBufKB, "perf-buffer-kb", ebpf.DefaultPerfBufferKB,
 		fmt.Sprintf("Per-CPU perf ring size in KiB (%d-%d, rounded up to a power of two)", ebpf.MinPerfBufferKB, ebpf.MaxPerfBufferKB))
+	cmd.Flags().StringSliceVar(&endpoints, "s3-endpoints", nil,
+		"S3 endpoints that are also reached as <bucket>.<endpoint> (e.g., s3.example.com); AWS needs none")
 
 	return cmd
 }

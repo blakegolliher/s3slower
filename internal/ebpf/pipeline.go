@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/s3slower/s3slower/internal/event"
+	httputil "github.com/s3slower/s3slower/internal/http"
 )
 
 // DropCallback is invoked whenever an event is dropped either at the
@@ -34,6 +35,7 @@ type Pipeline struct {
 	minLatencyUs  uint64
 	libraryPath   string
 	libraryFinder LibraryFinder
+	s3Endpoints   httputil.Endpoints
 
 	// procRoot is where the kernel lists the processes of the host: /proc.
 	// It is empty in a pipeline built on mocks, which then takes no notice
@@ -93,6 +95,10 @@ type PipelineConfig struct {
 	// PerfBufferKB is the per-CPU perf ring size in KiB; zero selects
 	// DefaultPerfBufferKB. See PerfBufferBytes.
 	PerfBufferKB int
+
+	// S3Endpoints are the S3 endpoints the operator listed, which may
+	// carry the bucket in the hostname. AWS's are known without it.
+	S3Endpoints httputil.Endpoints
 }
 
 const defaultBufferSize = 100
@@ -135,6 +141,7 @@ func newPipeline(tracer Tracer, finder LibraryFinder, config PipelineConfig) *Pi
 		minLatencyUs:  config.MinLatencyMs * 1000,
 		libraryPath:   config.LibraryPath,
 		libraryFinder: finder,
+		s3Endpoints:   config.S3Endpoints,
 		debug:         config.Debug,
 		stopCh:        make(chan struct{}),
 	}
@@ -276,7 +283,7 @@ func (p *Pipeline) handleEvent(raw *RawEvent) {
 
 	// The BPF program copies only the bytes each call transferred, so
 	// parse just those; the rest of each buffer is stale scratch space.
-	s3event.ParseFromRaw(raw.Data[:min(int(raw.ReqSize), len(raw.Data))])
+	s3event.ParseFromRaw(raw.Data[:min(int(raw.ReqSize), len(raw.Data))], p.s3Endpoints)
 	s3event.ParseStatusCode(raw.RespData[:min(int(raw.RespSize), len(raw.RespData))],
 		raw.EarlyResp[:min(int(raw.EarlyLen), len(raw.EarlyResp))])
 

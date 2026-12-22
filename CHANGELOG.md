@@ -1,5 +1,38 @@
 # Changelog
 
+## Unreleased
+
+### Security
+
+- **Presigned URLs were written to a log that every local user could read.** The request log held each request's whole query string, which for a presigned URL includes its signature, access key ID and session token, and the files were created readable by everyone (mode 0644, in a 0755 directory). Whoever read a line could repeat that request until the URL expired. Now:
+  - Of a query string only S3's own parameters are kept (prefix, part number, upload ID, version ID and the like). This is done where the request is parsed, so it holds for the log, for `--output json` and `simple`, and for the journal.
+  - Log files are created with mode 0640, and the log directory with 0750, by S3Slower and by the package.
+  - Logs left by earlier versions are made unreadable to other users when S3Slower starts. The signatures already in them stay there: **delete the old files in `/var/log/s3slower/` if presigned URLs used on the host could still be valid.**
+
+### Fixed
+
+- **Requests with the bucket in the hostname were misreported**, which is how AWS SDKs address AWS. `PUT /report.csv` to `my-bucket.s3.us-east-1.amazonaws.com` was reported as `CREATE_BUCKET` on a bucket named `report.csv`; a GET of the same key as `LIST_OBJECTS`, a DELETE as `DELETE_BUCKET`; and `/logs/2026/app.log` as an object in bucket `logs`. The bucket is now taken from the hostname for AWS's S3 endpoints and for the ones listed in `s3_endpoints`.
+- **Presigned requests about a bucket were reported as `BUCKET_CONFIG`.** The parameters that sign a URL were taken for a request for one of the bucket's settings, so a presigned listing of a bucket, and a presigned create or delete of one, got that name. What signs a request no longer has a say in what it is.
+- **Calls to other AWS services were reported as S3.** DynamoDB, STS, Lambda and the rest sign their requests the way S3 does, and showed up as `UNKNOWN` or as object operations on made-up buckets. Requests to an AWS hostname that is not an S3 endpoint are now left out. The names of load balancers, EC2 instances and endpoint services under AWS's domain are not taken for AWS services: an S3 server of your own behind one is reported as before.
+- **Unsigned requests to AWS S3 were not reported**, for example `aws s3 cp --no-sign-request` from a public bucket. A request to a hostname known to be an S3 endpoint is now reported whether or not it is signed.
+- `LIST_BUCKETS` on an endpoint reached by name was reported with the first part of the hostname as its bucket and the rest as its endpoint.
+
+### Added
+
+- **`s3_endpoints` / `--s3-endpoints`** names S3 endpoints of your own that clients also reach as `<bucket>.<endpoint>`. AWS's hostnames need no entry. See "Bucket in the hostname" in the README.
+
+### Changed
+
+- **The path of a request is always shown as `/bucket/key`**, in the log and in `--output json` and `simple`, also when the bucket was in the hostname, and with only S3's own query parameters.
+- **A request for `/` on a hostname that is neither AWS's nor listed** is still taken to have its bucket in the hostname, unless it can be `LIST_BUCKETS`. Its operation is now the bucket's: `HEAD /` is `HEAD_BUCKET` (was `HEAD_OBJECT`), `PUT /` is `CREATE_BUCKET` (was `PUT_OBJECT`), `DELETE /` is `DELETE_BUCKET`, and `GET /?uploads` is `MPU_LIST` (was `LIST_BUCKETS`).
+- The package creates `/var/log/s3slower` with mode 0750 (was 0755).
+
+### Known issues
+
+- An endpoint of your own that carries the bucket in the hostname has to be listed in `s3_endpoints`. Nothing in a request says where the endpoint's name starts, so without the entry it is read as path-style and misreported as described above.
+- Only AWS's hostnames are built in. Other providers that put the bucket in the hostname need an entry in `s3_endpoints`.
+- Against AWS itself the regional, dual-stack, FIPS, accelerate, global (`s3.amazonaws.com`) and older `s3-<region>` hostnames were tested, with the bucket in the hostname and in the path. Access point, directory bucket and interface endpoint (PrivateLink) hostnames, and those of the regions outside the commercial ones, are recognised by their form and covered by unit tests only, which hold every hostname the AWS SDK for Python builds for them.
+
 ## 2.2.0
 
 ### Added

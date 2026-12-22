@@ -162,40 +162,6 @@ func ParseResponse(raw []byte) Response {
 	return r
 }
 
-// ParseBucketEndpoint extracts bucket and endpoint from host and path.
-// Handles both path-style and virtual-host-style URLs.
-func ParseBucketEndpoint(host, path string) (bucket, endpoint string) {
-	if host == "" && path == "" {
-		return "", ""
-	}
-
-	// Strip query string from path
-	pathPart := path
-	if idx := strings.Index(path, "?"); idx != -1 {
-		pathPart = path[:idx]
-	}
-
-	// Try path-style first: /bucket/key
-	if pathPart != "" && pathPart != "/" {
-		parts := strings.SplitN(strings.TrimPrefix(pathPart, "/"), "/", 2)
-		if len(parts) > 0 && parts[0] != "" {
-			return parts[0], host
-		}
-	}
-
-	// Virtual-host-style: bucket.s3.amazonaws.com or bucket.endpoint
-	// Only used when path doesn't contain a bucket
-	// Skip if host is an IP address
-	if strings.Contains(host, ".") && !IsIPAddress(host) {
-		parts := strings.SplitN(host, ".", 2)
-		if len(parts) == 2 {
-			return parts[0], parts[1]
-		}
-	}
-
-	return "", host
-}
-
 // IsIPAddress checks if the given string is an IP address (IPv4 or IPv6),
 // with or without a port suffix (e.g. "1.2.3.4:9000", "[::1]:9000").
 func IsIPAddress(s string) bool {
@@ -279,9 +245,27 @@ func splitPath(target string) (path string, params map[string]bool) {
 		if eq := strings.Index(kv, "="); eq != -1 {
 			kv = kv[:eq]
 		}
-		params[strings.ToLower(kv)] = true
+		// What signs a request in its URL is left out: a presigned
+		// request is for what the same request with its signature in
+		// the headers is for.
+		if name := strings.ToLower(kv); !isAuthParam(name) {
+			params[name] = true
+		}
 	}
 	return path, params
+}
+
+// isAuthParam reports whether a (lowercased) query parameter is one that
+// a presigned URL adds: X-Amz-Algorithm, X-Amz-Credential,
+// X-Amz-Signature, X-Amz-Security-Token and the headers signed along
+// with them, the same for Google's interoperable API, and the three of
+// the older signature. They say who is asking, not what for.
+func isAuthParam(name string) bool {
+	switch name {
+	case "awsaccesskeyid", "signature", "expires", "googleaccessid":
+		return true
+	}
+	return strings.HasPrefix(name, "x-amz-") || strings.HasPrefix(name, "x-goog-")
 }
 
 // isBucketOnlyPath returns true if the path contains only a bucket name
@@ -292,8 +276,10 @@ func isBucketOnlyPath(path string) bool {
 	return len(parts) == 1 && parts[0] != ""
 }
 
-// DetectS3Operation determines the S3 operation from method and path,
-// assuming path-style addressing (/bucket/key).
+// DetectS3Operation determines the S3 operation from method and target.
+// The target has to be path-style (/bucket/key): for a request that had
+// its bucket in the hostname, pass the Target that Endpoints.Resolve
+// returns.
 func DetectS3Operation(method, target string) S3Operation {
 	path, params := splitPath(target)
 	root := path == "" || path == "/"

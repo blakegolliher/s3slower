@@ -15,6 +15,14 @@ min_latency_ms: 0
 # little memory. Memory used = this value x number of CPUs, not swappable.
 # perf_buffer_kb: 512
 
+# S3 endpoints that clients also reach as <bucket>.<endpoint>
+# (virtual-hosted style, which needs a wildcard DNS record for the endpoint).
+# AWS's own hostnames are recognised without being listed. An endpoint that
+# is not listed is read as path-style (<endpoint>/<bucket>/<key>), which is
+# what the AWS CLI and boto3 send to an endpoint given by URL.
+# s3_endpoints:
+#   - s3.example.com
+
 # Process ID to monitor (optional)
 # If not specified, monitors all processes
 # pid: 1234

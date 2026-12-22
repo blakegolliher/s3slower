@@ -43,6 +43,8 @@ Edit `/etc/s3slower/s3slower.yaml`. `min_latency_ms` and `debug` are hot-reloade
 ```yaml
 min_latency_ms: 0             # Only capture requests slower than this
 perf_buffer_kb: 512           # Kernel perf buffer per CPU, in KiB (see below)
+# s3_endpoints:               # Your own endpoints that carry the bucket in the
+#   - s3.example.com          # hostname (see below); AWS needs none
 prometheus:
   prom_exporter_host: "::"    # Listen on all interfaces
   prom_exporter_port: 9000
@@ -70,6 +72,30 @@ The memory is taken at startup and cannot be swapped out: the size times the num
 | 128  | 16 MiB  | 64 MiB | 128 MiB |
 
 If requests are still lost at a large size, S3Slower is not getting enough CPU to keep up with the request rate, and a bigger buffer only delays the loss. Set `min_latency_ms` so that only slow requests are captured: that filter runs in the kernel, so the fast ones never reach the buffer.
+
+### Bucket in the hostname
+
+An S3 client names the bucket in the path (`https://endpoint/bucket/key`, path-style) or in the hostname (`https://bucket.endpoint/key`, virtual-hosted style). S3Slower reports both the same way: the bucket, the endpoint without the bucket, and the path as `/bucket/key`.
+
+- **AWS needs no setup.** Its S3 hostnames are recognised with the bucket in either place: regional, dual-stack, FIPS, accelerate, access points, directory buckets and interface endpoints (PrivateLink), in the commercial, GovCloud, China, European Sovereign Cloud and isolated regions. Calls to other AWS services (DynamoDB, STS, ...) are signed the same way as S3's and are left out. A load balancer or an EC2 instance of your own that is reached by its AWS name (`….elb.amazonaws.com`, `….compute.amazonaws.com`) is treated like any other hostname.
+- **An endpoint of your own is read as path-style** unless you list it. Path-style is what the AWS CLI and boto3 send to an endpoint given by URL. Other SDKs put the bucket in the hostname when the endpoint has a wildcard DNS record. If clients reach yours that way, name it:
+
+```yaml
+s3_endpoints:
+  - s3.example.com        # also matches <bucket>.s3.example.com
+```
+
+`--s3-endpoints s3.example.com` does the same on the command line. The same goes for other providers whose hostnames carry the bucket. A request to a listed endpoint is taken for S3 even if it is not signed.
+
+Without the entry there is no telling where the endpoint's name starts, and a request to `photos.s3.example.com` for `/2024/a.jpg` is reported as bucket `2024` on endpoint `photos.s3.example.com`; one for a top-level key, `/a.jpg`, as an operation on a bucket of that name.
+
+### Request log
+
+Besides the metrics, S3Slower writes one line per request to `/var/log/s3slower/` (`file.samples_path`; `--no-log` turns it off). The log names the buckets and keys of every user's requests on the host, so its files are created for root and root's group only (mode 0640), and so is the directory when S3Slower or the package creates it (0750).
+
+Of a request's query string, the log and every other output keep only S3's own parameters: the listed prefix, the part number, the upload and version IDs and the like. Everything else is dropped, which includes all that a presigned URL adds: its signature, access key ID and session token.
+
+Versions up to 2.2.0 wrote the whole query string to a log every local user could read. On its first start a newer version takes the old files away from other users; it cannot take the signatures out of them. Delete those files if presigned URLs that were used on the host could still be valid.
 
 ## Prometheus Metrics
 
@@ -108,7 +134,7 @@ Each Go program gets a few probes of its own. A program that is still at its pat
 
 This is for Go programs. A program that uses a copy of OpenSSL, GnuTLS or NSS other than the host's own, as most container images and conda environments do, is not traced over HTTPS.
 
-A GET with a `Range` header (or a 206 response) is `GET_OBJECT_RANGE`. Operation detection assumes path-style requests (`/bucket/key`), which the AWS CLI and boto3 use for custom endpoints.
+A GET with a `Range` header (or a 206 response) is `GET_OBJECT_RANGE`. The operation is that of the bucket and key wherever the bucket was named; see [Bucket in the hostname](#bucket-in-the-hostname) for endpoints of your own.
 
 **What latency means.** For GETs, latency is time to first byte: from the request leaving the client to the first bytes of the response. For PUTs and multipart parts it runs from the request head to the response, so it includes uploading the body; an interim `100 Continue` is not taken for the response. Time the client spends before it writes the request or after it reads the response is not included, so a client's own timing of the same request can read higher. Only HTTP/1.1 is parsed. Byte counters count payload (bodies), not HTTP headers. Two approximations: responses sent with chunked encoding count only the body bytes that arrive with the response head, and a PUT/POST whose request head is larger than the 2 KB capture with no visible Content-Length reports the size of the write that carried the head.
 
@@ -179,6 +205,7 @@ Output formats: `--output table` (default), `top`, `simple`, `json`.
 | `--log-dir` | Log directory | /var/log/s3slower |
 | `--no-log` | Disable file logging | false |
 | `--perf-buffer-kb` | Kernel perf buffer per CPU, in KiB; raise it if events are lost | 512 |
+| `--s3-endpoints` | Your own S3 endpoints that carry the bucket in the hostname (e.g. `s3.example.com`) | - |
 | `--debug` | Debug output | false |
 
 ## Requirements
