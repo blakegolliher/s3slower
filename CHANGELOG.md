@@ -30,7 +30,7 @@
 
 - An endpoint of your own that carries the bucket in the hostname has to be listed in `s3_endpoints`. Nothing in a request says where the endpoint's name starts, so without the entry it is read as path-style and misreported as described above.
 - Only AWS's hostnames under `amazonaws.com` and `amazonaws.com.cn` are built in. Other providers that put the bucket in the hostname, and AWS's isolated regions, need an entry in `s3_endpoints`.
-- Against AWS itself this was tested with unsigned reads of a public bucket only (list, head and ranged get, by the AWS CLI, boto3, curl and rclone). Writes, multipart uploads and deletes with the bucket in the hostname were tested against another S3 server, and against AWS-style hostnames pointed at that server.
+- Of AWS's hostname forms only the regional one was tested against AWS itself (`s3.<region>.amazonaws.com`, with the bucket in the hostname and in the path, signed and unsigned). Dual-stack, accelerate, FIPS, access point, directory bucket and China-region hostnames are recognised by their form and covered by unit tests only.
 
 ## 2.2.0
 
