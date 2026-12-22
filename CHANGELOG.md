@@ -29,8 +29,8 @@
 ### Known issues
 
 - An endpoint of your own that carries the bucket in the hostname has to be listed in `s3_endpoints`. Nothing in a request says where the endpoint's name starts, so without the entry it is read as path-style and misreported as described above.
-- Only AWS's hostnames under `amazonaws.com` and `amazonaws.com.cn` are built in. Other providers that put the bucket in the hostname, and AWS's isolated regions, need an entry in `s3_endpoints`.
-- Of AWS's hostname forms only the regional one was tested against AWS itself (`s3.<region>.amazonaws.com`, with the bucket in the hostname and in the path, signed and unsigned). Dual-stack, accelerate, FIPS, access point, directory bucket and China-region hostnames are recognised by their form and covered by unit tests only.
+- Only AWS's hostnames are built in. Other providers that put the bucket in the hostname need an entry in `s3_endpoints`.
+- Against AWS itself the regional, dual-stack, FIPS, accelerate, global (`s3.amazonaws.com`) and older `s3-<region>` hostnames were tested, with the bucket in the hostname and in the path. Access point, directory bucket and interface endpoint (PrivateLink) hostnames, and those of the regions outside the commercial ones, are recognised by their form and covered by unit tests only, which hold every hostname the AWS SDK for Python builds for them.
 
 ## 2.2.0
 

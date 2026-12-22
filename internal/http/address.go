@@ -131,9 +131,22 @@ func (e Endpoints) bucketOf(name string) (bucket string, ok bool) {
 	return bucket, ok
 }
 
-// awsDomains are the domains AWS serves S3 from: the commercial and
-// GovCloud regions, and the China regions.
-var awsDomains = []string{".amazonaws.com", ".amazonaws.com.cn"}
+// awsDomains are the domains AWS serves S3 from, one for each of its
+// partitions: the commercial and GovCloud regions, the China regions, the
+// European Sovereign Cloud, and the isolated regions.
+var awsDomains = []string{
+	".amazonaws.com", ".amazonaws.com.cn", ".amazonaws.eu",
+	".c2s.ic.gov", ".sc2s.sgov.gov", ".cloud.adc-e.uk", ".csp.hci.ic.gov",
+}
+
+// awsServiceDomains are the domains of the dual-stack endpoints of AWS
+// services other than S3 (sts.us-east-2.api.aws), one for each partition.
+// S3's own dual-stack endpoints are in awsDomains
+// (s3.dualstack.us-east-2.amazonaws.com).
+var awsServiceDomains = []string{
+	".api.aws", ".api.amazonwebservices.com.cn", ".api.amazonwebservices.eu",
+	".api.aws.ic.gov", ".api.aws.scloud", ".api.cloud-aws.adc-e.uk", ".api.aws.hci.ic.gov",
+}
 
 // awsBucket reads an AWS hostname. aws reports whether name is in one of
 // AWS's domains and s3 whether it is an S3 endpoint there; bucket is what
@@ -144,7 +157,18 @@ var awsDomains = []string{".amazonaws.com", ".amazonaws.com.cn"}
 // s3-fips, s3-accesspoint, s3express-usw2-az1, ...). A bucket name may
 // contain dots and labels of that form too, so it is the last such label
 // that starts the endpoint.
+//
+// An interface endpoint (PrivateLink) has two labels of its own in front
+// of that one, what it is for and its ID, and a bucket only in front of
+// those:
+//
+//	[my-bucket.]bucket.vpce-0a1b2c3d-4e5f6a7b.s3.us-east-2.vpce.amazonaws.com
 func awsBucket(name string) (bucket string, aws, s3 bool) {
+	for _, domain := range awsServiceDomains {
+		if strings.HasSuffix(name, domain) {
+			return "", true, false
+		}
+	}
 	var rest string
 	for _, domain := range awsDomains {
 		if strings.HasSuffix(name, domain) {
@@ -164,10 +188,35 @@ func awsBucket(name string) (bucket string, aws, s3 bool) {
 			return "", true, false
 		}
 		if label == "s3" || strings.HasPrefix(label, "s3-") || strings.HasPrefix(label, "s3express-") {
-			return strings.Join(labels[:i], "."), true, true
+			front := labels[:i]
+			n := len(front)
+			switch {
+			case n >= 2 && strings.HasPrefix(front[n-1], "vpce-") && hasLabel(labels[i+1:], "vpce"):
+				switch front[n-2] {
+				case "control":
+					return "", true, false
+				case "bucket", "accesspoint":
+					front = front[:n-2]
+				}
+			case n >= 1 && label == "s3-global" && front[n-1] == "accesspoint":
+				// A Multi-Region Access Point:
+				// <alias>.mrap.accesspoint.s3-global.amazonaws.com
+				front = front[:n-1]
+			}
+			return strings.Join(front, "."), true, true
 		}
 	}
 	return "", true, false
+}
+
+// hasLabel reports whether labels holds label.
+func hasLabel(labels []string, label string) bool {
+	for _, l := range labels {
+		if l == label {
+			return true
+		}
+	}
+	return false
 }
 
 // bucketListParams are the query parameters ListBuckets takes, with the

@@ -1,6 +1,8 @@
 package http
 
 import (
+	"encoding/json"
+	"os"
 	"strings"
 	"testing"
 
@@ -109,6 +111,59 @@ func TestResolve(t *testing.T) {
 		},
 
 		// AWS, another service: signed like S3, and not S3.
+		// AWS interface endpoints (PrivateLink): "bucket" and the
+		// endpoint's ID are part of the endpoint, not of the bucket.
+		{
+			name: "aws_vpce_path_style", method: "PUT", host: "bucket.vpce-0a1b2c3d4e5f6a7b8-9c0d1e2f.s3.us-east-2.vpce.amazonaws.com", target: "/my-bucket/report.csv",
+			wantBucket: "my-bucket", wantEndpoint: "bucket.vpce-0a1b2c3d4e5f6a7b8-9c0d1e2f.s3.us-east-2.vpce.amazonaws.com", wantTarget: "/my-bucket/report.csv", wantHost: HostS3,
+		},
+		{
+			name: "aws_vpce_bucket_in_hostname", method: "PUT", host: "my-bucket.bucket.vpce-0a1b2c3d4e5f6a7b8-9c0d1e2f.s3.us-east-2.vpce.amazonaws.com", target: "/report.csv",
+			wantBucket: "my-bucket", wantEndpoint: "bucket.vpce-0a1b2c3d4e5f6a7b8-9c0d1e2f.s3.us-east-2.vpce.amazonaws.com", wantTarget: "/my-bucket/report.csv", wantHost: HostS3,
+		},
+		{
+			name: "aws_vpce_dotted_bucket", host: "my.dotted.bucket.bucket.vpce-0a1b2c3d4e5f6a7b8-9c0d1e2f.s3.us-east-2.vpce.amazonaws.com", target: "/k",
+			wantBucket: "my.dotted.bucket", wantEndpoint: "bucket.vpce-0a1b2c3d4e5f6a7b8-9c0d1e2f.s3.us-east-2.vpce.amazonaws.com", wantTarget: "/my.dotted.bucket/k", wantHost: HostS3,
+		},
+		{
+			name: "aws_vpce_access_point", host: "myap-123456789012.accesspoint.vpce-0a1b2c3d4e5f6a7b8-9c0d1e2f.s3.us-east-2.vpce.amazonaws.com", target: "/k",
+			wantBucket: "myap-123456789012", wantEndpoint: "accesspoint.vpce-0a1b2c3d4e5f6a7b8-9c0d1e2f.s3.us-east-2.vpce.amazonaws.com", wantTarget: "/myap-123456789012/k", wantHost: HostS3,
+		},
+		{
+			name: "aws_vpce_control", host: "control.vpce-0a1b2c3d4e5f6a7b8-9c0d1e2f.s3.us-east-2.vpce.amazonaws.com", target: "/v20180820/jobs",
+			wantBucket: "v20180820", wantEndpoint: "control.vpce-0a1b2c3d4e5f6a7b8-9c0d1e2f.s3.us-east-2.vpce.amazonaws.com", wantTarget: "/v20180820/jobs", wantHost: HostNotS3,
+		},
+		{
+			// Not an interface endpoint: the bucket only looks like one.
+			name: "aws_bucket_named_like_vpce", host: "x.bucket.vpce-1.s3.us-east-2.amazonaws.com", target: "/k",
+			wantBucket: "x.bucket.vpce-1", wantEndpoint: "s3.us-east-2.amazonaws.com", wantTarget: "/x.bucket.vpce-1/k", wantHost: HostS3,
+		},
+		// AWS's other partitions.
+		{
+			name: "aws_european_sovereign_cloud", method: "PUT", host: "my-bucket.s3.eusc-de-east-1.amazonaws.eu", target: "/report.csv",
+			wantBucket: "my-bucket", wantEndpoint: "s3.eusc-de-east-1.amazonaws.eu", wantTarget: "/my-bucket/report.csv", wantHost: HostS3,
+		},
+		{
+			name: "aws_european_sovereign_cloud_path_style", host: "s3.eusc-de-east-1.amazonaws.eu", target: "/my-bucket/k",
+			wantBucket: "my-bucket", wantEndpoint: "s3.eusc-de-east-1.amazonaws.eu", wantTarget: "/my-bucket/k", wantHost: HostS3,
+		},
+		{
+			name: "aws_isolated_region", method: "PUT", host: "my-bucket.s3.us-iso-east-1.c2s.ic.gov", target: "/report.csv",
+			wantBucket: "my-bucket", wantEndpoint: "s3.us-iso-east-1.c2s.ic.gov", wantTarget: "/my-bucket/report.csv", wantHost: HostS3,
+		},
+		{
+			name: "aws_isolated_region_other_service", method: "POST", host: "sts.us-isob-east-1.sc2s.sgov.gov", target: "/",
+			wantBucket: "", wantEndpoint: "sts.us-isob-east-1.sc2s.sgov.gov", wantTarget: "/", wantHost: HostNotS3,
+		},
+		// Other AWS services on their dual-stack endpoints.
+		{
+			name: "aws_sts_dualstack", method: "POST", host: "sts.us-east-2.api.aws", target: "/",
+			wantBucket: "", wantEndpoint: "sts.us-east-2.api.aws", wantTarget: "/", wantHost: HostNotS3,
+		},
+		{
+			name: "aws_dynamodb_dualstack_china", method: "POST", host: "dynamodb.cn-north-1.api.amazonwebservices.com.cn", target: "/",
+			wantBucket: "", wantEndpoint: "dynamodb.cn-north-1.api.amazonwebservices.com.cn", wantTarget: "/", wantHost: HostNotS3,
+		},
 		{
 			name: "aws_dynamodb", method: "POST", host: "dynamodb.us-east-1.amazonaws.com", target: "/",
 			wantBucket: "", wantEndpoint: "dynamodb.us-east-1.amazonaws.com", wantTarget: "/", wantHost: HostNotS3,
@@ -276,6 +331,35 @@ func TestResolve(t *testing.T) {
 // The operation is detected on the path-style target that Resolve returns.
 // These are the requests an AWS SDK sends to AWS; read as path-style, the
 // first four are bucket operations on a bucket named after the key.
+// TestResolveAWSHostnamesFromTheSDK holds Resolve to the requests the AWS
+// SDK for Python builds for each way of addressing S3 in each AWS
+// partition: testdata/gen_aws_hostnames.py writes them down.
+func TestResolveAWSHostnamesFromTheSDK(t *testing.T) {
+	raw, err := os.ReadFile("testdata/aws_hostnames.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var requests []struct{ Host, Method, Target, Bucket string }
+	if err := json.Unmarshal(raw, &requests); err != nil {
+		t.Fatal(err)
+	}
+	if len(requests) < 500 {
+		t.Fatalf("testdata holds %d requests, expected several hundred", len(requests))
+	}
+	wantOp := map[string]S3Operation{"PUT": OpPutObject, "GET": OpListPrefix}
+	for _, r := range requests {
+		got := Endpoints(nil).Resolve(r.Method, r.Host, r.Target)
+		if got.Host != HostS3 || got.Bucket != r.Bucket {
+			t.Errorf("%s %s%s: bucket %q, S3 host %v; want bucket %q on an S3 host",
+				r.Method, r.Host, r.Target, got.Bucket, got.Host == HostS3, r.Bucket)
+			continue
+		}
+		if op := DetectS3Operation(r.Method, got.Target); op != wantOp[r.Method] {
+			t.Errorf("%s %s%s: operation %s, want %s", r.Method, r.Host, r.Target, op, wantOp[r.Method])
+		}
+	}
+}
+
 func TestOperationOfVirtualHostedRequests(t *testing.T) {
 	const host = "my-bucket.s3.us-east-1.amazonaws.com"
 	tests := []struct {
