@@ -138,6 +138,74 @@ func TestResolve(t *testing.T) {
 			name: "aws_bucket_named_like_vpce", host: "x.bucket.vpce-1.s3.us-east-2.amazonaws.com", target: "/k",
 			wantBucket: "x.bucket.vpce-1", wantEndpoint: "s3.us-east-2.amazonaws.com", wantTarget: "/x.bucket.vpce-1/k", wantHost: HostS3,
 		},
+		// A load balancer, an instance or an endpoint service of the
+		// operator's own has a name in AWS's domain too. Any S3 server
+		// can be behind it: it is a hostname like any other, and the
+		// whole of it is the endpoint.
+		{
+			name: "aws_load_balancer", method: "PUT", host: "minio-1234567890.us-east-1.elb.amazonaws.com", target: "/my-bucket/report.csv",
+			wantBucket: "my-bucket", wantEndpoint: "minio-1234567890.us-east-1.elb.amazonaws.com", wantTarget: "/my-bucket/report.csv", wantHost: HostUnknown,
+		},
+		{
+			name: "aws_network_load_balancer", method: "PUT", host: "minio-0123456789abcdef.elb.us-east-1.amazonaws.com", target: "/my-bucket/report.csv",
+			wantBucket: "my-bucket", wantEndpoint: "minio-0123456789abcdef.elb.us-east-1.amazonaws.com", wantTarget: "/my-bucket/report.csv", wantHost: HostUnknown,
+		},
+		{
+			name: "aws_load_balancer_china", method: "GET", host: "minio-1234567890.cn-north-1.elb.amazonaws.com.cn", target: "/my-bucket/k",
+			wantBucket: "my-bucket", wantEndpoint: "minio-1234567890.cn-north-1.elb.amazonaws.com.cn", wantTarget: "/my-bucket/k", wantHost: HostUnknown,
+		},
+		{
+			name: "aws_load_balancer_root_is_not_a_bucket", method: "HEAD", host: "minio-1234567890.us-east-1.elb.amazonaws.com", target: "/",
+			wantBucket: "", wantEndpoint: "minio-1234567890.us-east-1.elb.amazonaws.com", wantTarget: "/", wantHost: HostUnknown,
+		},
+		{
+			name: "aws_load_balancer_named_s3", method: "PUT", host: "s3-gateway-1234567890.us-east-1.elb.amazonaws.com", target: "/my-bucket/report.csv",
+			wantBucket: "my-bucket", wantEndpoint: "s3-gateway-1234567890.us-east-1.elb.amazonaws.com", wantTarget: "/my-bucket/report.csv", wantHost: HostUnknown,
+		},
+		{
+			name: "aws_instance", method: "PUT", host: "ec2-203-0-113-25.us-west-2.compute.amazonaws.com", target: "/my-bucket/report.csv",
+			wantBucket: "my-bucket", wantEndpoint: "ec2-203-0-113-25.us-west-2.compute.amazonaws.com", wantTarget: "/my-bucket/report.csv", wantHost: HostUnknown,
+		},
+		{
+			name: "aws_instance_us_east_1", method: "PUT", host: "ec2-203-0-113-25.compute-1.amazonaws.com", target: "/my-bucket/report.csv",
+			wantBucket: "my-bucket", wantEndpoint: "ec2-203-0-113-25.compute-1.amazonaws.com", wantTarget: "/my-bucket/report.csv", wantHost: HostUnknown,
+		},
+		{
+			name: "aws_endpoint_service", method: "PUT", host: "vpce-0f89a33420c1931d7-bluzidnv.vpce-svc-0e123abc123198abc.us-east-1.vpce.amazonaws.com", target: "/my-bucket/report.csv",
+			wantBucket: "my-bucket", wantEndpoint: "vpce-0f89a33420c1931d7-bluzidnv.vpce-svc-0e123abc123198abc.us-east-1.vpce.amazonaws.com", wantTarget: "/my-bucket/report.csv", wantHost: HostUnknown,
+		},
+		// The same words in other places are not that.
+		{
+			name: "aws_bucket_with_elb_label", method: "GET", host: "elb.my-bucket.s3.us-east-1.amazonaws.com", target: "/k",
+			wantBucket: "elb.my-bucket", wantEndpoint: "s3.us-east-1.amazonaws.com", wantTarget: "/elb.my-bucket/k", wantHost: HostS3,
+		},
+		{
+			name: "aws_load_balancing_api", method: "POST", host: "elasticloadbalancing.us-east-1.amazonaws.com", target: "/",
+			wantBucket: "", wantEndpoint: "elasticloadbalancing.us-east-1.amazonaws.com", wantTarget: "/", wantHost: HostNotS3,
+		},
+		{
+			name: "aws_compute_optimizer_api", method: "POST", host: "compute-optimizer.us-east-1.amazonaws.com", target: "/",
+			wantBucket: "", wantEndpoint: "compute-optimizer.us-east-1.amazonaws.com", wantTarget: "/", wantHost: HostNotS3,
+		},
+		{
+			name: "aws_sqs_through_an_interface_endpoint", method: "POST", host: "vpce-0a1b2c3d4e5f6a7b8-9c0d1e2f.sqs.us-east-1.vpce.amazonaws.com", target: "/",
+			wantBucket: "", wantEndpoint: "vpce-0a1b2c3d4e5f6a7b8-9c0d1e2f.sqs.us-east-1.vpce.amazonaws.com", wantTarget: "/", wantHost: HostNotS3,
+		},
+		// A presigned ListBuckets is still ListBuckets: what signs a
+		// request does not make it one about a bucket.
+		{
+			name: "unknown_host_presigned_list_buckets", host: "store.example.com", target: "/?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKIAIOSFODNN7EXAMPLE%2F20260101%2Fus-east-1%2Fs3%2Faws4_request&X-Amz-Date=20260101T000000Z&X-Amz-Expires=600&X-Amz-SignedHeaders=host&X-Amz-Signature=abc123",
+			wantBucket: "", wantEndpoint: "store.example.com", wantTarget: "/?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKIAIOSFODNN7EXAMPLE%2F20260101%2Fus-east-1%2Fs3%2Faws4_request&X-Amz-Date=20260101T000000Z&X-Amz-Expires=600&X-Amz-SignedHeaders=host&X-Amz-Signature=abc123", wantHost: HostUnknown,
+		},
+		{
+			name: "unknown_host_presigned_list_buckets_sigv2", host: "store.example.com", target: "/?max-buckets=10&AWSAccessKeyId=AKIAIOSFODNN7EXAMPLE&Signature=abc%3D&Expires=1790000000",
+			wantBucket: "", wantEndpoint: "store.example.com", wantTarget: "/?max-buckets=10&AWSAccessKeyId=AKIAIOSFODNN7EXAMPLE&Signature=abc%3D&Expires=1790000000", wantHost: HostUnknown,
+		},
+		{
+			// A presigned listing of a bucket named in the hostname is not that.
+			name: "unknown_host_presigned_bucket_listing", host: "photos.store.example.com", target: "/?list-type=2&X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKIAIOSFODNN7EXAMPLE%2F20260101%2Fus-east-1%2Fs3%2Faws4_request&X-Amz-Date=20260101T000000Z&X-Amz-Expires=600&X-Amz-SignedHeaders=host&X-Amz-Signature=abc123",
+			wantBucket: "photos", wantEndpoint: "store.example.com", wantTarget: "/photos/?list-type=2&X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKIAIOSFODNN7EXAMPLE%2F20260101%2Fus-east-1%2Fs3%2Faws4_request&X-Amz-Date=20260101T000000Z&X-Amz-Expires=600&X-Amz-SignedHeaders=host&X-Amz-Signature=abc123", wantHost: HostUnknown,
+		},
 		// AWS's other partitions.
 		{
 			name: "aws_european_sovereign_cloud", method: "PUT", host: "my-bucket.s3.eusc-de-east-1.amazonaws.eu", target: "/report.csv",

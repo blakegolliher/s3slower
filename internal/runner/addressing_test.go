@@ -99,6 +99,26 @@ func TestRunReportsRequestsToAWS(t *testing.T) {
 	assert.NotContains(t, logged, "lambda")
 }
 
+// An S3 server of one's own behind an AWS load balancer, or on an EC2
+// instance reached by its public name, has a hostname in AWS's domain.
+// Its signed requests are reported as those to any other host are, and
+// what else such a host serves is not.
+func TestRunReportsS3ServersBehindAWSHostnames(t *testing.T) {
+	lines, logged := report(t, DefaultConfig(),
+		"PUT /my-bucket/report.csv HTTP/1.1\r\nHost: minio-1234567890.us-east-1.elb.amazonaws.com\r\nx-amz-date: 20260101T000000Z\r\nContent-Length: 0\r\n\r\n",
+		"GET /my-bucket/report.csv HTTP/1.1\r\nHost: ec2-203-0-113-25.us-west-2.compute.amazonaws.com:9000\r\nx-amz-date: 20260101T000000Z\r\n\r\n",
+		"GET /index.html HTTP/1.1\r\nHost: web-1234567890.us-east-1.elb.amazonaws.com\r\nUser-Agent: curl/8.0\r\n\r\n",
+		"POST / HTTP/1.1\r\nHost: elasticloadbalancing.us-east-1.amazonaws.com\r\nx-amz-date: 20260101T000000Z\r\n\r\n",
+	)
+
+	assert.Equal(t, []reported{
+		{Operation: "PUT_OBJECT", Bucket: "my-bucket", Endpoint: "minio-1234567890.us-east-1.elb.amazonaws.com", Path: "/my-bucket/report.csv"},
+		{Operation: "GET_OBJECT", Bucket: "my-bucket", Endpoint: "ec2-203-0-113-25.us-west-2.compute.amazonaws.com:9000", Path: "/my-bucket/report.csv"},
+	}, lines)
+	assert.NotContains(t, logged, "index.html")
+	assert.NotContains(t, logged, "elasticloadbalancing")
+}
+
 // An endpoint of one's own carries the bucket in its hostname only if it
 // is listed; a host that is not is read as path-style, as before.
 func TestRunReportsRequestsToListedEndpoints(t *testing.T) {

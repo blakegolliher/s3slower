@@ -2,6 +2,7 @@
 package http
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -362,4 +363,52 @@ func TestParseResponse_InterimThenFinal(t *testing.T) {
 
 	r = ParseResponse([]byte(interim))
 	assert.Equal(t, 100, r.StatusCode, "a lone interim head is still reported as such")
+}
+
+// TestDetectS3OperationIgnoresHowARequestIsSigned: a presigned request,
+// with its signature in the query, is the operation that the same
+// request signed in its headers is.
+func TestDetectS3OperationIgnoresHowARequestIsSigned(t *testing.T) {
+	signatures := map[string]string{
+		"sigv4": "X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKIAIOSFODNN7EXAMPLE%2F20260101%2Fus-east-1%2Fs3%2Faws4_request" +
+			"&X-Amz-Date=20260101T000000Z&X-Amz-Expires=600&X-Amz-SignedHeaders=host&X-Amz-Security-Token=FwoGZXIvYXdzEXAMPLE&X-Amz-Signature=abc123",
+		"sigv2":  "AWSAccessKeyId=AKIAIOSFODNN7EXAMPLE&Signature=abc%3D&Expires=1790000000",
+		"google": "X-Goog-Algorithm=GOOG4-RSA-SHA256&X-Goog-Credential=example&X-Goog-Date=20260101T000000Z&X-Goog-Expires=600&X-Goog-SignedHeaders=host&X-Goog-Signature=abc123",
+	}
+	requests := []struct{ method, target string }{
+		{"GET", "/"},
+		{"GET", "/?max-buckets=100"},
+		{"GET", "/bucket"},
+		{"GET", "/bucket/"},
+		{"GET", "/bucket?prefix=a%2F"},
+		{"GET", "/bucket?list-type=2"},
+		{"GET", "/bucket?location"},
+		{"GET", "/bucket?uploads"},
+		{"PUT", "/bucket"},
+		{"DELETE", "/bucket"},
+		{"HEAD", "/bucket"},
+		{"GET", "/bucket/key"},
+		{"GET", "/bucket/key?versionId=3"},
+		{"PUT", "/bucket/key"},
+		{"PUT", "/bucket/key?partNumber=1&uploadId=abc"},
+		{"DELETE", "/bucket/key"},
+		{"DELETE", "/bucket/key?uploadId=abc"},
+		{"POST", "/bucket/key?uploads"},
+		{"POST", "/bucket?delete"},
+	}
+	for name, signature := range signatures {
+		for _, r := range requests {
+			signed := r.target + "?" + signature
+			if strings.Contains(r.target, "?") {
+				signed = r.target + "&" + signature
+			}
+			assert.Equal(t, DetectS3Operation(r.method, r.target), DetectS3Operation(r.method, signed),
+				"%s %s, presigned with %s", r.method, r.target, name)
+		}
+	}
+	// And the unsigned ones are what they should be.
+	assert.Equal(t, OpListBuckets, DetectS3Operation("GET", "/"))
+	assert.Equal(t, OpListObjects, DetectS3Operation("GET", "/bucket"))
+	assert.Equal(t, OpCreateBucket, DetectS3Operation("PUT", "/bucket"))
+	assert.Equal(t, OpDeleteBucket, DetectS3Operation("DELETE", "/bucket"))
 }

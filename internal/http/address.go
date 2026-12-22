@@ -84,10 +84,14 @@ func (e Endpoints) Resolve(method, host, target string) Address {
 	dotted := strings.Contains(name, ".") && !IsIPAddress(host)
 	if b, ok := e.bucketOf(name); ok {
 		a.Host, bucket = HostS3, b
-	} else if b, aws, s3 := awsBucket(name); dotted && aws {
-		a.Host = HostNotS3
-		if s3 {
+	} else if b, kind := awsBucket(name); dotted && kind != notAWS {
+		switch kind {
+		case awsS3:
 			a.Host, bucket = HostS3, b
+		case awsService:
+			a.Host = HostNotS3
+		case awsOwnHost:
+			// Path-style, and S3 if the request itself says so.
 		}
 	} else if dotted && isRoot(target) && !listsBuckets(method, target) {
 		// An unknown host asked about "/" itself, and not for its list of
@@ -148,9 +152,31 @@ var awsServiceDomains = []string{
 	".api.aws.ic.gov", ".api.aws.scloud", ".api.cloud-aws.adc-e.uk", ".api.aws.hci.ic.gov",
 }
 
-// awsBucket reads an AWS hostname. aws reports whether name is in one of
-// AWS's domains and s3 whether it is an S3 endpoint there; bucket is what
-// stands in front of the endpoint, empty for a path-style request.
+// awsKind says what a hostname in one of AWS's domains is.
+type awsKind int
+
+const (
+	notAWS     awsKind = iota // not in AWS's domains
+	awsS3                     // an S3 endpoint
+	awsService                // another AWS service
+	awsOwnHost                // a machine of the operator's own: see ownHostLabel
+)
+
+// ownHostLabel reports whether label marks a hostname in AWS's domain as
+// a machine of the operator's own and not an AWS service: a load
+// balancer (name.us-east-1.elb, name.elb.us-east-1), the public name of
+// an EC2 instance (ec2-203-0-113-25.us-west-2.compute, and .compute-1
+// in us-east-1), or an interface endpoint to somebody's endpoint service
+// (vpce-<id>.vpce-svc-<id>.us-east-1.vpce). Any S3 server can be behind
+// one of those.
+func ownHostLabel(label string) bool {
+	return label == "elb" || label == "compute" || label == "compute-1" ||
+		strings.HasPrefix(label, "vpce-svc-")
+}
+
+// awsBucket reads an AWS hostname and says what it is; for an S3
+// endpoint, bucket is what stands in front of the endpoint, empty for a
+// path-style request.
 //
 // Every S3 endpoint has a label that is "s3" or starts with "s3-"
 // (s3.us-east-2, s3-us-west-2, s3.dualstack.eu-west-1, s3-accelerate,
@@ -163,13 +189,16 @@ var awsServiceDomains = []string{
 // those:
 //
 //	[my-bucket.]bucket.vpce-0a1b2c3d-4e5f6a7b.s3.us-east-2.vpce.amazonaws.com
-func awsBucket(name string) (bucket string, aws, s3 bool) {
+//
+// A name that is neither an S3 endpoint nor one of the operator's own
+// machines is another AWS service's.
+func awsBucket(name string) (bucket string, kind awsKind) {
 	for _, domain := range awsServiceDomains {
 		if strings.HasSuffix(name, domain) {
-			return "", true, false
+			return "", awsService
 		}
 	}
-	var rest string
+	rest, aws := "", false
 	for _, domain := range awsDomains {
 		if strings.HasSuffix(name, domain) {
 			rest, aws = strings.TrimSuffix(name, domain), true
@@ -177,15 +206,18 @@ func awsBucket(name string) (bucket string, aws, s3 bool) {
 		}
 	}
 	if !aws {
-		return "", false, false
+		return "", notAWS
 	}
 	labels := strings.Split(rest, ".")
 	for i := len(labels) - 1; i >= 0; i-- {
 		label := labels[i]
+		if ownHostLabel(label) {
+			return "", awsOwnHost
+		}
 		if strings.HasPrefix(label, "s3-control") {
 			// The S3 Control API (jobs, access points) has the account
 			// in front of it and no buckets or objects behind it.
-			return "", true, false
+			return "", awsService
 		}
 		if label == "s3" || strings.HasPrefix(label, "s3-") || strings.HasPrefix(label, "s3express-") {
 			front := labels[:i]
@@ -194,7 +226,7 @@ func awsBucket(name string) (bucket string, aws, s3 bool) {
 			case n >= 2 && strings.HasPrefix(front[n-1], "vpce-") && hasLabel(labels[i+1:], "vpce"):
 				switch front[n-2] {
 				case "control":
-					return "", true, false
+					return "", awsService
 				case "bucket", "accesspoint":
 					front = front[:n-2]
 				}
@@ -203,10 +235,10 @@ func awsBucket(name string) (bucket string, aws, s3 bool) {
 				// <alias>.mrap.accesspoint.s3-global.amazonaws.com
 				front = front[:n-1]
 			}
-			return strings.Join(front, "."), true, true
+			return strings.Join(front, "."), awsS3
 		}
 	}
-	return "", true, false
+	return "", awsService
 }
 
 // hasLabel reports whether labels holds label.
