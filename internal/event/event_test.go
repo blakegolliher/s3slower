@@ -83,7 +83,7 @@ func TestParseFromRaw(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			event := NewS3Event()
-			event.ParseFromRaw(tt.data)
+			event.ParseFromRaw(tt.data, nil)
 
 			assert.Equal(t, tt.wantMethod, event.Method)
 			assert.Equal(t, tt.wantPath, event.Path)
@@ -246,7 +246,7 @@ func BenchmarkParseFromRaw(b *testing.B) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		event := NewS3Event()
-		event.ParseFromRaw(data)
+		event.ParseFromRaw(data, nil)
 	}
 }
 
@@ -259,7 +259,7 @@ func TestPayloadSizesAndRange(t *testing.T) {
 		e := NewS3Event()
 		e.RequestSize = headWrite
 		e.ResponseSize = respRead
-		e.ParseFromRaw([]byte(req))
+		e.ParseFromRaw([]byte(req), nil)
 		e.ParseStatusCode([]byte(resp), nil)
 		return e
 	}
@@ -344,10 +344,182 @@ func TestParseStatusCode_EarlyBytes(t *testing.T) {
 func TestParseFromRaw_TruncatedBodilessHead(t *testing.T) {
 	e := NewS3Event()
 	e.RequestSize = 2048
-	e.ParseFromRaw([]byte("GET /b/k HTTP/1.1\r\nX-Amz-Security-Token: AAAA"))
+	e.ParseFromRaw([]byte("GET /b/k HTTP/1.1\r\nX-Amz-Security-Token: AAAA"), nil)
 	assert.Equal(t, uint64(0), e.RequestSize)
 
 	e = NewS3Event()
-	e.ParseFromRaw([]byte("PUT /b/k HTTP/1.1\r\nContent-Length: 6000000000\r\n\r\n"))
+	e.ParseFromRaw([]byte("PUT /b/k HTTP/1.1\r\nContent-Length: 6000000000\r\n\r\n"), nil)
 	assert.Equal(t, uint64(6000000000), e.RequestSize, "sizes above 4 GiB do not wrap")
+}
+
+// A request with its bucket in the hostname is reported like the same
+// request with the bucket in the path.
+func TestParseFromRaw_BucketInHostname(t *testing.T) {
+	tests := []struct {
+		name          string
+		endpoints     []string
+		request       string
+		wantOperation http.S3Operation
+		wantBucket    string
+		wantEndpoint  string
+		wantPath      string
+	}{
+		{
+			name:          "aws_put_of_a_top_level_key",
+			request:       "PUT /report.csv HTTP/1.1\r\nHost: my-bucket.s3.us-east-1.amazonaws.com\r\nContent-Length: 10\r\n\r\n",
+			wantOperation: http.OpPutObject,
+			wantBucket:    "my-bucket",
+			wantEndpoint:  "s3.us-east-1.amazonaws.com",
+			wantPath:      "/my-bucket/report.csv",
+		},
+		{
+			name:          "aws_ranged_get",
+			request:       "GET /logs/2026/app.log HTTP/1.1\r\nHost: my-bucket.s3.amazonaws.com\r\nRange: bytes=0-99\r\n\r\n",
+			wantOperation: http.OpGetObjectRange,
+			wantBucket:    "my-bucket",
+			wantEndpoint:  "s3.amazonaws.com",
+			wantPath:      "/my-bucket/logs/2026/app.log",
+		},
+		{
+			name:          "aws_listing",
+			request:       "GET /?list-type=2&prefix=logs%2F HTTP/1.1\r\nHost: my-bucket.s3.us-east-1.amazonaws.com\r\n\r\n",
+			wantOperation: http.OpListPrefix,
+			wantBucket:    "my-bucket",
+			wantEndpoint:  "s3.us-east-1.amazonaws.com",
+			wantPath:      "/my-bucket/?list-type=2&prefix=logs%2F",
+		},
+		{
+			name:          "aws_copy",
+			request:       "PUT /copy.csv HTTP/1.1\r\nHost: my-bucket.s3.us-east-1.amazonaws.com\r\nx-amz-copy-source: /other/report.csv\r\n\r\n",
+			wantOperation: http.OpCopyObject,
+			wantBucket:    "my-bucket",
+			wantEndpoint:  "s3.us-east-1.amazonaws.com",
+			wantPath:      "/my-bucket/copy.csv",
+		},
+		{
+			name:          "aws_path_style",
+			request:       "DELETE /my-bucket/report.csv HTTP/1.1\r\nHost: s3.us-east-1.amazonaws.com\r\n\r\n",
+			wantOperation: http.OpDeleteObject,
+			wantBucket:    "my-bucket",
+			wantEndpoint:  "s3.us-east-1.amazonaws.com",
+			wantPath:      "/my-bucket/report.csv",
+		},
+		{
+			name:          "listed_endpoint",
+			endpoints:     []string{"s3.example.com"},
+			request:       "HEAD /a.jpg HTTP/1.1\r\nHost: photos.s3.example.com:9000\r\n\r\n",
+			wantOperation: http.OpHeadObject,
+			wantBucket:    "photos",
+			wantEndpoint:  "s3.example.com:9000",
+			wantPath:      "/photos/a.jpg",
+		},
+		{
+			name:          "the_same_host_not_listed_is_path_style",
+			request:       "HEAD /a/b.jpg HTTP/1.1\r\nHost: photos.s3.example.com:9000\r\n\r\n",
+			wantOperation: http.OpHeadObject,
+			wantBucket:    "a",
+			wantEndpoint:  "photos.s3.example.com:9000",
+			wantPath:      "/a/b.jpg",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			endpoints, _ := http.NewEndpoints(tt.endpoints)
+			e := NewS3Event()
+
+			e.ParseFromRaw([]byte(tt.request), endpoints)
+
+			assert.Equal(t, tt.wantOperation, e.Operation)
+			assert.Equal(t, tt.wantBucket, e.Bucket)
+			assert.Equal(t, tt.wantEndpoint, e.Endpoint)
+			assert.Equal(t, tt.wantPath, e.Path)
+		})
+	}
+}
+
+// What a presigned URL adds to the query string is a credential, and it
+// must not get as far as the event, which every output is written from.
+func TestParseFromRaw_KeepsNoCredentialFromTheQuery(t *testing.T) {
+	const secret = "fe5f80f77d5fa3beca038a248ff027d0445342fe2855ddc963176630326f1024"
+	request := "GET /report.csv?versionId=3HL4kqtJ&X-Amz-Algorithm=AWS4-HMAC-SHA256" +
+		"&X-Amz-Credential=AKIAIOSFODNN7EXAMPLE%2F20260101%2Fus-east-1%2Fs3%2Faws4_request" +
+		"&X-Amz-Date=20260101T000000Z&X-Amz-Expires=600&X-Amz-SignedHeaders=host" +
+		"&X-Amz-Security-Token=FwoGZXIvYXdzEXAMPLE&X-Amz-Signature=" + secret + " HTTP/1.1\r\n" +
+		"Host: my-bucket.s3.us-east-1.amazonaws.com\r\n\r\n"
+	e := NewS3Event()
+
+	e.ParseFromRaw([]byte(request), nil)
+
+	assert.Equal(t, "/my-bucket/report.csv?versionId=3HL4kqtJ", e.Path)
+	assert.Equal(t, http.OpGetObject, e.Operation)
+	assert.True(t, e.IsS3Traffic)
+	for _, field := range []string{e.Path, e.Bucket, e.Endpoint, e.Range, e.Method} {
+		assert.NotContains(t, field, secret)
+		assert.NotContains(t, field, "AKIAIOSFODNN7EXAMPLE")
+		assert.NotContains(t, field, "FwoGZXIvYXdzEXAMPLE")
+	}
+}
+
+// Whether a request is S3 is the host's to say when the host is known, and
+// the headers' otherwise.
+func TestParseFromRaw_IsS3Traffic(t *testing.T) {
+	tests := []struct {
+		name      string
+		endpoints []string
+		request   string
+		want      bool
+	}{
+		{
+			name:    "aws_s3_unsigned_read_of_a_public_bucket",
+			request: "GET /data/file.nc HTTP/1.1\r\nHost: public-data.s3.amazonaws.com\r\nUser-Agent: curl/8.0\r\n\r\n",
+			want:    true,
+		},
+		{
+			name:    "aws_s3_signed",
+			request: "GET /data/file.nc HTTP/1.1\r\nHost: my-bucket.s3.amazonaws.com\r\nx-amz-date: 20260101T000000Z\r\n\r\n",
+			want:    true,
+		},
+		{
+			name: "aws_dynamodb_signed_the_same_way",
+			request: "POST / HTTP/1.1\r\nHost: dynamodb.us-east-1.amazonaws.com\r\nX-Amz-Target: DynamoDB_20120810.GetItem\r\n" +
+				"Authorization: AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20260101/us-east-1/dynamodb/aws4_request\r\n\r\n",
+			want: false,
+		},
+		{
+			name:    "aws_lambda",
+			request: "POST /2015-03-31/functions/f/invocations HTTP/1.1\r\nHost: lambda.us-east-1.amazonaws.com\r\nX-Amz-Date: 20260101T000000Z\r\n\r\n",
+			want:    false,
+		},
+		{
+			name:      "listed_endpoint_unsigned",
+			endpoints: []string{"s3.example.com"},
+			request:   "GET /a.jpg HTTP/1.1\r\nHost: photos.s3.example.com\r\n\r\n",
+			want:      true,
+		},
+		{
+			name:    "unknown_host_signed",
+			request: "GET /bucket/key HTTP/1.1\r\nHost: main.lab.example.com\r\nx-amz-content-sha256: UNSIGNED-PAYLOAD\r\n\r\n",
+			want:    true,
+		},
+		{
+			name:    "unknown_host_unsigned",
+			request: "GET /rocky/9/BaseOS/repomd.xml HTTP/1.1\r\nHost: mirror.example.org\r\n\r\n",
+			want:    false,
+		},
+		{
+			name:    "unknown_host_presigned",
+			request: "GET /bucket/key?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Signature=fe5f80f7 HTTP/1.1\r\nHost: main.lab.example.com\r\n\r\n",
+			want:    true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			endpoints, _ := http.NewEndpoints(tt.endpoints)
+			e := NewS3Event()
+
+			e.ParseFromRaw([]byte(tt.request), endpoints)
+
+			assert.Equal(t, tt.want, e.IsS3Traffic)
+		})
+	}
 }

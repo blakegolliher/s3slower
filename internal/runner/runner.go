@@ -63,6 +63,11 @@ type Config struct {
 	// (bucket, endpoint) that operators have opted into. Empty by default.
 	MetricsOptionalLabels []string
 
+	// S3Endpoints are hostnames of S3 endpoints that clients also reach
+	// as <bucket>.<endpoint> (virtual-hosted style). Without them a
+	// request to a host other than AWS's is read as path-style.
+	S3Endpoints []string
+
 	// Debug
 	Debug bool
 }
@@ -97,6 +102,9 @@ type Runner struct {
 	metrics       *metrics.Metrics
 	configWatcher *config.ConfigWatcher
 	targetWatcher *watcher.TargetWatcher
+
+	// s3Endpoints is Config.S3Endpoints, cleaned up.
+	s3Endpoints httputil.Endpoints
 
 	// Mutex for config updates
 	mu           sync.RWMutex
@@ -156,6 +164,12 @@ func New(cfg Config) (*Runner, error) {
 		localAddrs:   collectLocalAddrsFast(hn),
 	}
 	go r.resolveLocalAddrsBackground()
+
+	var rejected []string
+	r.s3Endpoints, rejected = httputil.NewEndpoints(cfg.S3Endpoints)
+	for _, name := range rejected {
+		fmt.Fprintf(os.Stderr, "warning: s3_endpoints: ignoring %q: it has to be a hostname, such as s3.example.com\n", name)
+	}
 
 	// Set up terminal output
 	if cfg.EnableTerminal {
@@ -415,6 +429,7 @@ func (r *Runner) Run(ctx context.Context) error {
 		BufferSize:   1000,
 		Debug:        r.config.Debug,
 		PerfBufferKB: r.config.PerfBufferKB,
+		S3Endpoints:  r.s3Endpoints,
 	}
 
 	// Without the tracer there is nothing to show, so failing to load it is

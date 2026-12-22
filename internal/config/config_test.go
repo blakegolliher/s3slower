@@ -352,6 +352,9 @@ func TestLoadAppConfig(t *testing.T) {
 min_latency_ms: 100
 debug: true
 perf_buffer_kb: 1024
+s3_endpoints:
+  - s3.example.com
+  - objects.example.org:9000
 prometheus:
   prom_exporter_host: "0.0.0.0"
   prom_exporter_port: 9090
@@ -366,6 +369,7 @@ screen:
 
 		assert.Equal(t, 100, config.MinLatencyMs)
 		assert.Equal(t, 1024, config.PerfBufferKB)
+		assert.Equal(t, []string{"s3.example.com", "objects.example.org:9000"}, config.S3Endpoints)
 		assert.True(t, config.Debug)
 		assert.Equal(t, "0.0.0.0", config.Prometheus.Host)
 		assert.Equal(t, 9090, config.Prometheus.Port)
@@ -380,6 +384,7 @@ func TestDefaultConfig(t *testing.T) {
 
 	assert.Equal(t, 0, config.MinLatencyMs)
 	assert.Equal(t, 0, config.PID)
+	assert.Empty(t, config.S3Endpoints)
 	assert.False(t, config.Debug)
 	assert.Equal(t, "::", config.Prometheus.Host)
 	assert.Equal(t, 9000, config.Prometheus.Port)

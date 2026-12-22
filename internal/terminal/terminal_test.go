@@ -240,3 +240,28 @@ func TestOutputModes(t *testing.T) {
 	assert.Equal(t, OutputMode(1), OutputModeSimple)
 	assert.Equal(t, OutputMode(2), OutputModeJSON)
 }
+
+// The KEY column of a request that had its bucket in the hostname: the
+// whole path is the key, also when it starts with the bucket's name.
+func TestDisplayKeyOfVirtualHostedRequests(t *testing.T) {
+	cases := []struct {
+		request string
+		want    string
+	}{
+		{"GET /a/b.tar HTTP/1.1\r\nHost: logs.s3.us-east-1.amazonaws.com\r\n\r\n", "a/b.tar"},
+		{"GET /logs/b.tar HTTP/1.1\r\nHost: logs.s3.us-east-1.amazonaws.com\r\n\r\n", "logs/b.tar"},
+		{"GET /logs HTTP/1.1\r\nHost: logs.s3.us-east-1.amazonaws.com\r\n\r\n", "logs"},
+		{"GET /?list-type=2&prefix=train%2F HTTP/1.1\r\nHost: logs.s3.us-east-1.amazonaws.com\r\n\r\n", "train/*"},
+		{"GET / HTTP/1.1\r\nHost: logs.s3.us-east-1.amazonaws.com\r\n\r\n", "*"},
+		{"PUT /ckpt/step-1.pt?partNumber=4&uploadId=123&X-Amz-Signature=fe5f HTTP/1.1\r\nHost: logs.s3.amazonaws.com\r\n\r\n", "ckpt/step-1.pt"},
+		// The same key, bucket in the path.
+		{"GET /logs/logs/b.tar HTTP/1.1\r\nHost: s3.us-east-1.amazonaws.com\r\n\r\n", "logs/b.tar"},
+	}
+	for _, c := range cases {
+		e := event.NewS3Event()
+		e.ParseFromRaw([]byte(c.request), nil)
+
+		assert.Equal(t, "logs", e.Bucket, c.request)
+		assert.Equal(t, c.want, displayKey(e), c.request)
+	}
+}

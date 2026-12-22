@@ -13,6 +13,15 @@ import (
 	"github.com/s3slower/s3slower/internal/event"
 )
 
+// The log names the buckets and keys of every user's requests on the host,
+// so it is for the user running s3slower and their group, not for
+// everyone. Earlier versions wrote it readable by all, and with the query
+// string of each request, which for a presigned URL includes its signature.
+const (
+	dirMode  = 0o750
+	fileMode = 0o640
+)
+
 // RotatingLogger handles log rotation by size.
 type RotatingLogger struct {
 	mu sync.Mutex
@@ -48,8 +57,9 @@ func NewRotatingLogger(cfg Config) (*RotatingLogger, error) {
 		cfg.MaxBackups = 5
 	}
 
-	// Create directory if it doesn't exist
-	if err := os.MkdirAll(cfg.Dir, 0755); err != nil {
+	// Create directory if it doesn't exist. One that exists keeps its
+	// mode: it may be shared, and is not ours to change.
+	if err := os.MkdirAll(cfg.Dir, dirMode); err != nil {
 		return nil, fmt.Errorf("failed to create log directory: %w", err)
 	}
 
@@ -59,6 +69,7 @@ func NewRotatingLogger(cfg Config) (*RotatingLogger, error) {
 		maxSize:    int64(cfg.MaxSizeMB) * 1024 * 1024,
 		maxBackups: cfg.MaxBackups,
 	}
+	l.restrictOldLogs()
 
 	// Open initial log file
 	if err := l.openNewFile(); err != nil {
@@ -83,7 +94,7 @@ func (l *RotatingLogger) openNewFile() error {
 		}
 		path := filepath.Join(l.dir, name)
 
-		f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
+		f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, fileMode)
 		if err != nil {
 			return fmt.Errorf("failed to open log file: %w", err)
 		}
@@ -103,6 +114,26 @@ func (l *RotatingLogger) openNewFile() error {
 		return nil
 	}
 	return fmt.Errorf("failed to open log file: exhausted suffixes for %s", basename)
+}
+
+// restrictOldLogs takes the logs an earlier version left in the directory
+// away from everyone but their owner and group. Those are the files that
+// may hold presigned URLs. Only permissions are removed, never added, and
+// only from this logger's own files.
+func (l *RotatingLogger) restrictOldLogs() {
+	matches, err := filepath.Glob(filepath.Join(l.dir, l.prefix+"_*.log"))
+	if err != nil {
+		return
+	}
+	for _, path := range matches {
+		info, err := os.Lstat(path)
+		if err != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		if mode := info.Mode().Perm(); mode&^fileMode != 0 {
+			os.Chmod(path, mode&fileMode)
+		}
+	}
 }
 
 // rotate rotates the log file if needed.
@@ -192,7 +223,9 @@ func (l *RotatingLogger) formatEvent(e *event.S3Event) string {
 	if (e.Method == "PUT" || e.Method == "POST") && e.RequestSize > 0 {
 		bytes = e.RequestSize
 	}
-	key := e.Path // Full key/path in log
+	// The full path, bucket included. Of the query string it has only S3's
+	// own parameters: see event.S3Event.Path.
+	key := e.Path
 	if e.Range != "" {
 		key += " [" + e.Range + "]"
 	}

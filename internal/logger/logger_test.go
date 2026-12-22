@@ -466,3 +466,108 @@ func BenchmarkWriteEvent(b *testing.B) {
 		_ = logger.WriteEvent(evt)
 	}
 }
+
+// The log names every user's buckets and keys, so only the owner and
+// group may read it.
+func TestLogIsNotReadableByEveryone(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "logs")
+
+	logger, err := NewRotatingLogger(Config{Dir: dir, Prefix: "s3slower"})
+	require.NoError(t, err)
+	defer logger.Close()
+
+	info, err := os.Stat(dir)
+	require.NoError(t, err)
+	assert.Zero(t, info.Mode().Perm()&0o027, "directory mode %o", info.Mode().Perm())
+
+	files, err := filepath.Glob(filepath.Join(dir, "s3slower_*.log"))
+	require.NoError(t, err)
+	require.Len(t, files, 1)
+	info, err = os.Stat(files[0])
+	require.NoError(t, err)
+	assert.Zero(t, info.Mode().Perm()&0o137, "file mode %o", info.Mode().Perm())
+	assert.NotZero(t, info.Mode().Perm()&0o600)
+}
+
+// A directory that was there already is not the logger's to change.
+func TestExistingLogDirectoryKeepsItsMode(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.Chmod(dir, 0o755))
+
+	logger, err := NewRotatingLogger(Config{Dir: dir, Prefix: "s3slower"})
+	require.NoError(t, err)
+	defer logger.Close()
+
+	info, err := os.Stat(dir)
+	require.NoError(t, err)
+	assert.Equal(t, os.FileMode(0o755), info.Mode().Perm())
+}
+
+// Logs of earlier versions were readable by everyone and may hold
+// presigned URLs. Starting up takes them away from everyone else, and
+// touches nothing that is not this logger's.
+func TestOldLogsAreRestrictedAtStartup(t *testing.T) {
+	dir := t.TempDir()
+	outside := t.TempDir()
+	write := func(path string, mode os.FileMode) string {
+		require.NoError(t, os.WriteFile(path, []byte("old\n"), 0o600))
+		require.NoError(t, os.Chmod(path, mode))
+		return path
+	}
+	open := write(filepath.Join(dir, "s3slower_2025-01-01_00-00-00.log"), 0o644)
+	groupWritable := write(filepath.Join(dir, "s3slower_2025-01-02_00-00-00.log"), 0o664)
+	private := write(filepath.Join(dir, "s3slower_2025-01-03_00-00-00.log"), 0o600)
+	readOnly := write(filepath.Join(dir, "s3slower_2025-01-04_00-00-00.log"), 0o444)
+	otherPrefix := write(filepath.Join(dir, "other_2025-01-01_00-00-00.log"), 0o644)
+	notALog := write(filepath.Join(dir, "s3slower_notes.txt"), 0o644)
+	linked := write(filepath.Join(outside, "target"), 0o644)
+	require.NoError(t, os.Symlink(linked, filepath.Join(dir, "s3slower_link.log")))
+
+	logger, err := NewRotatingLogger(Config{Dir: dir, Prefix: "s3slower"})
+	require.NoError(t, err)
+	defer logger.Close()
+
+	mode := func(path string) os.FileMode {
+		info, err := os.Stat(path)
+		require.NoError(t, err)
+		return info.Mode().Perm()
+	}
+	assert.Equal(t, os.FileMode(0o640), mode(open))
+	assert.Equal(t, os.FileMode(0o640), mode(groupWritable))
+	assert.Equal(t, os.FileMode(0o600), mode(private), "permissions are only taken away")
+	assert.Equal(t, os.FileMode(0o440), mode(readOnly), "permissions are only taken away")
+	assert.Equal(t, os.FileMode(0o644), mode(otherPrefix), "another program's log")
+	assert.Equal(t, os.FileMode(0o644), mode(notALog))
+	assert.Equal(t, os.FileMode(0o644), mode(linked), "a link is not followed out of the directory")
+}
+
+// The log line of a presigned request has the key and nothing of the
+// signature. The event is parsed from the request the way the tracer does.
+func TestLogLineOfAPresignedRequest(t *testing.T) {
+	const signature = "fe5f80f77d5fa3beca038a248ff027d0445342fe2855ddc963176630326f1024"
+	request := "GET /mybucket/dir/key.txt?X-Amz-Algorithm=AWS4-HMAC-SHA256" +
+		"&X-Amz-Credential=AKIAIOSFODNN7EXAMPLE%2F20260101%2Fus-east-1%2Fs3%2Faws4_request" +
+		"&X-Amz-Date=20260101T000000Z&X-Amz-Expires=600&X-Amz-SignedHeaders=host" +
+		"&X-Amz-Security-Token=FwoGZXIvYXdzEXAMPLE&X-Amz-Signature=" + signature + " HTTP/1.1\r\n" +
+		"Host: s3.example.com\r\n\r\n"
+	e := event.NewS3Event()
+	e.ParseFromRaw([]byte(request), nil)
+	e.StatusCode = 200
+
+	dir := t.TempDir()
+	logger, err := NewRotatingLogger(Config{Dir: dir, Prefix: "s3slower"})
+	require.NoError(t, err)
+	require.NoError(t, logger.WriteEvent(e))
+	require.NoError(t, logger.Close())
+
+	files, err := filepath.Glob(filepath.Join(dir, "s3slower_*.log"))
+	require.NoError(t, err)
+	require.Len(t, files, 1)
+	content, err := os.ReadFile(files[0])
+	require.NoError(t, err)
+
+	assert.Contains(t, string(content), "| /mybucket/dir/key.txt\n")
+	for _, secret := range []string{signature, "AKIAIOSFODNN7EXAMPLE", "FwoGZXIvYXdzEXAMPLE", "X-Amz-", "?"} {
+		assert.NotContains(t, string(content), secret)
+	}
+}

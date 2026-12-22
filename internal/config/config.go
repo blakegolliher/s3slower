@@ -148,11 +148,14 @@ type AppConfig struct {
 	Debug        bool `yaml:"debug"`
 	// PerfBufferKB is the size in KiB of each CPU's kernel perf ring.
 	// Zero, or leaving it out, keeps the built-in default.
-	PerfBufferKB int              `yaml:"perf_buffer_kb,omitempty"`
-	Prometheus   PrometheusConfig `yaml:"prometheus"`
-	Metrics      MetricsConfig    `yaml:"metrics"`
-	File         FileConfig       `yaml:"file"`
-	Screen       ScreenConfig     `yaml:"screen"`
+	PerfBufferKB int `yaml:"perf_buffer_kb,omitempty"`
+	// S3Endpoints are hostnames of S3 endpoints that clients also reach
+	// as <bucket>.<endpoint>. AWS's endpoints need not be listed.
+	S3Endpoints []string         `yaml:"s3_endpoints,omitempty"`
+	Prometheus  PrometheusConfig `yaml:"prometheus"`
+	Metrics     MetricsConfig    `yaml:"metrics"`
+	File        FileConfig       `yaml:"file"`
+	Screen      ScreenConfig     `yaml:"screen"`
 }
 
 // PrometheusConfig holds Prometheus exporter settings.
