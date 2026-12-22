@@ -206,6 +206,9 @@ func (l *RotatingLogger) WriteEvent(e *event.S3Event) error {
 }
 
 // logLineFormat is shared by the header and event lines so they align.
+// It pads short values to their column. A longer one is written whole:
+// an S3 bucket name can be 63 characters and an AWS endpoint more, and a
+// log is no place to lose the end of either.
 const logLineFormat = "%s | %-10s | %-16s | %4s | %-6s | %-40s | %-30s | %10v | %10v | %s\n"
 
 // formatEvent formats an event for the log file (with full key).
@@ -231,12 +234,12 @@ func (l *RotatingLogger) formatEvent(e *event.S3Event) string {
 	}
 	return fmt.Sprintf(logLineFormat,
 		e.Timestamp.Format("2006-01-02 15:04:05.000"),
-		truncateLog(proc, 10),
+		proc,
 		string(e.Operation),
 		status,
 		e.Method,
-		truncateLog(e.Bucket, 40),
-		truncateLog(e.Endpoint, 30),
+		e.Bucket,
+		e.Endpoint,
 		bytes,
 		fmt.Sprintf("%.2f", e.LatencyMs),
 		key,
@@ -289,12 +292,4 @@ func (l *RotatingLogger) Sync() error {
 		return l.currentFile.Sync()
 	}
 	return nil
-}
-
-// truncateLog truncates a string for log output.
-func truncateLog(s string, maxLen int) string {
-	if len(s) <= maxLen {
-		return s
-	}
-	return s[:maxLen]
 }

@@ -370,26 +370,39 @@ func TestSync(t *testing.T) {
 	assert.NoError(t, err)
 }
 
-// TestTruncateLog tests the truncateLog helper function.
-func TestTruncateLog(t *testing.T) {
-	tests := []struct {
-		input    string
-		maxLen   int
-		expected string
-	}{
-		{"short", 10, "short"},
-		{"exactly10!", 10, "exactly10!"},
-		{"this is too long", 10, "this is to"},
-		{"", 10, ""},
-		{"test", 0, ""},
-	}
+// TestLogKeepsLongNamesWhole: a bucket, endpoint or process name longer
+// than its column is written in full, and a short one is still padded.
+func TestLogKeepsLongNamesWhole(t *testing.T) {
+	const (
+		bucket   = "a-bucket-name-that-is-as-long-as-s3-allows-63-characters-000063"
+		endpoint = "s3-fips.dualstack.ap-southeast-2.amazonaws.com"
+	)
+	long := event.NewS3Event()
+	long.ParseFromRaw([]byte("GET /key HTTP/1.1\r\nHost: "+bucket+"."+endpoint+"\r\n\r\n"), nil)
+	long.ClientType = "AwsEventLoop 12"
+	long.StatusCode = 200
+	short := event.NewS3Event()
+	short.ParseFromRaw([]byte("GET /key HTTP/1.1\r\nHost: b.s3.us-east-2.amazonaws.com\r\n\r\n"), nil)
+	short.ClientType = "curl"
+	short.StatusCode = 200
 
-	for _, tt := range tests {
-		t.Run(tt.input, func(t *testing.T) {
-			result := truncateLog(tt.input, tt.maxLen)
-			assert.Equal(t, tt.expected, result)
-		})
-	}
+	dir := t.TempDir()
+	logger, err := NewRotatingLogger(Config{Dir: dir, Prefix: "s3slower"})
+	require.NoError(t, err)
+	require.NoError(t, logger.WriteEvent(long))
+	require.NoError(t, logger.WriteEvent(short))
+	require.NoError(t, logger.Close())
+
+	files, err := filepath.Glob(filepath.Join(dir, "s3slower_*.log"))
+	require.NoError(t, err)
+	require.Len(t, files, 1)
+	content, err := os.ReadFile(files[0])
+	require.NoError(t, err)
+
+	assert.Contains(t, string(content), "| AwsEventLoop 12 |")
+	assert.Contains(t, string(content), "| "+bucket+" | "+endpoint+" |")
+	assert.Contains(t, string(content), "| curl       |")
+	assert.Contains(t, string(content), "| b                                        | s3.us-east-2.amazonaws.com     |")
 }
 
 // TestConcurrentWrites tests thread safety of the logger.

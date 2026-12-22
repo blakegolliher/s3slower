@@ -16,6 +16,9 @@
 - **Calls to other AWS services were reported as S3.** DynamoDB, STS, Lambda and the rest sign their requests the way S3 does, and showed up as `UNKNOWN` or as object operations on made-up buckets. Requests to an AWS hostname that is not an S3 endpoint are now left out. The names of load balancers, EC2 instances and endpoint services under AWS's domain are not taken for AWS services: an S3 server of your own behind one is reported as before.
 - **Unsigned requests to AWS S3 were not reported**, for example `aws s3 cp --no-sign-request` from a public bucket. A request to a hostname known to be an S3 endpoint is now reported whether or not it is signed.
 - `LIST_BUCKETS` on an endpoint reached by name was reported with the first part of the hostname as its bucket and the rest as its endpoint.
+- **A GET of a key that ends in `/` was reported as `LIST_OBJECTS`.** Such keys are common: they are what "folders" made in a console or by a Hadoop client are. Only a GET of the bucket itself is a listing by its path; a GET of `dir/` is now `GET_OBJECT`.
+- **The request log cut long names short**: the endpoint at 30 characters (`s3.dualstack.us-east-2.amazona`, and by one character every plain endpoint of a region with a name as long as `ap-southeast-2`), the bucket at 40 and the process at 10. They are now written whole, and shorter ones are padded as before.
+- **Transfers by the AWS Common Runtime (CRT) were not traced unless the AWS CLI v2 installer had put it there.** The copy that pip or a distribution package installs, beside or inside Python's `awscrt` package and often named for the interpreter (`_awscrt.cpython-39-x86_64-linux-gnu.so`), was not found, so the AWS CLI and Boto3 were invisible whenever they used their CRT transfer client. It is now found in the host's Python package directories too.
 
 ### Added
 
@@ -26,12 +29,16 @@
 - **The path of a request is always shown as `/bucket/key`**, in the log and in `--output json` and `simple`, also when the bucket was in the hostname, and with only S3's own query parameters.
 - **A request for `/` on a hostname that is neither AWS's nor listed** is still taken to have its bucket in the hostname, unless it can be `LIST_BUCKETS`. Its operation is now the bucket's: `HEAD /` is `HEAD_BUCKET` (was `HEAD_OBJECT`), `PUT /` is `CREATE_BUCKET` (was `PUT_OBJECT`), `DELETE /` is `DELETE_BUCKET`, and `GET /?uploads` is `MPU_LIST` (was `LIST_BUCKETS`).
 - The package creates `/var/log/s3slower` with mode 0750 (was 0755).
+- **New operation `OBJECT_CONFIG`** for requests about an object's settings and not its data: its tags, ACL, retention, legal hold, attributes or torrent, and requests to restore it. They were counted as `GET_OBJECT`, `PUT_OBJECT` or `DELETE_OBJECT` (a restore as `UNKNOWN`), which mixed requests that move no object data into those operations' latencies and counts. A dashboard with a fixed list of operations needs the new name; `BUCKET_CONFIG` is unchanged.
 
 ### Known issues
 
 - An endpoint of your own that carries the bucket in the hostname has to be listed in `s3_endpoints`. Nothing in a request says where the endpoint's name starts, so without the entry it is read as path-style and misreported as described above.
 - Only AWS's hostnames are built in. Other providers that put the bucket in the hostname need an entry in `s3_endpoints`.
 - Against AWS itself the regional, dual-stack, FIPS, accelerate, global (`s3.amazonaws.com`) and older `s3-<region>` hostnames were tested, with the bucket in the hostname and in the path. Access point, directory bucket and interface endpoint (PrivateLink) hostnames, and those of the regions outside the commercial ones, are recognised by their form and covered by unit tests only, which hold every hostname the AWS SDK for Python builds for them.
+- **A request whose request line and `Host` header do not fit in the first 2048 bytes is not reported**, and not counted as dropped. That takes a very long key, or a presigned URL with a long session token and a long key. Against AWS, requests for a 400-character non-ASCII key (a 2.4 kB request line) were all missing; presigned URLs made with temporary credentials and a 700-character key (1.7 kB) were reported.
+- **Java and Node.js are not traced over HTTPS**: both do their own TLS. The README said every S3 client was; it now has a table of what is traced. Over plain HTTP both are traced, and Node alone can be traced by pointing `--mode openssl --library` at its binary.
+- The AWS Common Runtime is traced from one copy: the AWS CLI v2 installer's or else the first in the host's Python package directories. A copy in a virtualenv, a container image or a Java program is not.
 
 ## 2.2.0
 

@@ -2,12 +2,12 @@
 
 **See exactly how slow your S3 traffic is — from any client, without changing a single line of code.**
 
-S3Slower is an eBPF-based tracer that measures the latency of every S3 request leaving a Linux host. It hooks into the kernel and TLS libraries to time HTTP request/response pairs as they happen, so you get accurate per-request timing whether the traffic comes from the AWS CLI, Boto3, `s3cmd`, `mc`, `elbencho`, Go clients, or any other tool that speaks S3 over HTTPS.
+S3Slower is an eBPF-based tracer that measures the latency of every S3 request leaving a Linux host. It hooks into the kernel and TLS libraries to time HTTP request/response pairs as they happen, so you get accurate per-request timing whether the traffic comes from the AWS CLI, Boto3, `s3cmd`, `mc`, `elbencho`, Go clients, or another client whose TLS it can hook ([which clients](#which-clients-are-traced)).
 
 ## Why S3Slower
 
 - **Zero client instrumentation.** No SDK wrappers, no proxies, no code changes. Attach it to a host and it starts measuring.
-- **Works with every S3 client.** OpenSSL, GnuTLS, NSS, s2n-tls, and Go's native `crypto/tls` are all supported. If the app makes an HTTPS S3 call, S3Slower sees it.
+- **Works with most S3 clients as they are.** It hooks the host's OpenSSL, GnuTLS and NSS, the AWS Common Runtime's s2n-tls and Go's native `crypto/tls`, which covers the AWS CLI, Boto3, curl, `s3cmd` and the Go tools. Java and Node.js do their own TLS and are seen over plain HTTP only: see [which clients are traced](#which-clients-are-traced).
 - **Real request latency, not synthetic probes.** You see what your actual workload experiences, bucket by bucket, operation by operation.
 - **Low-cardinality Prometheus metrics by default.** Ships production-safe labels out of the box, with opt-in bucket/endpoint dimensions when you want them.
 - **Runs as a systemd service.** Install the RPM, start the service, scrape the metrics endpoint. That's the whole deployment.
@@ -124,7 +124,28 @@ Enable them only if your Prometheus can handle the cardinality of your bucket co
 
 | Data | Multipart | Metadata | Bucket |
 |------|-----------|----------|--------|
-| `GET_OBJECT`, `GET_OBJECT_RANGE`, `PUT_OBJECT`, `COPY_OBJECT` | `MPU_CREATE`, `MPU_PART`, `MPU_COMPLETE`, `MPU_ABORT`, `MPU_LIST`, `MPU_LIST_PARTS` | `HEAD_OBJECT`, `LIST_PREFIX`, `LIST_OBJECTS`, `LIST_BUCKETS`, `DELETE_OBJECT`, `DELETE_OBJECTS` (batch) | `CREATE_BUCKET`, `DELETE_BUCKET`, `HEAD_BUCKET`, `BUCKET_CONFIG` |
+| `GET_OBJECT`, `GET_OBJECT_RANGE`, `PUT_OBJECT`, `COPY_OBJECT` | `MPU_CREATE`, `MPU_PART`, `MPU_COMPLETE`, `MPU_ABORT`, `MPU_LIST`, `MPU_LIST_PARTS` | `HEAD_OBJECT`, `OBJECT_CONFIG`, `LIST_PREFIX`, `LIST_OBJECTS`, `LIST_BUCKETS`, `DELETE_OBJECT`, `DELETE_OBJECTS` (batch) | `CREATE_BUCKET`, `DELETE_BUCKET`, `HEAD_BUCKET`, `BUCKET_CONFIG` |
+
+A GET with a `Range` header (or a 206 response) is `GET_OBJECT_RANGE`. The operation is that of the bucket and key wherever the bucket was named; see [Bucket in the hostname](#bucket-in-the-hostname) for endpoints of your own. `OBJECT_CONFIG` is a request about an object's settings and not its data: its tags, ACL, retention, legal hold or attributes, or a request to restore it; `BUCKET_CONFIG` is the same for a bucket (`?location`, `?versioning`, `?lifecycle`, ...). A key may end in a slash, as "folder" markers do: a GET of one is a `GET_OBJECT`.
+
+**What latency means.** For GETs, latency is time to first byte: from the request leaving the client to the first bytes of the response. For PUTs and multipart parts it runs from the request head to the response, so it includes uploading the body; an interim `100 Continue` is not taken for the response. Time the client spends before it writes the request or after it reads the response is not included, so a client's own timing of the same request can read higher. Only HTTP/1.1 is parsed. Byte counters count payload (bodies), not HTTP headers. Two approximations: responses sent with chunked encoding count only the body bytes that arrive with the response head, and a PUT/POST whose request head is larger than the 2 KB capture with no visible Content-Length reports the size of the write that carried the head.
+
+**What is not seen.** A request is recognised from its first 2048 bytes. One whose request line and `Host` header do not fit in them is not reported, and not counted as dropped: that takes a very long key (S3 allows 1024 bytes, and each non-ASCII byte is three characters on the wire), or a presigned URL that carries a long session token and a long key.
+
+### Which clients are traced
+
+Over HTTPS s3slower reads requests where the client's TLS library encrypts them, so what it sees depends on that library:
+
+| Client | Over HTTPS |
+|---|---|
+| AWS CLI, Boto3, `s3cmd`, curl, wget, and anything else that uses the host's OpenSSL, GnuTLS or NSS | traced |
+| Go programs (`mc`, `s5cmd`, `rclone`, `warp`, SDK-based services) | traced; see below |
+| The AWS Common Runtime (CRT), which the AWS CLI and Boto3 use for transfers when set to | traced from the copy the AWS CLI v2 installer brings, or else the one in the host's Python packages directory |
+| Node.js | not traced: it carries its own OpenSSL. Node alone can be traced with `--mode openssl --library "$(command -v node)"`; that instance then traces nothing else |
+| Java | not traced: the JVM does TLS itself |
+| A program with its own copy of a TLS library (most container images; conda and virtualenv installs), or with another TLS implementation such as rustls | not traced |
+
+Over plain HTTP none of this matters: requests are read from the socket calls, and Java and Node.js are traced like everything else.
 
 Go clients (`mc`, `s5cmd`, `rclone`, SDK-based services) are traced over TLS through their built-in `crypto/tls`, including stripped release binaries. The binary has to be built with Go 1.17 or later for x86-64; one that cannot be traced gets a one-line warning that says why. s3slower attaches when a Go binary starts, so the very first requests of the first run of a new binary can be missed.
 
@@ -133,10 +154,6 @@ Go clients (`mc`, `s5cmd`, `rclone`, SDK-based services) are traced over TLS thr
 Each Go program gets a few probes of its own. A program that is still at its path keeps them. One that is not (it was deleted or replaced, or it is in a container or a directory the service cannot see) keeps them while a process is running it and loses them 30 to 60 seconds after the last one exits, so that deleted files and the filesystems of exited containers are not held on to. It gets them back the next time it is started, with the same small chance of missing that run's very first requests.
 
 This is for Go programs. A program that uses a copy of OpenSSL, GnuTLS or NSS other than the host's own, as most container images and conda environments do, is not traced over HTTPS.
-
-A GET with a `Range` header (or a 206 response) is `GET_OBJECT_RANGE`. The operation is that of the bucket and key wherever the bucket was named; see [Bucket in the hostname](#bucket-in-the-hostname) for endpoints of your own.
-
-**What latency means.** For GETs, latency is time to first byte: from the request leaving the client to the first bytes of the response. For PUTs and multipart parts it runs from the request head to the response, so it includes uploading the body; an interim `100 Continue` is not taken for the response. Time the client spends before it writes the request or after it reads the response is not included, so a client's own timing of the same request can read higher. Only HTTP/1.1 is parsed. Byte counters count payload (bodies), not HTTP headers. Two approximations: responses sent with chunked encoding count only the body bytes that arrive with the response head, and a PUT/POST whose request head is larger than the 2 KB capture with no visible Content-Length reports the size of the write that carried the head.
 
 ## Grafana Dashboard and Demo
 

@@ -217,6 +217,7 @@ const (
 	OpDeleteBucket   S3Operation = "DELETE_BUCKET"
 	OpHeadBucket     S3Operation = "HEAD_BUCKET"
 	OpBucketConfig   S3Operation = "BUCKET_CONFIG"
+	OpObjectConfig   S3Operation = "OBJECT_CONFIG"
 	OpUnknown        S3Operation = "UNKNOWN"
 )
 
@@ -226,6 +227,15 @@ const (
 var listParams = []string{
 	"list-type", "prefix", "delimiter", "marker", "max-keys", "encoding-type",
 	"continuation-token", "start-after", "fetch-owner", "versions",
+}
+
+// objectConfigParams are the query parameters that turn a request for a
+// key into one about that object's settings: its tags, ACL, retention,
+// legal hold, attributes or torrent, or a request to restore it. No
+// object data goes either way, so such a request is not a GET_OBJECT,
+// PUT_OBJECT or DELETE_OBJECT.
+var objectConfigParams = []string{
+	"tagging", "acl", "retention", "legal-hold", "attributes", "torrent", "restore",
 }
 
 // splitPath splits a request target into its path and the set of
@@ -300,12 +310,17 @@ func DetectS3Operation(method, target string) S3Operation {
 			return OpMPUListParts
 		case params["prefix"]:
 			return OpListPrefix
-		case bucketOnly || strings.HasSuffix(path, "/"):
+		case bucketOnly:
 			if len(params) == 0 || hasAny(params, listParams) {
 				return OpListObjects
 			}
 			return OpBucketConfig
+		case hasAny(params, objectConfigParams):
+			return OpObjectConfig
 		}
+		// A key may end in a slash ("folder" markers do): a GET of it is
+		// still a GET of an object. Listings name their prefix in the
+		// query, never in the path.
 		return OpGetObject
 
 	case MethodPUT:
@@ -318,6 +333,9 @@ func DetectS3Operation(method, target string) S3Operation {
 			}
 			return OpBucketConfig
 		}
+		if !root && hasAny(params, objectConfigParams) {
+			return OpObjectConfig
+		}
 		return OpPutObject
 
 	case MethodPOST:
@@ -328,6 +346,8 @@ func DetectS3Operation(method, target string) S3Operation {
 			return OpMPUComplete
 		case params["delete"]:
 			return OpDeleteObjects
+		case !root && !bucketOnly && hasAny(params, objectConfigParams):
+			return OpObjectConfig
 		}
 		return OpUnknown
 
@@ -340,6 +360,9 @@ func DetectS3Operation(method, target string) S3Operation {
 				return OpDeleteBucket
 			}
 			return OpBucketConfig
+		}
+		if !root && hasAny(params, objectConfigParams) {
+			return OpObjectConfig
 		}
 		return OpDeleteObject
 
