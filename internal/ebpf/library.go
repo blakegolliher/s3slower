@@ -19,9 +19,20 @@ func NewLibraryFinder() *DefaultLibraryFinder {
 	return &DefaultLibraryFinder{}
 }
 
-// FindOpenSSL returns the path to libssl.so.
+// FindOpenSSL returns the path to libssl.so: the newest version installed.
 func (f *DefaultLibraryFinder) FindOpenSSL() (string, error) {
 	return findLibrary(ProbeModeOpenSSL)
+}
+
+// FindOpenSSLVersions returns the path of every version of libssl that is
+// installed, newest first. The first is the one FindOpenSSL returns.
+//
+// Two can be in use on one host. Fedora 45 builds curl and Python against
+// OpenSSL 4 and Node.js against OpenSSL 3; Enterprise Linux 9 has an
+// OpenSSL 1.1 for programs built on its predecessor. A program is traced
+// through the one it loads, so each needs its probes.
+func (f *DefaultLibraryFinder) FindOpenSSLVersions() []string {
+	return findLibraryVersions(ProbeModeOpenSSL)
 }
 
 // FindGnuTLS returns the path to libgnutls.so.
@@ -316,11 +327,47 @@ func findLibrary(mode ProbeMode) (string, error) {
 	return "", errors.New("library not found: " + string(mode))
 }
 
+// findLibraryVersions finds every version of a TLS library that is
+// installed: the first hit for each pattern, in the patterns' order, with a
+// file that two patterns name (libssl.so* and libssl.so.3) listed once.
+func findLibraryVersions(mode ProbeMode) []string {
+	var found []string
+	var files []os.FileInfo
+	add := func(path string) {
+		info, err := os.Stat(path)
+		if err != nil {
+			return
+		}
+		for _, have := range files {
+			if os.SameFile(have, info) {
+				return
+			}
+		}
+		found, files = append(found, path), append(files, info)
+	}
+
+	searchPaths := append(getCommonLibraryPaths(), getArchSpecificPaths()...)
+	for _, pattern := range getLibraryPatterns(mode) {
+		if paths := findViaLdconfig(pattern); len(paths) > 0 {
+			add(paths[0])
+			continue
+		}
+		for _, dir := range searchPaths {
+			if path := findLibraryByPattern(dir, pattern); path != "" {
+				add(path)
+				break
+			}
+		}
+	}
+	return found
+}
+
 // getLibraryPatterns returns search patterns for a TLS library mode.
 func getLibraryPatterns(mode ProbeMode) []string {
 	switch mode {
 	case ProbeModeOpenSSL:
 		return []string{
+			"libssl.so.4",
 			"libssl.so.3",
 			"libssl.so.1.1",
 			"libssl.so.1.0.0",

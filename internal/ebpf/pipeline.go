@@ -193,6 +193,21 @@ func (p *Pipeline) Start() error {
 	return nil
 }
 
+// attachOlderOpenSSL attaches to the versions of OpenSSL that are installed
+// beside the newest, which the caller attaches to. A program is traced
+// through the version it loads, and a host can have programs on two.
+func (p *Pipeline) attachOlderOpenSSL(newest string) {
+	for _, path := range p.libraryFinder.FindOpenSSLVersions() {
+		if path == newest {
+			continue
+		}
+		p.debugf("Also tracing OpenSSL in %s", path)
+		if err := p.tracer.AttachUprobes(path, ProbeModeOpenSSL); err != nil {
+			fmt.Fprintf(os.Stderr, "warning: failed to attach %s uprobes to %s: %v\n", ProbeModeOpenSSL, path, err)
+		}
+	}
+}
+
 // attachProbes attaches the appropriate probes based on mode.
 func (p *Pipeline) attachProbes() error {
 	p.debugf("Attaching probes in mode: %s", p.mode)
@@ -207,7 +222,9 @@ func (p *Pipeline) attachProbes() error {
 			var err error
 			switch p.mode {
 			case ProbeModeOpenSSL:
-				libPath, err = p.libraryFinder.FindOpenSSL()
+				if libPath, err = p.libraryFinder.FindOpenSSL(); err == nil {
+					p.attachOlderOpenSSL(libPath)
+				}
 			case ProbeModeGnuTLS:
 				libPath, err = p.libraryFinder.FindGnuTLS()
 			case ProbeModeNSS:
@@ -244,6 +261,9 @@ func (p *Pipeline) attachProbes() error {
 				// Log but don't fail - some libraries may not be available
 				fmt.Fprintf(os.Stderr, "warning: failed to attach %s uprobes to %s: %v\n", mode, path, err)
 			}
+		}
+		if newest, ok := libs[ProbeModeOpenSSL]; ok {
+			p.attachOlderOpenSSL(newest)
 		}
 
 		// Attach to statically-linked binaries that embed OpenSSL
