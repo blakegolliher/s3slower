@@ -12,6 +12,7 @@
 
 ### Fixed
 
+- **Over plain HTTP, clients that send a request with `writev` or `sendmsg` were not seen at all.** Requests were read from `write` and `sendto` only. The AWS SDK for Rust sends each request as a vector, headers then body, so none of its requests were reported: 0 of 12 in the new runtime test, 12 of 12 now. `writev` and `sendmsg` are read as well, and responses from `readv` and `recvmsg`. Of a vector the first buffer is read, which is where a client puts the request's head. Over HTTPS nothing changes.
 - Stopping S3Slower printed `Prometheus server error: http: Server closed`.
 
 ## 2.3.0

@@ -48,6 +48,7 @@ type bpfReadArgsT struct {
 	Fd           uint32
 	Source       uint8
 	Pad          [3]uint8
+	BufLen       uint64
 }
 
 type bpfReqInfoT struct {
@@ -106,11 +107,17 @@ type bpfSpecs struct {
 // It can be passed ebpf.CollectionSpec.Assign.
 type bpfProgramSpecs struct {
 	KprobeSysRead        *ebpf.ProgramSpec `ebpf:"kprobe_sys_read"`
+	KprobeSysReadv       *ebpf.ProgramSpec `ebpf:"kprobe_sys_readv"`
 	KprobeSysRecvfrom    *ebpf.ProgramSpec `ebpf:"kprobe_sys_recvfrom"`
+	KprobeSysRecvmsg     *ebpf.ProgramSpec `ebpf:"kprobe_sys_recvmsg"`
+	KprobeSysSendmsg     *ebpf.ProgramSpec `ebpf:"kprobe_sys_sendmsg"`
 	KprobeSysSendto      *ebpf.ProgramSpec `ebpf:"kprobe_sys_sendto"`
 	KprobeSysWrite       *ebpf.ProgramSpec `ebpf:"kprobe_sys_write"`
+	KprobeSysWritev      *ebpf.ProgramSpec `ebpf:"kprobe_sys_writev"`
 	KretprobeSysRead     *ebpf.ProgramSpec `ebpf:"kretprobe_sys_read"`
+	KretprobeSysReadv    *ebpf.ProgramSpec `ebpf:"kretprobe_sys_readv"`
 	KretprobeSysRecvfrom *ebpf.ProgramSpec `ebpf:"kretprobe_sys_recvfrom"`
+	KretprobeSysRecvmsg  *ebpf.ProgramSpec `ebpf:"kretprobe_sys_recvmsg"`
 	TracepointExec       *ebpf.ProgramSpec `ebpf:"tracepoint_exec"`
 	TracepointExit       *ebpf.ProgramSpec `ebpf:"tracepoint_exit"`
 	UprobeGnutlsRecv     *ebpf.ProgramSpec `ebpf:"uprobe_gnutls_recv"`
@@ -203,11 +210,17 @@ type bpfVariables struct {
 // It can be passed to loadBpfObjects or ebpf.CollectionSpec.LoadAndAssign.
 type bpfPrograms struct {
 	KprobeSysRead        *ebpf.Program `ebpf:"kprobe_sys_read"`
+	KprobeSysReadv       *ebpf.Program `ebpf:"kprobe_sys_readv"`
 	KprobeSysRecvfrom    *ebpf.Program `ebpf:"kprobe_sys_recvfrom"`
+	KprobeSysRecvmsg     *ebpf.Program `ebpf:"kprobe_sys_recvmsg"`
+	KprobeSysSendmsg     *ebpf.Program `ebpf:"kprobe_sys_sendmsg"`
 	KprobeSysSendto      *ebpf.Program `ebpf:"kprobe_sys_sendto"`
 	KprobeSysWrite       *ebpf.Program `ebpf:"kprobe_sys_write"`
+	KprobeSysWritev      *ebpf.Program `ebpf:"kprobe_sys_writev"`
 	KretprobeSysRead     *ebpf.Program `ebpf:"kretprobe_sys_read"`
+	KretprobeSysReadv    *ebpf.Program `ebpf:"kretprobe_sys_readv"`
 	KretprobeSysRecvfrom *ebpf.Program `ebpf:"kretprobe_sys_recvfrom"`
+	KretprobeSysRecvmsg  *ebpf.Program `ebpf:"kretprobe_sys_recvmsg"`
 	TracepointExec       *ebpf.Program `ebpf:"tracepoint_exec"`
 	TracepointExit       *ebpf.Program `ebpf:"tracepoint_exit"`
 	UprobeGnutlsRecv     *ebpf.Program `ebpf:"uprobe_gnutls_recv"`
@@ -229,11 +242,17 @@ type bpfPrograms struct {
 func (p *bpfPrograms) Close() error {
 	return _BpfClose(
 		p.KprobeSysRead,
+		p.KprobeSysReadv,
 		p.KprobeSysRecvfrom,
+		p.KprobeSysRecvmsg,
+		p.KprobeSysSendmsg,
 		p.KprobeSysSendto,
 		p.KprobeSysWrite,
+		p.KprobeSysWritev,
 		p.KretprobeSysRead,
+		p.KretprobeSysReadv,
 		p.KretprobeSysRecvfrom,
+		p.KretprobeSysRecvmsg,
 		p.TracepointExec,
 		p.TracepointExit,
 		p.UprobeGnutlsRecv,
