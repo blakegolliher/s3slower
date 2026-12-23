@@ -684,7 +684,7 @@ func (r *Runner) isLikelyS3Event(evt *event.S3Event) bool {
 		return false
 	}
 	// Without S3 markers, only trust requests to IP-addressed endpoints.
-	// On-prem S3 endpoints use IPs (e.g., 172.200.203.3); non-S3 noise
+	// On-prem S3 endpoints use IPs (e.g., 192.0.2.10); non-S3 noise
 	// targets DNS hostnames (mirrors.rit.edu, pypi.org, etc.).
 	return httputil.IsIPAddress(evt.Endpoint)
 }
@@ -793,7 +793,7 @@ func collectLocalAddrsFast(hostname string) map[string]bool {
 }
 
 // resolveLocalAddrsBackground augments r.localAddrs with reverse-DNS names
-// for every local IP (e.g. 10.143.11.203 -> var203.selab.vastdata.com).
+// for every local IP (e.g. 192.0.2.10 -> host1.example.com).
 // Called once from New in its own goroutine; safe to skip failures.
 func (r *Runner) resolveLocalAddrsBackground() {
 	r.localAddrsMu.RLock()

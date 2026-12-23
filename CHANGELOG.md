@@ -24,6 +24,7 @@
 ### Tests
 
 - **Runtime tests** in [`validation_test/runtimes/`](validation_test/runtimes/README.md): the same twelve S3 requests from the AWS SDKs for Java, JavaScript (Node.js) and Rust and from boto3, and presigned GETs from curl, wget and a Go program, over HTTP and HTTPS against an S3 server the test starts locally, with what each client did held against what S3Slower reported. `run.sh --host` tests on the host; `run.sh --images default` installs the package in Debian, Ubuntu, Fedora, AlmaLinux and Amazon Linux containers and tests there with each distribution's own Python, Java, Node.js, curl and wget. No credentials are needed.
+- `validation_test/run_validation.sh` and `s3_test_workload.sh` have no default endpoint any more: set `S3_ENDPOINT`. The default was an address that exists only in the lab the tests were first written in.
 
 ## 2.3.0
 

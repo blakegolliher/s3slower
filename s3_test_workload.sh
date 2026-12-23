@@ -1,6 +1,6 @@
 #!/bin/bash
 
-ENDPOINT="https://172.200.202.1"
+ENDPOINT="${S3_ENDPOINT:?set S3_ENDPOINT to the S3 endpoint URL}"
 BUCKET="$bucket"
 LOG="s3_ops.log"
 
