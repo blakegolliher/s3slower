@@ -46,7 +46,7 @@ perf_buffer_kb: 512           # Kernel perf buffer per CPU, in KiB (see below)
 # s3_endpoints:               # Your own endpoints that carry the bucket in the
 #   - s3.example.com          # hostname (see below); AWS needs none
 prometheus:
-  prom_exporter_host: "::"    # Listen on all interfaces
+  prom_exporter_host: "::"    # Address(es) to serve the metrics on (see below)
   prom_exporter_port: 9000
 file:
   samples_path: /var/log/s3slower/s3slower.log
@@ -88,6 +88,22 @@ s3_endpoints:
 `--s3-endpoints s3.example.com` does the same on the command line. The same goes for other providers whose hostnames carry the bucket. A request to a listed endpoint is taken for S3 even if it is not signed.
 
 Without the entry there is no telling where the endpoint's name starts, and a request to `photos.s3.example.com` for `/2024/a.jpg` is reported as bucket `2024` on endpoint `photos.s3.example.com`; one for a top-level key, `/a.jpg`, as an operation on a bucket of that name.
+
+### Where the metrics are served
+
+`prom_exporter_host` is the address the exporter listens on, or several, and `prom_exporter_port` the port for all of them. The metrics are at `http://<host>:<port>/metrics`, without authentication, so listen only where they may be read:
+
+```yaml
+prometheus:
+  prom_exporter_host: "::"                        # every interface, IPv4 and IPv6 (the default)
+# prom_exporter_host: "127.0.0.1"                 # this host only
+# prom_exporter_host: ["127.0.0.1", "10.0.0.5"]   # this host, and the interface with that address
+  prom_exporter_port: 9000
+```
+
+An interface is named by its address. `"::"` already covers IPv4, so do not list `"0.0.0.0"` beside it. On the command line the same is `--host 127.0.0.1,10.0.0.5 --port 9000`.
+
+If an address or the port cannot be had, s3slower says which and does not start; under systemd it tries again every 10 seconds and the reason is in `journalctl -u s3slower`. Port 9000 is also MinIO's default: on a host that runs MinIO, give one of the two another port.
 
 ### Request log
 
@@ -215,6 +231,7 @@ Output formats: `--output table` (default), `top`, `simple`, `json`.
 | `-T, --targets` | Targets file (hot-reloaded) | - |
 | `--prometheus` | Enable Prometheus exporter | false |
 | `-p, --port` | Prometheus port | 9000 |
+| `--host` | Address(es) to serve Prometheus metrics on, separated by commas | `::` (every interface) |
 | `--min-latency` | Min latency (ms) to report | 0 |
 | `--watch` | Only report these process names or client labels (e.g. `python3,aws,boto3`) | - |
 | `--mode` | Probe mode: auto, http, openssl, gnutls, nss, s2n, gotls | auto |

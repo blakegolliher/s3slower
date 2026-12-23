@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"sort"
+	"strings"
 
 	"gopkg.in/yaml.v3"
 )
@@ -160,8 +161,48 @@ type AppConfig struct {
 
 // PrometheusConfig holds Prometheus exporter settings.
 type PrometheusConfig struct {
-	Host string `yaml:"prom_exporter_host"`
-	Port int    `yaml:"prom_exporter_port"`
+	Host Hosts `yaml:"prom_exporter_host"`
+	Port int   `yaml:"prom_exporter_port"`
+}
+
+// Hosts are the addresses the Prometheus exporter listens on. In the
+// config file that is one address, several separated by commas, or a list:
+//
+//	prom_exporter_host: "127.0.0.1"
+//	prom_exporter_host: "127.0.0.1,10.0.0.5"
+//	prom_exporter_host: ["127.0.0.1", "10.0.0.5"]
+type Hosts []string
+
+// SplitHosts reads addresses separated by commas, as --host takes them.
+func SplitHosts(s string) Hosts {
+	var hosts Hosts
+	for _, host := range strings.Split(s, ",") {
+		if host = strings.TrimSpace(host); host != "" {
+			hosts = append(hosts, host)
+		}
+	}
+	return hosts
+}
+
+// UnmarshalYAML accepts a string or a list of strings.
+func (h *Hosts) UnmarshalYAML(value *yaml.Node) error {
+	switch value.Kind {
+	case yaml.ScalarNode:
+		*h = SplitHosts(value.Value)
+		return nil
+	case yaml.SequenceNode:
+		var items []string
+		if err := value.Decode(&items); err != nil {
+			return err
+		}
+		var hosts Hosts
+		for _, item := range items {
+			hosts = append(hosts, SplitHosts(item)...)
+		}
+		*h = hosts
+		return nil
+	}
+	return fmt.Errorf("line %d: prom_exporter_host is an address or a list of addresses", value.Line)
 }
 
 // MetricsConfig controls the Prometheus metric label set. The label set
@@ -212,7 +253,7 @@ func DefaultConfig() *AppConfig {
 		MinLatencyMs: 0,
 		Debug:        false,
 		Prometheus: PrometheusConfig{
-			Host: "::",
+			Host: Hosts{"::"},
 			Port: 9000,
 		},
 		File: FileConfig{

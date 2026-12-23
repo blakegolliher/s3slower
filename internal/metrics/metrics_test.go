@@ -2,7 +2,11 @@
 package metrics
 
 import (
+	"io"
+	"net"
+	"net/http"
 	"testing"
+	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	dto "github.com/prometheus/client_model/go"
@@ -129,15 +133,15 @@ func TestRecordDrop(t *testing.T) {
 // TestExporter tests the Exporter struct.
 func TestExporter(t *testing.T) {
 	t.Run("creates_exporter", func(t *testing.T) {
-		exp, err := NewExporter(":9000", nil, nil)
+		exp, err := NewExporter([]string{":9000"}, nil, nil)
 		require.NoError(t, err)
 		assert.NotNil(t, exp)
 		assert.NotNil(t, exp.Metrics())
-		assert.Equal(t, ":9000", exp.addr)
+		assert.Equal(t, []string{":9000"}, exp.Addrs())
 	})
 
 	t.Run("creates_exporter_with_labels", func(t *testing.T) {
-		exp, err := NewExporter(":9000", []string{"bucket"}, []string{"client", "env"})
+		exp, err := NewExporter([]string{":9000"}, []string{"bucket"}, []string{"client", "env"})
 		require.NoError(t, err)
 		assert.NotNil(t, exp)
 	})
@@ -187,4 +191,77 @@ func TestIsReservedLabel(t *testing.T) {
 		assert.True(t, IsReservedLabel(n), n)
 	}
 	assert.False(t, IsReservedLabel("team"))
+}
+
+// get fetches a path from an exporter address and returns the status.
+func get(t *testing.T, addr, path string) int {
+	t.Helper()
+	resp, err := http.Get("http://" + addr + path)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	io.Copy(io.Discard, resp.Body)
+	return resp.StatusCode
+}
+
+// TestExporterListensOnSeveralAddresses: every address given is bound and
+// answers, and Stop releases them all.
+func TestExporterListensOnSeveralAddresses(t *testing.T) {
+	addrs := []string{"127.0.0.1:0", "127.0.0.1:0"}
+	if l, err := net.Listen("tcp", "[::1]:0"); err == nil {
+		l.Close()
+		addrs = append(addrs, "[::1]:0")
+	}
+	exp, err := NewExporter(addrs, nil, nil)
+	require.NoError(t, err)
+	require.NoError(t, exp.Listen())
+	bound := exp.Addrs()
+	require.Len(t, bound, len(addrs))
+
+	served := make(chan error, 1)
+	go func() { served <- exp.Serve() }()
+	for _, addr := range bound {
+		assert.Equal(t, http.StatusOK, get(t, addr, "/metrics"), addr)
+		assert.Equal(t, http.StatusOK, get(t, addr, "/health"), addr)
+	}
+
+	require.NoError(t, exp.Stop())
+	select {
+	case err := <-served:
+		assert.NoError(t, err, "stopping is not an error")
+	case <-time.After(5 * time.Second):
+		t.Fatal("Serve did not return after Stop")
+	}
+	for _, addr := range bound {
+		_, err := http.Get("http://" + addr + "/metrics")
+		assert.Error(t, err, "%s still answers after Stop", addr)
+	}
+}
+
+// TestExporterListenIsAllOrNothing: an address that is taken is named in
+// the error, and the addresses bound before it are given back.
+func TestExporterListenIsAllOrNothing(t *testing.T) {
+	taken, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer taken.Close()
+	free, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	freeAddr := free.Addr().String()
+	free.Close()
+
+	exp, err := NewExporter([]string{freeAddr, taken.Addr().String()}, nil, nil)
+	require.NoError(t, err)
+	err = exp.Listen()
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "cannot listen on "+taken.Addr().String())
+
+	again, err := net.Listen("tcp", freeAddr)
+	require.NoError(t, err, "the address bound before the failure was not released")
+	again.Close()
+
+	assert.Error(t, exp.Serve(), "nothing is listening")
+}
+
+func TestExporterNeedsAnAddress(t *testing.T) {
+	_, err := NewExporter(nil, nil, nil)
+	assert.Error(t, err)
 }

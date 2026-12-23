@@ -30,9 +30,19 @@ min_latency_ms: 0
 # Enable debug logging
 debug: false
 
-# Prometheus exporter
+# Prometheus exporter: where the metrics are served, as
+# http://<host>:<port>/metrics. There is no authentication, so listen only
+# where the metrics may be read.
+#
+# prom_exporter_host is one address or a list of them:
+#   "::"                         every interface, IPv4 and IPv6 (the default)
+#   "0.0.0.0"                    every interface, IPv4 only
+#   "127.0.0.1"                  this host only
+#   ["127.0.0.1", "10.0.0.5"]    this host, and the interface with that address
+# All of them use prom_exporter_port. If an address or the port cannot be
+# had (9000 is also MinIO's), s3slower says so and does not start.
 prometheus:
-  prom_exporter_host: "::"  # Listen on all interfaces
+  prom_exporter_host: "::"
   prom_exporter_port: 9000
 
 # Prometheus metric labels

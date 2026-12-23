@@ -7,7 +7,9 @@ import (
 	"net"
 	"os"
 	"os/signal"
+	"reflect"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -36,7 +38,7 @@ type Config struct {
 	EnablePrometheus bool
 	EnableLogging    bool
 	PrometheusPort   int
-	PrometheusHost   string
+	PrometheusHosts  []string // addresses to serve the metrics on; all with PrometheusPort
 	LogDir           string
 	LogPrefix        string // Log file basename prefix; empty defaults to "s3slower".
 	LogMaxSizeMB     int
@@ -75,17 +77,17 @@ type Config struct {
 // DefaultConfig returns default configuration.
 func DefaultConfig() Config {
 	return Config{
-		Mode:           "auto",
-		EnableTerminal: true,
-		EnableLogging:  true,
-		LogDir:         "/var/log/s3slower",
-		LogMaxSizeMB:   100,
-		LogMaxBackups:  5,
-		PrometheusPort: 9000,
-		PrometheusHost: "::",
-		OutputFormat:   "table",
-		TableFormat:    true,
-		MaxURLLength:   50,
+		Mode:            "auto",
+		EnableTerminal:  true,
+		EnableLogging:   true,
+		LogDir:          "/var/log/s3slower",
+		LogMaxSizeMB:    100,
+		LogMaxBackups:   5,
+		PrometheusPort:  9000,
+		PrometheusHosts: []string{"::"},
+		OutputFormat:    "table",
+		TableFormat:     true,
+		MaxURLLength:    50,
 	}
 }
 
@@ -254,10 +256,9 @@ func New(cfg Config) (*Runner, error) {
 	// is frozen here; targets added later via hot-reload cannot introduce new
 	// label keys because the vectors themselves are registered once.
 	if cfg.EnablePrometheus {
-		addr := net.JoinHostPort(cfg.PrometheusHost, fmt.Sprintf("%d", cfg.PrometheusPort))
 		r.optionalLabelKeys = validateOptionalLabels(cfg.MetricsOptionalLabels)
 		r.extraLabelKeys = filterReservedLabels(config.CollectExtraLabelKeys(r.targets))
-		exporter, err := metrics.NewExporter(addr, r.optionalLabelKeys, r.extraLabelKeys)
+		exporter, err := metrics.NewExporter(prometheusAddrs(cfg), r.optionalLabelKeys, r.extraLabelKeys)
 		if err != nil {
 			return nil, fmt.Errorf("failed to create prometheus exporter: %w", err)
 		}
@@ -341,7 +342,7 @@ func (r *Runner) handleAppConfigChange(cfg *config.AppConfig) {
 		warnStatic := func(section string) {
 			fmt.Fprintf(os.Stderr, "warning: %s settings changed in config file; restart s3slower to apply\n", section)
 		}
-		if prev.Prometheus != cfg.Prometheus {
+		if !reflect.DeepEqual(prev.Prometheus, cfg.Prometheus) {
 			warnStatic("prometheus")
 		}
 		if prev.File != cfg.File {
@@ -402,8 +403,39 @@ func (r *Runner) MinLatencyMs() uint64 {
 	return r.minLatencyMs
 }
 
+// prometheusAddrs returns the host:port addresses the metrics are served
+// on: every configured host with the one port, without repeats.
+func prometheusAddrs(cfg Config) []string {
+	hosts := cfg.PrometheusHosts
+	if len(hosts) == 0 {
+		hosts = []string{"::"}
+	}
+	addrs := make([]string, 0, len(hosts))
+	seen := make(map[string]bool, len(hosts))
+	for _, host := range hosts {
+		// A literal IPv6 address may be written with its brackets.
+		host = strings.TrimSuffix(strings.TrimPrefix(host, "["), "]")
+		addr := net.JoinHostPort(host, strconv.Itoa(cfg.PrometheusPort))
+		if !seen[addr] {
+			seen[addr] = true
+			addrs = append(addrs, addr)
+		}
+	}
+	return addrs
+}
+
 // Run starts the tracer and runs until interrupted.
 func (r *Runner) Run(ctx context.Context) error {
+	// Take the metrics addresses first. A port that something else holds
+	// is a setting to correct, and is better found here than after the
+	// probes are in, by a goroutine that could only print it.
+	if r.config.EnablePrometheus && r.exporter != nil {
+		if err := r.exporter.Listen(); err != nil {
+			return fmt.Errorf("prometheus exporter: %w (set prometheus.prom_exporter_host and "+
+				"prom_exporter_port in the config file, or --host and --port)", err)
+		}
+	}
+
 	// Start target watcher for process detection
 	if r.targetWatcher != nil {
 		if err := r.targetWatcher.Start(); err != nil {
@@ -622,8 +654,7 @@ func (r *Runner) startPrometheusServer() {
 	if r.exporter == nil {
 		return
 	}
-	addr := net.JoinHostPort(r.config.PrometheusHost, fmt.Sprintf("%d", r.config.PrometheusPort))
-	fmt.Fprintf(os.Stderr, "Starting Prometheus server on %s\n", addr)
+	fmt.Fprintf(os.Stderr, "Prometheus metrics on %s\n", strings.Join(r.exporter.Addrs(), ", "))
 	if err := r.exporter.Start(); err != nil {
 		fmt.Fprintf(os.Stderr, "Prometheus server error: %v\n", err)
 	}

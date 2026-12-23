@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **The metrics can be served on several addresses.** `prom_exporter_host` in the config file takes a list as well as one address (`["127.0.0.1", "10.0.0.5"]`), and `--host` takes addresses separated by commas. All use `prom_exporter_port`. One address, as before, needs no change. See "Where the metrics are served" in the README.
+
+### Changed
+
+- **S3Slower does not start if it cannot serve the metrics it was asked for.** When the port was taken (9000 is also MinIO's default) it printed one line and went on tracing with no metrics endpoint, which looks the same from outside as a host with no S3 traffic. It now stops at start, before any probe is attached, with the address and the settings to change. Under the packaged unit systemd retries every 10 seconds.
+
+### Fixed
+
+- Stopping S3Slower printed `Prometheus server error: http: Server closed`.
+
 ## 2.3.0
 
 ### Security

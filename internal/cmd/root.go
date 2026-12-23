@@ -120,8 +120,8 @@ to enable metrics collection.`,
 					cfg.PrometheusPort = appCfg.Prometheus.Port
 					cfg.EnablePrometheus = true
 				}
-				if appCfg.Prometheus.Host != "" {
-					cfg.PrometheusHost = appCfg.Prometheus.Host
+				if len(appCfg.Prometheus.Host) > 0 {
+					cfg.PrometheusHosts = appCfg.Prometheus.Host
 				}
 
 				// Apply screen settings from config file
@@ -185,7 +185,7 @@ to enable metrics collection.`,
 				cfg.PrometheusPort = port
 			}
 			if cmd.Flags().Changed("host") {
-				cfg.PrometheusHost = host
+				cfg.PrometheusHosts = config.SplitHosts(host)
 			}
 			if cmd.Flags().Changed("watch") {
 				cfg.WatchProcesses = watchProcs
@@ -233,7 +233,7 @@ to enable metrics collection.`,
 	cmd.Flags().StringVarP(&targetsFile, "targets", "T", "", "Path to targets file (hot-reloaded)")
 	cmd.Flags().BoolVar(&prometheus, "prometheus", false, "Enable Prometheus exporter")
 	cmd.Flags().IntVarP(&port, "port", "p", 9000, "Prometheus exporter port")
-	cmd.Flags().StringVar(&host, "host", "::", "Prometheus exporter host")
+	cmd.Flags().StringVar(&host, "host", "::", "Address(es) to serve Prometheus metrics on, separated by commas")
 	cmd.Flags().Uint64Var(&minLatency, "min-latency", 0, "Minimum latency in ms to report")
 	cmd.Flags().StringVar(&mode, "mode", "auto", "Probe mode: auto, http, openssl, gnutls, nss, s2n, gotls")
 	cmd.Flags().StringVar(&libraryPath, "library", "", "Path to TLS library or Go binary (for gotls/openssl/gnutls/nss/s2n modes)")
