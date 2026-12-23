@@ -16,6 +16,15 @@
 - **On a host with two versions of OpenSSL, only one was traced.** S3Slower looked for `libssl.so.3` first and probed the first version it found. Fedora 45 builds curl, Python and wget against OpenSSL 4 and Node.js against OpenSSL 3, so there boto3 and curl went unseen over HTTPS (0 of 12 and 0 of 3 in the runtime test) while Node.js was traced. Every installed version is probed now, `libssl.so.4` included; `--library` still names one library and no other.
 - Stopping S3Slower printed `Prometheus server error: http: Server closed`.
 
+### Documentation
+
+- **Node.js from a distribution's package is traced over HTTPS.** The README said Node.js never is. That holds for the builds from nodejs.org, NodeSource and nvm, which carry their own OpenSSL; the `nodejs` packages of Debian 12 and 13, Ubuntu 24.04, Fedora 45, AlmaLinux 10 and Amazon Linux 2023 are built against the system's, and all twelve requests of the runtime test are reported from each.
+- **Install the RPM with `dnf install ./s3slower-*.rpm`.** The README said `rpm -ivh`, which RPM 6 refuses for an unsigned package (seen on Fedora 45): `does not verify: no signature`. `dnf` installs it and says that it skipped the check. The packages are still not signed.
+
+### Tests
+
+- **Runtime tests** in [`validation_test/runtimes/`](validation_test/runtimes/README.md): the same twelve S3 requests from the AWS SDKs for Java, JavaScript (Node.js) and Rust and from boto3, and presigned GETs from curl, wget and a Go program, over HTTP and HTTPS against an S3 server the test starts locally, with what each client did held against what S3Slower reported. `run.sh --host` tests on the host; `run.sh --images default` installs the package in Debian, Ubuntu, Fedora, AlmaLinux and Amazon Linux containers and tests there with each distribution's own Python, Java, Node.js, curl and wget. No credentials are needed.
+
 ## 2.3.0
 
 ### Security

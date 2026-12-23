@@ -1,0 +1,19 @@
+# The S3 workload of s3slower's runtime tests, with the AWS SDK for Rust.
+[package]
+name = "s3slower-runtime-test-rust"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[[bin]]
+name = "s3rust"
+path = "src/main.rs"
+
+[dependencies]
+aws-config = { version = "1", features = ["behavior-version-latest"] }
+aws-sdk-s3 = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+
+[profile.release]
+debug = false
+strip = true

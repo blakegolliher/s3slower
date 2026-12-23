@@ -14,12 +14,15 @@ S3Slower is an eBPF-based tracer that measures the latency of every S3 request l
 
 ## Deploy
 
-**1. Install the RPM.** It sets up the `s3slower` user, drops the config in `/etc/s3slower/`, and enables the systemd unit at boot.
+**1. Install the package.** It sets up the `s3slower` user, drops the config in `/etc/s3slower/`, and enables the systemd unit at boot.
 
 ```bash
-sudo rpm -ivh s3slower-*.rpm
+sudo dnf install ./s3slower-*.rpm      # RHEL, Rocky, AlmaLinux, Fedora, Amazon Linux
+sudo dpkg -i s3slower_*.deb            # Debian, Ubuntu
 sudo systemctl start s3slower
 ```
+
+The packages are not signed. `dnf` installs a file it is given all the same and says that it skipped the check; plain `rpm -i` refuses an unsigned package where RPM is version 6, as on Fedora 45, unless it is told `--nosignature`.
 
 **2. Verify it's running.**
 
@@ -146,7 +149,7 @@ A GET with a `Range` header (or a 206 response) is `GET_OBJECT_RANGE`. The opera
 
 **What latency means.** For GETs, latency is time to first byte: from the request leaving the client to the first bytes of the response. For PUTs and multipart parts it runs from the request head to the response, so it includes uploading the body; an interim `100 Continue` is not taken for the response. Time the client spends before it writes the request or after it reads the response is not included, so a client's own timing of the same request can read higher. Only HTTP/1.1 is parsed. Byte counters count payload (bodies), not HTTP headers. Two approximations: responses sent with chunked encoding count only the body bytes that arrive with the response head, and a PUT/POST whose request head is larger than the 2 KB capture with no visible Content-Length reports the size of the write that carried the head.
 
-**What is not seen.** A request is recognised from its first 2048 bytes. One whose request line and `Host` header do not fit in them is not reported, and not counted as dropped: that takes a very long key (S3 allows 1024 bytes, and each non-ASCII byte is three characters on the wire), or a presigned URL that carries a long session token and a long key.
+**What is not seen.** A request is recognised from its first 2048 bytes. One whose request line and `Host` header do not fit in them is not reported, and not counted as dropped: that takes a very long key (S3 allows 1024 bytes, and each non-ASCII byte is three characters on the wire), or a presigned URL that carries a long session token and a long key. A client that sends plain HTTP through `io_uring` is not seen either.
 
 ### Which clients are traced
 
@@ -154,14 +157,17 @@ Over HTTPS s3slower reads requests where the client's TLS library encrypts them,
 
 | Client | Over HTTPS |
 |---|---|
-| AWS CLI, Boto3, `s3cmd`, curl, wget, and anything else that uses the host's OpenSSL, GnuTLS or NSS | traced |
+| AWS CLI, Boto3, `s3cmd`, curl, wget, and anything else that uses the host's OpenSSL, GnuTLS or NSS | traced. Every version of OpenSSL that is installed is traced (1.0 to 4), since a host can have programs on two |
 | Go programs (`mc`, `s5cmd`, `rclone`, `warp`, SDK-based services) | traced; see below |
 | The AWS Common Runtime (CRT), which the AWS CLI and Boto3 use for transfers when set to | traced from the copy the AWS CLI v2 installer brings, or else the one in the host's Python packages directory |
-| Node.js | not traced: it carries its own OpenSSL. Node alone can be traced with `--mode openssl --library "$(command -v node)"`; that instance then traces nothing else |
+| Node.js from the distribution's own package, where that is built against the system's OpenSSL: Debian 12 and 13, Ubuntu 24.04, Fedora 45, AlmaLinux 10, Amazon Linux 2023 | traced |
+| Node.js from nodejs.org, NodeSource or nvm | not traced: it carries its own OpenSSL. Node alone can be traced with `--mode openssl --library "$(command -v node)"`; that instance then traces nothing else |
 | Java | not traced: the JVM does TLS itself |
-| A program with its own copy of a TLS library (most container images; conda and virtualenv installs), or with another TLS implementation such as rustls | not traced |
+| A program with its own copy of a TLS library (most container images; conda and virtualenv installs), or with another TLS implementation such as rustls (the AWS SDK for Rust) | not traced |
 
-Over plain HTTP none of this matters: requests are read from the socket calls, and Java and Node.js are traced like everything else.
+Over plain HTTP none of this matters: requests are read from the system calls that send them (`write`, `sendto`, `writev`, `sendmsg`), and Java, Node.js and Rust programs are traced like everything else.
+
+[`validation_test/runtimes/`](validation_test/runtimes/README.md) has the test this table comes from: the AWS SDKs for Java, JavaScript and Rust, boto3, curl, wget and a Go program, over HTTP and HTTPS, on the host and in containers of seven distributions.
 
 Go clients (`mc`, `s5cmd`, `rclone`, SDK-based services) are traced over TLS through their built-in `crypto/tls`, including stripped release binaries. The binary has to be built with Go 1.17 or later for x86-64; one that cannot be traced gets a one-line warning that says why. s3slower attaches when a Go binary starts, so the very first requests of the first run of a new binary can be missed.
 

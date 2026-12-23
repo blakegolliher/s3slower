@@ -1,0 +1,10 @@
+# Debian and Ubuntu: the distribution's own curl, wget, Python with boto3,
+# Java and Node.js, and its AWS CLI where it packages one.
+ARG BASE
+FROM ${BASE}
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates curl wget python3 python3-boto3 procps \
+        default-jre-headless nodejs \
+ && (apt-get install -y --no-install-recommends awscli || true) \
+ && rm -rf /var/lib/apt/lists/*

@@ -51,3 +51,7 @@ monitoring/DASHBOARD_SPEC.md
 # Python
 __pycache__/
 *.pyc
+
+# Runtime tests: what they build and write
+validation_test/runtimes/.build/
+node_modules/
