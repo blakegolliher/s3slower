@@ -6,7 +6,7 @@
 # Requires: root (eBPF), aws cli, python3+boto3, elbencho, s3slower binary, S3 endpoint
 #
 # Environment variables:
-#   S3_ENDPOINT          - S3 endpoint URL (default: https://172.200.202.1)
+#   S3_ENDPOINT          - S3 endpoint URL (required)
 #   AWS_ACCESS_KEY_ID    - AWS access key (required)
 #   AWS_SECRET_ACCESS_KEY - AWS secret key (required)
 #   S3SLOWER_BIN         - Path to s3slower binary (default: build/s3slower)
@@ -18,7 +18,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 # Configuration
-S3_ENDPOINT="${S3_ENDPOINT:-https://172.200.202.1}"
+S3_ENDPOINT="${S3_ENDPOINT:-}"
 S3SLOWER_BIN="${S3SLOWER_BIN:-$PROJECT_DIR/build/s3slower}"
 NO_VERIFY_SSL="${S3_NO_VERIFY_SSL:-true}"
 TIMESTAMP=$(date +%s)
@@ -102,6 +102,12 @@ check_prerequisites() {
     # Must be root
     if [ "$(id -u)" -ne 0 ]; then
         error "Must run as root (eBPF requires root privileges)"
+        exit 1
+    fi
+
+    # S3 endpoint
+    if [ -z "$S3_ENDPOINT" ]; then
+        error "S3_ENDPOINT must be set (for example https://s3.example.com)"
         exit 1
     fi
 

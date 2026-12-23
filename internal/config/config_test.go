@@ -340,7 +340,7 @@ func TestLoadAppConfig(t *testing.T) {
 		assert.Equal(t, 0, config.MinLatencyMs)
 		assert.False(t, config.Debug)
 		assert.Zero(t, config.PerfBufferKB, "left out means the built-in default")
-		assert.Equal(t, "::", config.Prometheus.Host)
+		assert.Equal(t, Hosts{"::"}, config.Prometheus.Host)
 		assert.Equal(t, 9000, config.Prometheus.Port)
 	})
 
@@ -371,7 +371,7 @@ screen:
 		assert.Equal(t, 1024, config.PerfBufferKB)
 		assert.Equal(t, []string{"s3.example.com", "objects.example.org:9000"}, config.S3Endpoints)
 		assert.True(t, config.Debug)
-		assert.Equal(t, "0.0.0.0", config.Prometheus.Host)
+		assert.Equal(t, Hosts{"0.0.0.0"}, config.Prometheus.Host)
 		assert.Equal(t, 9090, config.Prometheus.Port)
 		assert.False(t, config.Screen.TableFormat)
 		assert.Equal(t, 100, config.Screen.MaxURLLength)
@@ -386,8 +386,46 @@ func TestDefaultConfig(t *testing.T) {
 	assert.Equal(t, 0, config.PID)
 	assert.Empty(t, config.S3Endpoints)
 	assert.False(t, config.Debug)
-	assert.Equal(t, "::", config.Prometheus.Host)
+	assert.Equal(t, Hosts{"::"}, config.Prometheus.Host)
 	assert.Equal(t, 9000, config.Prometheus.Port)
 	assert.True(t, config.Screen.TableFormat)
 	assert.Equal(t, 50, config.Screen.MaxURLLength)
+}
+
+// TestPrometheusHosts: the exporter's host is one address, several
+// separated by commas, or a list.
+func TestPrometheusHosts(t *testing.T) {
+	tests := []struct {
+		name string
+		yaml string
+		want Hosts
+	}{
+		{"one_address", `prom_exporter_host: "127.0.0.1"`, Hosts{"127.0.0.1"}},
+		{"every_interface", `prom_exporter_host: "::"`, Hosts{"::"}},
+		{"separated_by_commas", `prom_exporter_host: "127.0.0.1, 10.0.0.5"`, Hosts{"127.0.0.1", "10.0.0.5"}},
+		{"flow_list", `prom_exporter_host: ["127.0.0.1", "::1"]`, Hosts{"127.0.0.1", "::1"}},
+		{"block_list", "prom_exporter_host:\n    - 127.0.0.1\n    - 10.0.0.5", Hosts{"127.0.0.1", "10.0.0.5"}},
+		{"not_given", `prom_exporter_port: 9100`, Hosts{"::"}},
+		{"empty_keeps_nothing", `prom_exporter_host: ""`, nil},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "s3slower.yaml")
+			require.NoError(t, os.WriteFile(path, []byte("prometheus:\n  "+tt.yaml+"\n"), 0644))
+			cfg, err := LoadAppConfig(path)
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, cfg.Prometheus.Host)
+		})
+	}
+
+	t.Run("a_mapping_is_refused", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "s3slower.yaml")
+		require.NoError(t, os.WriteFile(path, []byte("prometheus:\n  prom_exporter_host:\n    eth0: true\n"), 0644))
+		_, err := LoadAppConfig(path)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "prom_exporter_host")
+	})
+
+	assert.Equal(t, Hosts{"::", "127.0.0.1"}, SplitHosts(" :: ,127.0.0.1,, "))
+	assert.Nil(t, SplitHosts(""))
 }

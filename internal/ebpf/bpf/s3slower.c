@@ -82,6 +82,21 @@ struct read_args_t {
     __u32 fd;
     __u8  source;   // READ_SRC_KPROBE or READ_SRC_UPROBE
     __u8  _pad[3];
+    __u64 buf_len;  // readv, recvmsg: size of the buffer at buf_ptr; 0: no less than the read returns
+};
+
+// struct iovec and the start of struct user_msghdr, as a 64-bit process
+// passes them to writev, readv, sendmsg and recvmsg.
+struct user_iovec_t {
+    __u64 base;
+    __u64 len;
+};
+struct user_msghdr_t {
+    __u64 name;
+    __u32 namelen;
+    __u32 _pad;
+    __u64 iov;
+    __u64 iovlen;
 };
 
 // Configuration map
@@ -385,6 +400,62 @@ int kprobe_sys_sendto(struct pt_regs *ctx) {
     return track_request(((__u64)pid << 32) | (__u32)fd, fd, buf, count);
 }
 
+// Reads the first buffer of the vector a writev, readv, sendmsg or recvmsg
+// call is given: -1 if there is none or it is empty.
+//
+// Only the first is looked at. A client that writes a vector builds the
+// request's head in one buffer and puts it first, the body after it (hyper
+// does, and with it the AWS SDK for Rust); and the kernel fills a read's
+// buffers in order, so a response starts in the first.
+static __always_inline int first_iovec(__u64 vec, __u64 vlen, struct user_iovec_t *first) {
+    if (vlen == 0)
+        return -1;
+    if (bpf_probe_read_user(first, sizeof(*first), (const void *)vec) < 0)
+        return -1;
+    return first->len == 0 ? -1 : 0;
+}
+
+// writev(unsigned long fd, const struct iovec *vec, unsigned long vlen, ...)
+SEC("kprobe/sys_writev")
+int kprobe_sys_writev(struct pt_regs *ctx) {
+    __u32 pid = bpf_get_current_pid_tgid() >> 32;
+
+    if (should_filter_pid(pid))
+        return 0;
+
+    int fd = (int)PT_REGS_PARM1(ctx);
+    if (fd < 3)
+        return 0;
+
+    struct user_iovec_t first = {};
+    if (first_iovec((__u64)PT_REGS_PARM2(ctx), (__u64)PT_REGS_PARM3(ctx), &first) < 0)
+        return 0;
+
+    return track_request(((__u64)pid << 32) | (__u32)fd, fd, (const char *)first.base, first.len);
+}
+
+// sendmsg(int fd, struct user_msghdr *msg, unsigned flags, ...)
+SEC("kprobe/sys_sendmsg")
+int kprobe_sys_sendmsg(struct pt_regs *ctx) {
+    __u32 pid = bpf_get_current_pid_tgid() >> 32;
+
+    if (should_filter_pid(pid))
+        return 0;
+
+    int fd = (int)PT_REGS_PARM1(ctx);
+    if (fd < 3)
+        return 0;
+
+    struct user_msghdr_t msg = {};
+    if (bpf_probe_read_user(&msg, sizeof(msg), (const void *)PT_REGS_PARM2(ctx)) < 0)
+        return 0;
+    struct user_iovec_t first = {};
+    if (first_iovec(msg.iov, msg.iovlen, &first) < 0)
+        return 0;
+
+    return track_request(((__u64)pid << 32) | (__u32)fd, fd, (const char *)first.base, first.len);
+}
+
 // TLS probes key requests by connection: the handle the library is called
 // with (SSL *, gnutls_session_t, PRFileDesc *, struct s2n_connection *),
 // which is the first argument of every write and read call. The thread
@@ -444,70 +515,96 @@ int uprobe_pr_write(struct pt_regs *ctx) {
 
 // ========== Read Entry Probes (save buffer pointer for return probes) ==========
 
-SEC("kprobe/sys_read")
-int kprobe_sys_read(struct pt_regs *ctx) {
-    __u64 pid_tgid = bpf_get_current_pid_tgid();
-    __u32 pid = pid_tgid >> 32;
+// Returns 1 if a request is pending on fd, which is all that makes a read
+// of interest. If none is, drops any entry a read left whose return was
+// not seen, so that this read's return cannot consume it.
+static __always_inline int read_is_awaited(__u64 pid_tgid, int fd) {
+    __u64 req_key = (pid_tgid & 0xFFFFFFFF00000000ULL) | (__u32)fd;
+    if (bpf_map_lookup_elem(&req_map, &req_key))
+        return 1;
 
-    if (should_filter_pid(pid))
-        return 0;
+    struct read_args_t *stale = bpf_map_lookup_elem(&read_args_map, &pid_tgid);
+    if (stale && stale->source == READ_SRC_KPROBE)
+        bpf_map_delete_elem(&read_args_map, &pid_tgid);
+    return 0;
+}
 
-    int fd = (int)PT_REGS_PARM1(ctx);
-    if (fd < 3)
-        return 0;
-
-    // Only save args if there's a pending HTTP request for this PID+FD
-    __u64 req_key = ((__u64)pid << 32) | (__u32)fd;
-    if (!bpf_map_lookup_elem(&req_map, &req_key)) {
-        // Nothing pending on this fd. Drop any kprobe entry left by a read
-        // whose return was not seen, so this read's return can't consume it.
-        struct read_args_t *stale = bpf_map_lookup_elem(&read_args_map, &pid_tgid);
-        if (stale && stale->source == READ_SRC_KPROBE)
-            bpf_map_delete_elem(&read_args_map, &pid_tgid);
-        return 0;
-    }
-
-    const char *buf = (const char *)PT_REGS_PARM2(ctx);
-
+// Saves where a read on fd will put its bytes, for its return probe.
+static __always_inline int save_read(__u64 pid_tgid, int fd, __u64 buf, __u64 buf_len) {
     struct read_args_t args = {};
-    args.buf_ptr = (__u64)buf;
+    args.buf_ptr = buf;
+    args.buf_len = buf_len;
     args.fd = (__u32)fd;
     args.source = READ_SRC_KPROBE;
     bpf_map_update_elem(&read_args_map, &pid_tgid, &args, BPF_ANY);
     return 0;
 }
 
-// recvfrom(int fd, void *ubuf, size_t size, unsigned flags, ...) - same first 3 args as read
-SEC("kprobe/sys_recvfrom")
-int kprobe_sys_recvfrom(struct pt_regs *ctx) {
+// Shared body of the read() and recvfrom() kprobes: both take
+// (fd, buffer, size) first.
+static __always_inline int kprobe_read_common(struct pt_regs *ctx) {
     __u64 pid_tgid = bpf_get_current_pid_tgid();
-    __u32 pid = pid_tgid >> 32;
 
-    if (should_filter_pid(pid))
+    if (should_filter_pid(pid_tgid >> 32))
         return 0;
 
     int fd = (int)PT_REGS_PARM1(ctx);
-    if (fd < 3)
+    if (fd < 3 || !read_is_awaited(pid_tgid, fd))
         return 0;
 
-    __u64 req_key = ((__u64)pid << 32) | (__u32)fd;
-    if (!bpf_map_lookup_elem(&req_map, &req_key)) {
-        // Nothing pending on this fd. Drop any kprobe entry left by a read
-        // whose return was not seen, so this read's return can't consume it.
-        struct read_args_t *stale = bpf_map_lookup_elem(&read_args_map, &pid_tgid);
-        if (stale && stale->source == READ_SRC_KPROBE)
-            bpf_map_delete_elem(&read_args_map, &pid_tgid);
+    return save_read(pid_tgid, fd, (__u64)PT_REGS_PARM2(ctx), 0);
+}
+
+SEC("kprobe/sys_read")
+int kprobe_sys_read(struct pt_regs *ctx) {
+    return kprobe_read_common(ctx);
+}
+
+// recvfrom(int fd, void *ubuf, size_t size, unsigned flags, ...)
+SEC("kprobe/sys_recvfrom")
+int kprobe_sys_recvfrom(struct pt_regs *ctx) {
+    return kprobe_read_common(ctx);
+}
+
+// readv(unsigned long fd, const struct iovec *vec, unsigned long vlen, ...)
+SEC("kprobe/sys_readv")
+int kprobe_sys_readv(struct pt_regs *ctx) {
+    __u64 pid_tgid = bpf_get_current_pid_tgid();
+
+    if (should_filter_pid(pid_tgid >> 32))
         return 0;
-    }
 
-    const char *buf = (const char *)PT_REGS_PARM2(ctx);
+    int fd = (int)PT_REGS_PARM1(ctx);
+    if (fd < 3 || !read_is_awaited(pid_tgid, fd))
+        return 0;
 
-    struct read_args_t args = {};
-    args.buf_ptr = (__u64)buf;
-    args.fd = (__u32)fd;
-    args.source = READ_SRC_KPROBE;
-    bpf_map_update_elem(&read_args_map, &pid_tgid, &args, BPF_ANY);
-    return 0;
+    struct user_iovec_t first = {};
+    if (first_iovec((__u64)PT_REGS_PARM2(ctx), (__u64)PT_REGS_PARM3(ctx), &first) < 0)
+        return 0;
+
+    return save_read(pid_tgid, fd, first.base, first.len);
+}
+
+// recvmsg(int fd, struct user_msghdr *msg, unsigned flags, ...)
+SEC("kprobe/sys_recvmsg")
+int kprobe_sys_recvmsg(struct pt_regs *ctx) {
+    __u64 pid_tgid = bpf_get_current_pid_tgid();
+
+    if (should_filter_pid(pid_tgid >> 32))
+        return 0;
+
+    int fd = (int)PT_REGS_PARM1(ctx);
+    if (fd < 3 || !read_is_awaited(pid_tgid, fd))
+        return 0;
+
+    struct user_msghdr_t msg = {};
+    if (bpf_probe_read_user(&msg, sizeof(msg), (const void *)PT_REGS_PARM2(ctx)) < 0)
+        return 0;
+    struct user_iovec_t first = {};
+    if (first_iovec(msg.iov, msg.iovlen, &first) < 0)
+        return 0;
+
+    return save_read(pid_tgid, fd, first.base, first.len);
 }
 
 SEC("uprobe/SSL_read")
@@ -610,7 +707,8 @@ int uprobe_pr_read(struct pt_regs *ctx) {
 // Each return probe consumes the read_args entry its entry probe saved,
 // skips interim reads, and completes the pending request.
 
-// Shared body of the read()/recvfrom() kretprobes (plain HTTP).
+// Shared body of the read(), recvfrom(), readv() and recvmsg() kretprobes
+// (plain HTTP).
 static __always_inline int kret_read_common(struct pt_regs *ctx) {
     __u64 pid_tgid = bpf_get_current_pid_tgid();
     __u32 pid = pid_tgid >> 32;
@@ -630,6 +728,7 @@ static __always_inline int kret_read_common(struct pt_regs *ctx) {
         return 0;
 
     __u64 buf_ptr = args->buf_ptr;
+    __u64 buf_len = args->buf_len;
     __u32 fd = args->fd;
     // Consume the entry even if the read failed (e.g. EAGAIN): a leftover
     // entry would be picked up by a later read on another fd.
@@ -642,15 +741,20 @@ static __always_inline int kret_read_common(struct pt_regs *ctx) {
     int ret = (int)PT_REGS_RC(ctx);
     if (ret <= 0)
         return 0;
+    // A vector read may have gone on into its next buffer: what is at
+    // buf_ptr ends with the first.
+    __u32 got = ret;
+    if (buf_len && buf_len < got)
+        got = buf_len;
 
     // kprobes key requests by real FD, not TID
     __u64 req_key = ((__u64)pid << 32) | fd;
-    if (is_interim_read(buf_ptr, ret)) {
-        if (ret < MIN_RESP_SIZE)
-            save_early(req_key, buf_ptr, ret);
+    if (is_interim_read(buf_ptr, got)) {
+        if (got < MIN_RESP_SIZE)
+            save_early(req_key, buf_ptr, got);
         return 0;
     }
-    return complete_request(ctx, req_key, buf_ptr, (__u32)ret, pid, pid_tgid & 0xFFFFFFFF);
+    return complete_request(ctx, req_key, buf_ptr, got, pid, pid_tgid & 0xFFFFFFFF);
 }
 
 SEC("kretprobe/sys_read")
@@ -660,6 +764,16 @@ int kretprobe_sys_read(struct pt_regs *ctx) {
 
 SEC("kretprobe/sys_recvfrom")
 int kretprobe_sys_recvfrom(struct pt_regs *ctx) {
+    return kret_read_common(ctx);
+}
+
+SEC("kretprobe/sys_readv")
+int kretprobe_sys_readv(struct pt_regs *ctx) {
+    return kret_read_common(ctx);
+}
+
+SEC("kretprobe/sys_recvmsg")
+int kretprobe_sys_recvmsg(struct pt_regs *ctx) {
     return kret_read_common(ctx);
 }
 

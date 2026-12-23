@@ -16,6 +16,7 @@ type MockTracer struct {
 	targetPID  uint32
 	minLatency uint64
 	probes     []string
+	libraries  []string // every path AttachUprobes was given, in order
 	callback   EventCallback
 	onDrop     func(reason string, count uint64)
 	loadErr    error
@@ -84,6 +85,7 @@ func (m *MockTracer) AttachUprobes(libraryPath string, mode ProbeMode) error {
 	if m.uprobeErr != nil {
 		return m.uprobeErr
 	}
+	m.libraries = append(m.libraries, libraryPath)
 
 	switch mode {
 	case ProbeModeOpenSSL:
@@ -237,6 +239,15 @@ func (m *MockTracer) AttachedProbes() []string {
 	return result
 }
 
+// AttachedLibraries returns the paths AttachUprobes was called with, in
+// order.
+func (m *MockTracer) AttachedLibraries() []string {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	return append([]string(nil), m.libraries...)
+}
+
 // InjectEvent injects a mock event into the callback.
 func (m *MockTracer) InjectEvent(event *RawEvent) {
 	m.mu.RLock()
@@ -290,6 +301,7 @@ type MockLibraryFinder struct {
 
 	opensslPath string
 	opensslErr  error
+	opensslMore []string // older versions installed beside opensslPath
 	gnutlsPath  string
 	gnutlsErr   error
 	nssPath     string
@@ -313,6 +325,27 @@ func (m *MockLibraryFinder) FindOpenSSL() (string, error) {
 		return "", m.opensslErr
 	}
 	return m.opensslPath, nil
+}
+
+// FindOpenSSLVersions returns the mock OpenSSL path and then those of the
+// older versions.
+func (m *MockLibraryFinder) FindOpenSSLVersions() []string {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	if m.opensslErr != nil || m.opensslPath == "" {
+		return nil
+	}
+	return append([]string{m.opensslPath}, m.opensslMore...)
+}
+
+// SetOlderOpenSSLPaths sets the versions of OpenSSL that are installed
+// beside the one SetOpenSSLPath names.
+func (m *MockLibraryFinder) SetOlderOpenSSLPaths(paths ...string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	m.opensslMore = paths
 }
 
 // FindGnuTLS returns the mock GnuTLS path.

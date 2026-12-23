@@ -1,5 +1,31 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **The metrics can be served on several addresses.** `prom_exporter_host` in the config file takes a list as well as one address (`["127.0.0.1", "10.0.0.5"]`), and `--host` takes addresses separated by commas. All use `prom_exporter_port`. One address, as before, needs no change. See "Where the metrics are served" in the README.
+
+### Changed
+
+- **S3Slower does not start if it cannot serve the metrics it was asked for.** When the port was taken (9000 is also MinIO's default) it printed one line and went on tracing with no metrics endpoint, which looks the same from outside as a host with no S3 traffic. It now stops at start, before any probe is attached, with the address and the settings to change. Under the packaged unit systemd retries every 10 seconds.
+
+### Fixed
+
+- **Over plain HTTP, clients that send a request with `writev` or `sendmsg` were not seen at all.** Requests were read from `write` and `sendto` only. The AWS SDK for Rust sends each request as a vector, headers then body, so none of its requests were reported: 0 of 12 in the new runtime test, 12 of 12 now. `writev` and `sendmsg` are read as well, and responses from `readv` and `recvmsg`. Of a vector the first buffer is read, which is where a client puts the request's head. Over HTTPS nothing changes.
+- **On a host with two versions of OpenSSL, only one was traced.** S3Slower looked for `libssl.so.3` first and probed the first version it found. Fedora 45 builds curl, Python and wget against OpenSSL 4 and Node.js against OpenSSL 3, so there boto3 and curl went unseen over HTTPS (0 of 12 and 0 of 3 in the runtime test) while Node.js was traced. Every installed version is probed now, `libssl.so.4` included; `--library` still names one library and no other.
+- Stopping S3Slower printed `Prometheus server error: http: Server closed`.
+
+### Documentation
+
+- **Node.js from a distribution's package is traced over HTTPS.** The README said Node.js never is. That holds for the builds from nodejs.org, NodeSource and nvm, which carry their own OpenSSL; the `nodejs` packages of Debian 12 and 13, Ubuntu 24.04, Fedora 45, AlmaLinux 10 and Amazon Linux 2023 are built against the system's, and all twelve requests of the runtime test are reported from each.
+- **Install the RPM with `dnf install ./s3slower-*.rpm`.** The README said `rpm -ivh`, which RPM 6 refuses for an unsigned package (seen on Fedora 45): `does not verify: no signature`. `dnf` installs it and says that it skipped the check. The packages are still not signed.
+
+### Tests
+
+- **Runtime tests** in [`validation_test/runtimes/`](validation_test/runtimes/README.md): the same twelve S3 requests from the AWS SDKs for Java, JavaScript (Node.js) and Rust and from boto3, and presigned GETs from curl, wget and a Go program, over HTTP and HTTPS against an S3 server the test starts locally, with what each client did held against what S3Slower reported. `run.sh --host` tests on the host; `run.sh --images default` installs the package in Debian, Ubuntu, Fedora, AlmaLinux and Amazon Linux containers and tests there with each distribution's own Python, Java, Node.js, curl and wget. No credentials are needed.
+- `validation_test/run_validation.sh` and `s3_test_workload.sh` have no default endpoint any more: set `S3_ENDPOINT`. The default was an address that exists only in the lab the tests were first written in.
+
 ## 2.3.0
 
 ### Security

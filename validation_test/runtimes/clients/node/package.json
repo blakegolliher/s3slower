@@ -1,0 +1,9 @@
+{
+  "name": "s3slower-runtime-test-node",
+  "description": "The S3 workload of s3slower's runtime tests, with the AWS SDK for JavaScript v3",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@aws-sdk/client-s3": "3.726.1"
+  }
+}

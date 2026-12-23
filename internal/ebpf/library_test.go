@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // TestLibraryFinder tests the LibraryFinder implementation.
@@ -311,4 +312,32 @@ func BenchmarkFindLibraries(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		finder.FindAll()
 	}
+}
+
+// Every version of a library that is installed is found, newest first, and
+// a file that two patterns name is listed once.
+func TestFindLibraryVersions(t *testing.T) {
+	versions := NewLibraryFinder().FindOpenSSLVersions()
+	newest, err := NewLibraryFinder().FindOpenSSL()
+	if err != nil {
+		assert.Empty(t, versions)
+		t.Skip("no OpenSSL on this host")
+	}
+	require.NotEmpty(t, versions)
+	assert.Equal(t, newest, versions[0])
+
+	var files []os.FileInfo
+	for _, path := range versions {
+		info, err := os.Stat(path)
+		require.NoError(t, err, path)
+		for _, have := range files {
+			assert.False(t, os.SameFile(have, info), "%s is listed twice", path)
+		}
+		files = append(files, info)
+	}
+}
+
+func TestOpenSSLPatternsPreferTheNewest(t *testing.T) {
+	patterns := getLibraryPatterns(ProbeModeOpenSSL)
+	assert.Equal(t, []string{"libssl.so.4", "libssl.so.3", "libssl.so.1.1", "libssl.so.1.0.0", "libssl.so*"}, patterns)
 }

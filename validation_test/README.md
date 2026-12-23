@@ -17,7 +17,7 @@ Runs controlled S3 workloads (AWS CLI, boto3, and elbencho) and validates that s
 # Set credentials
 export AWS_ACCESS_KEY_ID=<your-key>
 export AWS_SECRET_ACCESS_KEY=<your-secret>
-export S3_ENDPOINT=https://172.200.202.1   # optional, this is the default
+export S3_ENDPOINT=https://s3.example.com
 
 # Build + run
 make test-validate
@@ -30,7 +30,7 @@ sudo -E S3SLOWER_BIN=build/s3slower validation_test/run_validation.sh
 
 | Variable | Default | Description |
 |---|---|---|
-| `S3_ENDPOINT` | `https://172.200.202.1` | S3 endpoint URL |
+| `S3_ENDPOINT` | *(required)* | S3 endpoint URL |
 | `AWS_ACCESS_KEY_ID` | *(required)* | AWS access key |
 | `AWS_SECRET_ACCESS_KEY` | *(required)* | AWS secret key |
 | `S3SLOWER_BIN` | `build/s3slower` | Path to s3slower binary |

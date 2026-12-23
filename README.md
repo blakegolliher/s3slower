@@ -14,12 +14,15 @@ S3Slower is an eBPF-based tracer that measures the latency of every S3 request l
 
 ## Deploy
 
-**1. Install the RPM.** It sets up the `s3slower` user, drops the config in `/etc/s3slower/`, and enables the systemd unit at boot.
+**1. Install the package.** It sets up the `s3slower` user, drops the config in `/etc/s3slower/`, and enables the systemd unit at boot.
 
 ```bash
-sudo rpm -ivh s3slower-*.rpm
+sudo dnf install ./s3slower-*.rpm      # RHEL, Rocky, AlmaLinux, Fedora, Amazon Linux
+sudo dpkg -i s3slower_*.deb            # Debian, Ubuntu
 sudo systemctl start s3slower
 ```
+
+The packages are not signed. `dnf` installs a file it is given all the same and says that it skipped the check; plain `rpm -i` refuses an unsigned package where RPM is version 6, as on Fedora 45, unless it is told `--nosignature`.
 
 **2. Verify it's running.**
 
@@ -46,7 +49,7 @@ perf_buffer_kb: 512           # Kernel perf buffer per CPU, in KiB (see below)
 # s3_endpoints:               # Your own endpoints that carry the bucket in the
 #   - s3.example.com          # hostname (see below); AWS needs none
 prometheus:
-  prom_exporter_host: "::"    # Listen on all interfaces
+  prom_exporter_host: "::"    # Address(es) to serve the metrics on (see below)
   prom_exporter_port: 9000
 file:
   samples_path: /var/log/s3slower/s3slower.log
@@ -89,6 +92,22 @@ s3_endpoints:
 
 Without the entry there is no telling where the endpoint's name starts, and a request to `photos.s3.example.com` for `/2024/a.jpg` is reported as bucket `2024` on endpoint `photos.s3.example.com`; one for a top-level key, `/a.jpg`, as an operation on a bucket of that name.
 
+### Where the metrics are served
+
+`prom_exporter_host` is the address the exporter listens on, or several, and `prom_exporter_port` the port for all of them. The metrics are at `http://<host>:<port>/metrics`, without authentication, so listen only where they may be read:
+
+```yaml
+prometheus:
+  prom_exporter_host: "::"                        # every interface, IPv4 and IPv6 (the default)
+# prom_exporter_host: "127.0.0.1"                 # this host only
+# prom_exporter_host: ["127.0.0.1", "10.0.0.5"]   # this host, and the interface with that address
+  prom_exporter_port: 9000
+```
+
+An interface is named by its address. `"::"` already covers IPv4, so do not list `"0.0.0.0"` beside it. On the command line the same is `--host 127.0.0.1,10.0.0.5 --port 9000`.
+
+If an address or the port cannot be had, s3slower says which and does not start; under systemd it tries again every 10 seconds and the reason is in `journalctl -u s3slower`. Port 9000 is also MinIO's default: on a host that runs MinIO, give one of the two another port.
+
 ### Request log
 
 Besides the metrics, S3Slower writes one line per request to `/var/log/s3slower/` (`file.samples_path`; `--no-log` turns it off). The log names the buckets and keys of every user's requests on the host, so its files are created for root and root's group only (mode 0640), and so is the directory when S3Slower or the package creates it (0750).
@@ -130,7 +149,7 @@ A GET with a `Range` header (or a 206 response) is `GET_OBJECT_RANGE`. The opera
 
 **What latency means.** For GETs, latency is time to first byte: from the request leaving the client to the first bytes of the response. For PUTs and multipart parts it runs from the request head to the response, so it includes uploading the body; an interim `100 Continue` is not taken for the response. Time the client spends before it writes the request or after it reads the response is not included, so a client's own timing of the same request can read higher. Only HTTP/1.1 is parsed. Byte counters count payload (bodies), not HTTP headers. Two approximations: responses sent with chunked encoding count only the body bytes that arrive with the response head, and a PUT/POST whose request head is larger than the 2 KB capture with no visible Content-Length reports the size of the write that carried the head.
 
-**What is not seen.** A request is recognised from its first 2048 bytes. One whose request line and `Host` header do not fit in them is not reported, and not counted as dropped: that takes a very long key (S3 allows 1024 bytes, and each non-ASCII byte is three characters on the wire), or a presigned URL that carries a long session token and a long key.
+**What is not seen.** A request is recognised from its first 2048 bytes. One whose request line and `Host` header do not fit in them is not reported, and not counted as dropped: that takes a very long key (S3 allows 1024 bytes, and each non-ASCII byte is three characters on the wire), or a presigned URL that carries a long session token and a long key. A client that sends plain HTTP through `io_uring` is not seen either.
 
 ### Which clients are traced
 
@@ -138,14 +157,17 @@ Over HTTPS s3slower reads requests where the client's TLS library encrypts them,
 
 | Client | Over HTTPS |
 |---|---|
-| AWS CLI, Boto3, `s3cmd`, curl, wget, and anything else that uses the host's OpenSSL, GnuTLS or NSS | traced |
+| AWS CLI, Boto3, `s3cmd`, curl, wget, and anything else that uses the host's OpenSSL, GnuTLS or NSS | traced. Every version of OpenSSL that is installed is traced (1.0 to 4), since a host can have programs on two |
 | Go programs (`mc`, `s5cmd`, `rclone`, `warp`, SDK-based services) | traced; see below |
 | The AWS Common Runtime (CRT), which the AWS CLI and Boto3 use for transfers when set to | traced from the copy the AWS CLI v2 installer brings, or else the one in the host's Python packages directory |
-| Node.js | not traced: it carries its own OpenSSL. Node alone can be traced with `--mode openssl --library "$(command -v node)"`; that instance then traces nothing else |
+| Node.js from the distribution's own package, where that is built against the system's OpenSSL: Debian 12 and 13, Ubuntu 24.04, Fedora 45, AlmaLinux 10, Amazon Linux 2023 | traced |
+| Node.js from nodejs.org, NodeSource or nvm | not traced: it carries its own OpenSSL. Node alone can be traced with `--mode openssl --library "$(command -v node)"`; that instance then traces nothing else |
 | Java | not traced: the JVM does TLS itself |
-| A program with its own copy of a TLS library (most container images; conda and virtualenv installs), or with another TLS implementation such as rustls | not traced |
+| A program with its own copy of a TLS library (most container images; conda and virtualenv installs), or with another TLS implementation such as rustls (the AWS SDK for Rust) | not traced |
 
-Over plain HTTP none of this matters: requests are read from the socket calls, and Java and Node.js are traced like everything else.
+Over plain HTTP none of this matters: requests are read from the system calls that send them (`write`, `sendto`, `writev`, `sendmsg`), and Java, Node.js and Rust programs are traced like everything else.
+
+[`validation_test/runtimes/`](validation_test/runtimes/README.md) has the test this table comes from: the AWS SDKs for Java, JavaScript and Rust, boto3, curl, wget and a Go program, over HTTP and HTTPS, on the host and in containers of seven distributions.
 
 Go clients (`mc`, `s5cmd`, `rclone`, SDK-based services) are traced over TLS through their built-in `crypto/tls`, including stripped release binaries. The binary has to be built with Go 1.17 or later for x86-64; one that cannot be traced gets a one-line warning that says why. s3slower attaches when a Go binary starts, so the very first requests of the first run of a new binary can be missed.
 
@@ -215,6 +237,7 @@ Output formats: `--output table` (default), `top`, `simple`, `json`.
 | `-T, --targets` | Targets file (hot-reloaded) | - |
 | `--prometheus` | Enable Prometheus exporter | false |
 | `-p, --port` | Prometheus port | 9000 |
+| `--host` | Address(es) to serve Prometheus metrics on, separated by commas | `::` (every interface) |
 | `--min-latency` | Min latency (ms) to report | 0 |
 | `--watch` | Only report these process names or client labels (e.g. `python3,aws,boto3`) | - |
 | `--mode` | Probe mode: auto, http, openssl, gnutls, nss, s2n, gotls | auto |

@@ -130,8 +130,12 @@ type Tracer interface {
 
 // LibraryFinder finds TLS library paths on the system.
 type LibraryFinder interface {
-	// FindOpenSSL returns the path to libssl.so.
+	// FindOpenSSL returns the path to libssl.so: the newest version installed.
 	FindOpenSSL() (string, error)
+
+	// FindOpenSSLVersions returns the path of every version of libssl that
+	// is installed, newest first; the first is what FindOpenSSL returns.
+	FindOpenSSLVersions() []string
 
 	// FindGnuTLS returns the path to libgnutls.so.
 	FindGnuTLS() (string, error)

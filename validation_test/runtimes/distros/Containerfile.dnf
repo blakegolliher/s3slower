@@ -1,0 +1,12 @@
+# Fedora, Enterprise Linux and Amazon Linux: the distribution's own curl,
+# wget, Python with boto3, Java, Node.js and AWS CLI, each where it has one.
+# Package names differ between them, so each is tried and may be missing.
+# Enterprise Linux has boto3 in EPEL.
+ARG BASE
+FROM ${BASE}
+RUN (dnf -y -q install epel-release || true) \
+ && for p in ca-certificates procps-ng python3 python3-boto3 wget nodejs awscli2 awscli; do dnf -y -q install $p || true; done \
+ && (command -v curl > /dev/null || dnf -y -q install curl || true) \
+ && for j in java-21-openjdk-headless java-25-openjdk-headless java-latest-openjdk-headless java-21-amazon-corretto-headless java-17-openjdk-headless; do \
+        command -v java > /dev/null || dnf -y -q install $j || true; done \
+ && dnf clean all

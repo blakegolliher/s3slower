@@ -2,9 +2,12 @@
 package metrics
 
 import (
+	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -210,16 +213,23 @@ func (m *Metrics) RecordRequest(labels prometheus.Labels, durationMs float64, re
 	}
 }
 
-// Exporter manages the Prometheus HTTP server.
+// Exporter serves the metrics over HTTP, on one address or several.
 type Exporter struct {
 	metrics  *Metrics
 	registry *prometheus.Registry
-	server   *http.Server
-	addr     string
+	addrs    []string
+
+	mu        sync.Mutex
+	listeners []net.Listener
+	servers   []*http.Server
 }
 
-// NewExporter creates a new Prometheus exporter.
-func NewExporter(addr string, optionalLabels, extraLabels []string) (*Exporter, error) {
+// NewExporter creates a Prometheus exporter for the given host:port
+// addresses. Nothing is listened on until Listen or Start.
+func NewExporter(addrs []string, optionalLabels, extraLabels []string) (*Exporter, error) {
+	if len(addrs) == 0 {
+		return nil, errors.New("no address to serve the metrics on")
+	}
 	reg := prometheus.NewRegistry()
 	metrics := New(optionalLabels, extraLabels)
 	if err := metrics.Register(reg); err != nil {
@@ -229,7 +239,7 @@ func NewExporter(addr string, optionalLabels, extraLabels []string) (*Exporter, 
 	return &Exporter{
 		metrics:  metrics,
 		registry: reg,
-		addr:     addr,
+		addrs:    append([]string(nil), addrs...),
 	}, nil
 }
 
@@ -238,8 +248,50 @@ func (e *Exporter) Metrics() *Metrics {
 	return e.metrics
 }
 
-// Start starts the HTTP server.
-func (e *Exporter) Start() error {
+// Listen binds every address, or none: if one cannot be bound the others
+// are released and the error names it. It is separate from Serve so that
+// a port already in use is found before tracing starts, not afterwards in
+// a goroutine nobody is waiting for.
+func (e *Exporter) Listen() error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if len(e.listeners) > 0 {
+		return nil
+	}
+	var listeners []net.Listener
+	for _, addr := range e.addrs {
+		l, err := net.Listen("tcp", addr)
+		if err != nil {
+			for _, open := range listeners {
+				open.Close()
+			}
+			return fmt.Errorf("cannot listen on %s: %w", addr, err)
+		}
+		listeners = append(listeners, l)
+	}
+	e.listeners = listeners
+	return nil
+}
+
+// Addrs returns the addresses being listened on, as bound: with the port
+// the system chose where 0 was asked for. Before Listen it is the
+// addresses as given.
+func (e *Exporter) Addrs() []string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if len(e.listeners) == 0 {
+		return append([]string(nil), e.addrs...)
+	}
+	addrs := make([]string, 0, len(e.listeners))
+	for _, l := range e.listeners {
+		addrs = append(addrs, l.Addr().String())
+	}
+	return addrs
+}
+
+// Serve answers requests on every address Listen bound, until Stop. It
+// returns nil after Stop and the first error otherwise.
+func (e *Exporter) Serve() error {
 	mux := http.NewServeMux()
 	mux.Handle("/metrics", promhttp.HandlerFor(e.registry, promhttp.HandlerOpts{}))
 	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
@@ -247,20 +299,67 @@ func (e *Exporter) Start() error {
 		w.Write([]byte("OK"))
 	})
 
-	e.server = &http.Server{
-		Addr:         e.addr,
-		Handler:      mux,
-		ReadTimeout:  10 * time.Second,
-		WriteTimeout: 10 * time.Second,
+	e.mu.Lock()
+	listeners := e.listeners
+	servers := make([]*http.Server, len(listeners))
+	for i := range listeners {
+		servers[i] = &http.Server{
+			Handler:      mux,
+			ReadTimeout:  10 * time.Second,
+			WriteTimeout: 10 * time.Second,
+		}
+	}
+	e.servers = servers
+	e.mu.Unlock()
+	if len(listeners) == 0 {
+		return errors.New("metrics exporter is not listening")
 	}
 
-	return e.server.ListenAndServe()
+	errs := make(chan error, len(listeners))
+	for i, l := range listeners {
+		go func(server *http.Server, l net.Listener) {
+			errs <- server.Serve(l)
+		}(servers[i], l)
+	}
+	var first error
+	for range listeners {
+		if err := <-errs; err != nil && !errors.Is(err, http.ErrServerClosed) && first == nil {
+			first = err
+			// One address failing takes the others down with it: an
+			// exporter that answers on half of what was asked for is
+			// harder to notice than one that does not answer.
+			e.Stop()
+		}
+	}
+	return first
 }
 
-// Stop stops the HTTP server.
-func (e *Exporter) Stop() error {
-	if e.server != nil {
-		return e.server.Close()
+// Start listens and serves; it returns when the exporter is stopped.
+func (e *Exporter) Start() error {
+	if err := e.Listen(); err != nil {
+		return err
 	}
-	return nil
+	return e.Serve()
+}
+
+// Stop stops serving and releases every address.
+func (e *Exporter) Stop() error {
+	e.mu.Lock()
+	servers, listeners := e.servers, e.listeners
+	e.servers, e.listeners = nil, nil
+	e.mu.Unlock()
+
+	var first error
+	for _, server := range servers {
+		if err := server.Close(); err != nil && first == nil {
+			first = err
+		}
+	}
+	// Listeners that were bound and never served.
+	if len(servers) == 0 {
+		for _, l := range listeners {
+			l.Close()
+		}
+	}
+	return first
 }

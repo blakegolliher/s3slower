@@ -19,7 +19,7 @@ func TestIsLocalEndpoint(t *testing.T) {
 			"::1":            true,
 			"localhost":      true,
 			"fe80::1":        true,
-			"10.143.11.203":  true,
+			"192.0.2.10":     true,
 			"host.local":     true,
 			"2001:db8::dead": true,
 		},
@@ -32,7 +32,7 @@ func TestIsLocalEndpoint(t *testing.T) {
 		// IPv4 with and without port.
 		{"127.0.0.1", true},
 		{"127.0.0.1:9000", true},
-		{"10.143.11.203:443", true},
+		{"192.0.2.10:443", true},
 		{"8.8.8.8:443", false},
 
 		// IPv6 in the bracketed host:port form that HTTP parsers emit.

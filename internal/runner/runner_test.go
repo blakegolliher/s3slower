@@ -3,6 +3,9 @@ package runner
 
 import (
 	"bytes"
+	"context"
+	"errors"
+	"net"
 	"os"
 	"path/filepath"
 	"testing"
@@ -11,6 +14,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/s3slower/s3slower/internal/ebpf"
 	"github.com/s3slower/s3slower/internal/event"
 	"github.com/s3slower/s3slower/internal/terminal"
 )
@@ -26,7 +30,7 @@ func TestDefaultConfig(t *testing.T) {
 	assert.Equal(t, 100, cfg.LogMaxSizeMB)
 	assert.Equal(t, 5, cfg.LogMaxBackups)
 	assert.Equal(t, 9000, cfg.PrometheusPort)
-	assert.Equal(t, "::", cfg.PrometheusHost)
+	assert.Equal(t, []string{"::"}, cfg.PrometheusHosts)
 	assert.False(t, cfg.EnablePrometheus)
 }
 
@@ -358,14 +362,14 @@ func TestPrometheusConfig(t *testing.T) {
 	t.Run("custom_host", func(t *testing.T) {
 		cfg := DefaultConfig()
 		cfg.EnablePrometheus = true
-		cfg.PrometheusHost = "127.0.0.1"
+		cfg.PrometheusHosts = []string{"127.0.0.1"}
 		cfg.EnableLogging = false
 
 		r, err := New(cfg)
 		require.NoError(t, err)
 		defer r.Close()
 
-		assert.Equal(t, "127.0.0.1", r.config.PrometheusHost)
+		assert.Equal(t, []string{"127.0.0.1"}, r.config.PrometheusHosts)
 	})
 }
 
@@ -447,4 +451,46 @@ func TestWatchFilter(t *testing.T) {
 		Method: "GET", Operation: "GET_OBJECT", Bucket: "b", Path: "/b/kept-by-process", IsS3Traffic: true,
 	})
 	assert.Contains(t, buf.String(), "kept-by-process")
+}
+
+// TestPrometheusAddrs: every host with the one port, without repeats.
+func TestPrometheusAddrs(t *testing.T) {
+	cfg := DefaultConfig()
+	assert.Equal(t, []string{"[::]:9000"}, prometheusAddrs(cfg))
+
+	cfg.PrometheusPort = 9100
+	cfg.PrometheusHosts = []string{"127.0.0.1", "10.0.0.5", "::1", "[fd00::5]", "127.0.0.1", "metrics.internal"}
+	assert.Equal(t, []string{"127.0.0.1:9100", "10.0.0.5:9100", "[::1]:9100", "[fd00::5]:9100", "metrics.internal:9100"},
+		prometheusAddrs(cfg))
+
+	cfg.PrometheusHosts = nil
+	assert.Equal(t, []string{"[::]:9100"}, prometheusAddrs(cfg))
+}
+
+// TestRunFailsWhenTheMetricsPortIsTaken: a port something else holds stops
+// s3slower at start, with the address and where to change it, and before
+// any probe is attached.
+func TestRunFailsWhenTheMetricsPortIsTaken(t *testing.T) {
+	taken, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer taken.Close()
+
+	cfg := DefaultConfig()
+	cfg.EnablePrometheus = true
+	cfg.EnableLogging = false
+	cfg.EnableTerminal = false
+	cfg.PrometheusHosts = []string{"127.0.0.1"}
+	cfg.PrometheusPort = taken.Addr().(*net.TCPAddr).Port
+	r, err := New(cfg)
+	require.NoError(t, err)
+	defer r.Close()
+	r.newPipeline = func(ebpf.PipelineConfig) (*ebpf.Pipeline, error) {
+		t.Error("the tracer was started although the metrics could not be served")
+		return nil, errors.New("not reached")
+	}
+
+	err = r.Run(context.Background())
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "cannot listen on "+taken.Addr().String())
+	assert.Contains(t, err.Error(), "prom_exporter_port")
 }

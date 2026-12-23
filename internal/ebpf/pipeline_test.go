@@ -334,6 +334,49 @@ func TestPipelineAutoMode(t *testing.T) {
 	})
 }
 
+// A host can have programs on two versions of OpenSSL at once: Fedora 45
+// builds curl and Python against OpenSSL 4 and Node.js against OpenSSL 3.
+// Each is traced through the version it loads, so every version installed
+// gets probes, in auto mode and when OpenSSL is asked for by name. A
+// library that is named with --library is the only one.
+func TestPipelineTracesEveryOpenSSLVersion(t *testing.T) {
+	const newest, older = "/usr/lib64/libssl.so.4", "/usr/lib64/libssl.so.3"
+
+	for _, tc := range []struct {
+		name   string
+		config PipelineConfig
+		want   []string
+	}{
+		{"auto", PipelineConfig{Mode: ProbeModeAuto}, []string{newest, older}},
+		{"openssl", PipelineConfig{Mode: ProbeModeOpenSSL}, []string{older, newest}},
+		{"named_library", PipelineConfig{Mode: ProbeModeOpenSSL, LibraryPath: "/opt/app/libssl.so.3"}, []string{"/opt/app/libssl.so.3"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pipeline, err := NewPipelineWithMock(tc.config)
+			require.NoError(t, err)
+			finder := pipeline.libraryFinder.(*MockLibraryFinder)
+			finder.SetOpenSSLPath(newest, nil)
+			finder.SetOlderOpenSSLPaths(older)
+
+			require.NoError(t, pipeline.Start())
+			defer pipeline.Stop()
+
+			assert.ElementsMatch(t, tc.want, pipeline.tracer.(*MockTracer).AttachedLibraries())
+		})
+	}
+
+	t.Run("one_version", func(t *testing.T) {
+		pipeline, err := NewPipelineWithMock(PipelineConfig{Mode: ProbeModeAuto})
+		require.NoError(t, err)
+		pipeline.libraryFinder.(*MockLibraryFinder).SetOpenSSLPath(older, nil)
+
+		require.NoError(t, pipeline.Start())
+		defer pipeline.Stop()
+
+		assert.Equal(t, []string{older}, pipeline.tracer.(*MockTracer).AttachedLibraries())
+	})
+}
+
 // TestClientName tests client label derivation.
 func TestClientName(t *testing.T) {
 	tests := []struct {

@@ -193,8 +193,9 @@ func (t *BPFTracer) Close() error {
 
 // syscallProbes lists where the plain-HTTP programs attach. Each program
 // reads the system call's arguments from the registers, so it needs a
-// function that takes them directly: ksys_write and __sys_sendto on kernels
-// from 4.17 on, sys_write and sys_sendto before that.
+// function that takes them directly: ksys_write, __sys_sendto, do_writev
+// and their like on kernels from 4.17 on, sys_write, sys_sendto and
+// sys_writev before that.
 //
 // The __x64_sys_* wrappers are deliberately not tried: they take a single
 // pt_regs pointer, so a probe there attaches without error and then reads
@@ -212,6 +213,15 @@ var syscallProbes = []struct {
 	{program: "kprobe_sys_sendto", symbols: []string{"__sys_sendto", "sys_sendto"}},
 	{program: "kprobe_sys_recvfrom", symbols: []string{"__sys_recvfrom", "sys_recvfrom"}},
 	{program: "kretprobe_sys_recvfrom", symbols: []string{"__sys_recvfrom", "sys_recvfrom"}, ret: true},
+	// hyper (the AWS SDK for Rust) and Netty send a request as a vector,
+	// headers then body; .NET and Boost.Asio send and receive with
+	// sendmsg/recvmsg.
+	{program: "kprobe_sys_writev", symbols: []string{"do_writev", "sys_writev"}},
+	{program: "kprobe_sys_sendmsg", symbols: []string{"__sys_sendmsg", "sys_sendmsg"}},
+	{program: "kprobe_sys_readv", symbols: []string{"do_readv", "sys_readv"}},
+	{program: "kretprobe_sys_readv", symbols: []string{"do_readv", "sys_readv"}, ret: true},
+	{program: "kprobe_sys_recvmsg", symbols: []string{"__sys_recvmsg", "sys_recvmsg"}},
+	{program: "kretprobe_sys_recvmsg", symbols: []string{"__sys_recvmsg", "sys_recvmsg"}, ret: true},
 }
 
 // AttachKprobes attaches kprobes for HTTP tracing via syscalls.
