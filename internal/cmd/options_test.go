@@ -149,7 +149,8 @@ func TestRunAndAttachAgree(t *testing.T) {
 		attach, err := execute(t, "", append([]string{"attach", "--pid", "42"}, args...)...)
 		require.NoError(t, err, args)
 		assert.Equal(t, uint32(42), attach.TargetPID)
-		attach.TargetPID = 0
+		assert.True(t, attach.LogOwnBackups)
+		attach.TargetPID, attach.LogOwnBackups = 0, false
 		assert.Equal(t, run, attach, args)
 	}
 }

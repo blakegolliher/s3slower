@@ -3,7 +3,10 @@ package logger
 import (
 	"fmt"
 	"os"
+	"os/signal"
 	"path/filepath"
+	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -150,12 +153,14 @@ func TestRetentionCountsClosedFiles(t *testing.T) {
 	}
 
 	l, problems := newTestLogger(t, dir, "test", 2)
+	require.NoError(t, l.WriteHeader())
 	active := filepath.Base(l.currentFile.Name())
 	assert.ElementsMatch(t, []string{
 		"test_2026-01-04_00-00-00.log", "test_2026-01-05_00-00-00.log", active,
 	}, names(t, dir), "after a restart")
 
-	rotateTimes(t, l, 1)
+	l.maxSize = 1
+	require.NoError(t, l.WriteEvent(event.NewS3Event()))
 	assert.ElementsMatch(t, []string{
 		"test_2026-01-05_00-00-00.log", active, filepath.Base(l.currentFile.Name()),
 	}, names(t, dir), "after a rotation")
@@ -177,6 +182,7 @@ func TestRetentionOrdersTiesByName(t *testing.T) {
 	}
 
 	l, _ := newTestLogger(t, dir, "test", 2)
+	require.NoError(t, l.WriteHeader())
 	assert.ElementsMatch(t, []string{
 		"test_2026-01-01_00-00-00.10.log", "test_2026-01-01_00-00-01.log",
 		filepath.Base(l.currentFile.Name()),
@@ -295,4 +301,153 @@ func countLines(b []byte) int {
 		}
 	}
 	return n
+}
+
+// writeBackups makes n closed logs with a line in each, and returns a function
+// that counts the ones that are left.
+func writeBackups(t *testing.T, dir string, n int) (left func() int) {
+	t.Helper()
+	for i := range n {
+		path := filepath.Join(dir, fmt.Sprintf("s3slower_2026-01-%02d_00-00-00.log", i+1))
+		require.NoError(t, os.WriteFile(path, []byte("requests\n"), 0o640))
+		written := time.Now().Add(time.Duration(i-60) * time.Hour)
+		require.NoError(t, os.Chtimes(path, written, written))
+	}
+	return func() (left int) {
+		files, err := filepath.Glob(filepath.Join(dir, "s3slower_2026-01-*.log"))
+		require.NoError(t, err)
+		return len(files)
+	}
+}
+
+// A service that fails to start is started again and again. That must not
+// replace the logs by empty ones.
+func TestStartsThatComeToNothingKeepTheBackups(t *testing.T) {
+	dir := t.TempDir()
+	left := writeBackups(t, dir, 5)
+	for range 10 {
+		l, _ := newTestLogger(t, dir, "s3slower", 5)
+		require.NoError(t, l.Close())
+	}
+	assert.Equal(t, 5, left())
+	files, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	assert.Len(t, files, 5, "and no empty log is left")
+
+	// Some that were killed before they could tidy up.
+	for i := range 10 {
+		empty := filepath.Join(dir, fmt.Sprintf("s3slower_2026-02-%02d_00-00-00.log", i+1))
+		require.NoError(t, os.WriteFile(empty, nil, 0o640))
+		written := time.Now().Add(-time.Hour)
+		require.NoError(t, os.Chtimes(empty, written, written))
+	}
+	fresh := filepath.Join(dir, "s3slower_2026-03-01_00-00-00.log")
+	require.NoError(t, os.WriteFile(fresh, nil, 0o640))
+	l, _ := newTestLogger(t, dir, "s3slower", 5)
+	require.NoError(t, l.WriteEvent(event.NewS3Event()))
+	assert.Equal(t, 5, left())
+	files, err = os.ReadDir(dir)
+	require.NoError(t, err)
+	assert.Len(t, files, 5+1+1, "the logs, the active one, and one that someone may be about to use")
+	assert.FileExists(t, fresh)
+}
+
+// Pruning at start waits for the first line, and happens then.
+func TestStartPrunesOnceItWrites(t *testing.T) {
+	dir := t.TempDir()
+	left := writeBackups(t, dir, 8)
+	l, _ := newTestLogger(t, dir, "s3slower", 3)
+	assert.Equal(t, 8, left())
+	require.NoError(t, l.WriteHeader())
+	assert.Equal(t, 3, left())
+}
+
+// The service keeps twenty logs and somebody runs s3slower beside it, which
+// keeps five unless told otherwise.
+func TestAnotherInstanceKeepsTheServicesBackups(t *testing.T) {
+	for name, passing := range map[string]Config{
+		"while_the_service_runs":      {MaxBackups: 5},
+		"while_the_service_is_not_up": {MaxBackups: 5, OwnBackupsOnly: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			left := writeBackups(t, dir, 20)
+			if !passing.OwnBackupsOnly {
+				service, _ := newTestLogger(t, dir, "s3slower", 20)
+				require.NoError(t, service.WriteEvent(event.NewS3Event()))
+			}
+			passing.Dir = dir
+			l, err := NewRotatingLogger(passing)
+			require.NoError(t, err)
+			defer l.Close()
+			clock := time.Now()
+			l.now = func() time.Time { clock = clock.Add(time.Second); return clock }
+			rotateTimes(t, l, 9)
+			assert.Equal(t, 20, left())
+			files, err := filepath.Glob(filepath.Join(dir, "*.log"))
+			require.NoError(t, err)
+			others := 20
+			if !passing.OwnBackupsOnly {
+				others++
+			}
+			assert.Len(t, files, others+5+1, "its own five and the active one")
+		})
+	}
+}
+
+// A log that cannot be looked at is not taken for one that nobody writes.
+func TestLogThatCannotBeOpenedCountsAsInUse(t *testing.T) {
+	dir := t.TempDir()
+	link := filepath.Join(dir, "link")
+	require.NoError(t, os.Symlink(dir, link))
+	assert.True(t, inUse(link), "O_NOFOLLOW refuses it")
+	assert.False(t, inUse(filepath.Join(dir, "gone")))
+}
+
+// The file of a name can be replaced between being opened and being claimed.
+func TestOpenedFileHasToBeTheOneOfThatName(t *testing.T) {
+	l, _ := newTestLogger(t, t.TempDir(), "s3slower", 5)
+	opens := 0
+	l.open = func(name string, flag int, perm os.FileMode) (*os.File, error) {
+		f, err := os.OpenFile(name, flag, perm)
+		if opens++; opens == 1 {
+			require.NoError(t, os.Remove(name))
+		}
+		return f, err
+	}
+	l.now = func() time.Time { return time.Now().Add(time.Hour) }
+	f, _, err := l.openNewFile()
+	require.NoError(t, err)
+	defer f.Close()
+	assert.Equal(t, 2, opens)
+	assert.FileExists(t, f.Name())
+}
+
+// With the file at its size limit the system writes as much of a line as fits.
+// The next line that can be written starts on its own.
+func TestShortWriteDoesNotJoinLines(t *testing.T) {
+	l, _ := newTestLogger(t, t.TempDir(), "s3slower", 5)
+	require.NoError(t, l.WriteEvent(event.NewS3Event()))
+
+	var limit syscall.Rlimit
+	require.NoError(t, syscall.Getrlimit(syscall.RLIMIT_FSIZE, &limit))
+	short := limit
+	short.Cur = uint64(l.currentSize) + 10
+	signal.Ignore(syscall.SIGXFSZ)
+	defer signal.Reset(syscall.SIGXFSZ)
+	require.NoError(t, syscall.Setrlimit(syscall.RLIMIT_FSIZE, &short))
+	err := l.WriteEvent(&event.S3Event{Path: "/lost"})
+	again := l.WriteEvent(&event.S3Event{Path: "/lost-too"})
+	require.NoError(t, syscall.Setrlimit(syscall.RLIMIT_FSIZE, &limit))
+	require.Error(t, err)
+	require.Error(t, again)
+
+	require.NoError(t, l.WriteEvent(&event.S3Event{Path: "/kept"}))
+	data, err := os.ReadFile(l.currentFile.Name())
+	require.NoError(t, err)
+	lines := strings.Split(strings.TrimSuffix(string(data), "\n"), "\n")
+	require.Len(t, lines, 3, string(data))
+	assert.Len(t, lines[1], 10)
+	assert.True(t, strings.HasSuffix(lines[2], "| /kept"))
+	assert.Equal(t, int64(len(data)), l.currentSize)
 }

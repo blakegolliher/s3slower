@@ -18,11 +18,12 @@ func claim(f *os.File) bool {
 
 // inUse reports whether an instance has claimed the log at path. It asks for
 // a shared lock, so that two instances looking at once do not take each other
-// for a writer.
+// for a writer. A log that cannot be looked at counts as in use, because one
+// that is not may be removed.
 func inUse(path string) bool {
 	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
 	if err != nil {
-		return false
+		return !errors.Is(err, os.ErrNotExist)
 	}
 	defer f.Close()
 	return !tryLock(f, syscall.LOCK_SH)

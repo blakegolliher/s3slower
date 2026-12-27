@@ -127,6 +127,9 @@ The tracer will automatically detect the TLS library used.`,
 			if err != nil {
 				return err
 			}
+			// The logs there are most likely the service's, which may
+			// have been told to keep more of them.
+			cfg.LogOwnBackups = true
 			return trace(cmd.Context(), cfg)
 		},
 	}

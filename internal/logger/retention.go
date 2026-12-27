@@ -125,19 +125,53 @@ func (l *RotatingLogger) restrictOldLogs() {
 }
 
 // pruneBackups removes the oldest closed logs beyond maxBackups.
+//
+// While another instance logs to the directory, each of them looks after the
+// logs it wrote itself: they may have been told to keep different numbers, and
+// the smaller one must not decide for both.
 func (l *RotatingLogger) pruneBackups() {
+	l.pruneDue = false
 	files, err := l.logFiles()
 	problems := []error{err}
 
-	// A file that some instance is writing is not a backup: this logger's
-	// own, or that of another s3slower logging to the same directory.
+	// A file that some instance is writing is not a backup.
+	ownOnly := l.ownOnly
 	backups := slices.DeleteFunc(files, func(f logFile) bool {
-		return f.path == l.currentFile.Name() || inUse(f.path)
+		if f.path == l.currentFile.Name() {
+			return true
+		}
+		busy := inUse(f.path)
+		ownOnly = ownOnly || busy
+		return busy
+	})
+	if ownOnly {
+		backups = slices.DeleteFunc(backups, func(f logFile) bool { return !l.wrote[f.path] })
+	}
+
+	// A log without a line in it is left by a start that was killed before
+	// it got anywhere. It is no backup, and must not take the place of one.
+	// A new one may be an instance's that is about to claim it.
+	backups = slices.DeleteFunc(backups, func(f logFile) bool {
+		if f.info.Size() > 0 {
+			return false
+		}
+		if l.now().Sub(f.info.ModTime()) > emptyLogAge {
+			problems = append(problems, l.remove(f.path))
+		}
+		return true
 	})
 	for _, f := range backups[:max(len(backups)-l.maxBackups, 0)] {
-		problems = append(problems, ignoreGone(os.Remove(f.path)))
+		problems = append(problems, l.remove(f.path))
 	}
 	l.report(problems)
+}
+
+// emptyLogAge is how old an empty log has to be to be removed.
+const emptyLogAge = time.Minute
+
+func (l *RotatingLogger) remove(path string) error {
+	delete(l.wrote, path)
+	return ignoreGone(os.Remove(path))
 }
 
 // report passes on what went wrong in one round of maintenance, if anything.
@@ -146,6 +180,16 @@ func (l *RotatingLogger) report(problems []error) {
 	if err := errors.Join(problems...); err != nil {
 		l.logf("%v", err)
 	}
+}
+
+// isAt reports whether path leads to the open file f.
+func isAt(f *os.File, path string) bool {
+	opened, err := f.Stat()
+	if err != nil {
+		return false
+	}
+	there, err := os.Lstat(path)
+	return err == nil && os.SameFile(opened, there)
 }
 
 // ignoreGone drops the error for a file that is no longer there, which is

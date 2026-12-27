@@ -2,6 +2,7 @@
 package logger
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -29,11 +30,18 @@ type RotatingLogger struct {
 	prefix      string
 	maxSize     int64 // max size in bytes
 	maxBackups  int   // number of old logs to keep
+	ownOnly     bool  // of those in wrote
 	currentFile *os.File
 	currentSize int64
 
 	// torn is set while the file ends in part of a line.
 	torn bool
+
+	// pruneDue is set from the start until the first line is written.
+	pruneDue bool
+
+	// wrote holds the paths of this logger's logs that may still be there.
+	wrote map[string]bool
 
 	logf func(format string, args ...any)
 
@@ -56,6 +64,11 @@ type Config struct {
 	Prefix     string // Log file basename prefix
 	MaxSizeMB  int    // Max size in MB before rotation
 	MaxBackups int    // Number of old (closed) logs to keep
+
+	// OwnBackupsOnly makes MaxBackups count, and remove, only logs that
+	// this logger wrote. It is for one that uses the directory in passing
+	// and has not been told how many logs to keep there.
+	OwnBackupsOnly bool
 
 	// Logf is told what went wrong in looking after the files: a log that
 	// could not be rotated, an old one that could not be removed. No line
@@ -96,6 +109,8 @@ func NewRotatingLogger(cfg Config) (*RotatingLogger, error) {
 		prefix:     cfg.Prefix,
 		maxSize:    int64(cfg.MaxSizeMB) * 1024 * 1024,
 		maxBackups: cfg.MaxBackups,
+		ownOnly:    cfg.OwnBackupsOnly,
+		wrote:      make(map[string]bool),
 		logf:       cfg.Logf,
 		now:        time.Now,
 		open:       os.OpenFile,
@@ -107,8 +122,11 @@ func NewRotatingLogger(cfg Config) (*RotatingLogger, error) {
 		return nil, err
 	}
 	l.currentFile, l.currentSize = f, size
+	l.wrote[f.Name()] = true
 	// Every start makes a file, so restarts leave backups as rotations do.
-	l.pruneBackups()
+	// But a start may come to nothing, and one that is tried again every
+	// ten seconds would soon have replaced every log by an empty one.
+	l.pruneDue = true
 
 	return l, nil
 }
@@ -124,7 +142,8 @@ func (l *RotatingLogger) openNewFile() (*os.File, int64, error) {
 		if err != nil {
 			return nil, 0, fmt.Errorf("failed to open log file: %w", err)
 		}
-		if !claim(f) {
+		// Until it was claimed another instance could remove it.
+		if !claim(f) || !isAt(f, path) {
 			f.Close()
 			continue
 		}
@@ -165,6 +184,7 @@ func (l *RotatingLogger) rotate() {
 		l.logf("%v", err)
 	}
 	l.currentFile, l.currentSize, l.torn = f, size, false
+	l.wrote[f.Name()] = true
 	// Only now, with the new file open: a rotation that failed must not
 	// have cost a backup.
 	l.pruneBackups()
@@ -192,6 +212,9 @@ func (l *RotatingLogger) write(record string) error {
 	n, err := l.currentFile.WriteString(record)
 	l.currentSize += int64(n)
 	l.torn = err != nil && (n > 0 || l.torn)
+	if err == nil && l.pruneDue {
+		l.pruneBackups()
+	}
 	return err
 }
 
@@ -266,12 +289,17 @@ func (l *RotatingLogger) Close() error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
-	if l.currentFile != nil {
-		err := l.currentFile.Close()
-		l.currentFile = nil
-		return err
+	if l.currentFile == nil {
+		return nil
 	}
-	return nil
+	var removed error
+	if l.currentSize == 0 {
+		// While the claim on it lasts.
+		removed = ignoreGone(os.Remove(l.currentFile.Name()))
+	}
+	err := errors.Join(removed, l.currentFile.Close())
+	l.currentFile = nil
+	return err
 }
 
 // Sync flushes the log file.

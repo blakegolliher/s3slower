@@ -47,6 +47,7 @@ type Config struct {
 	LogPrefix        string // Log file basename prefix; empty defaults to "s3slower".
 	LogMaxSizeMB     int
 	LogMaxBackups    int
+	LogOwnBackups    bool   // see logger.Config.OwnBackupsOnly
 	OutputFormat     string // a name terminal.ParseOutputMode knows; empty selects "table"
 	MaxURLLength     int
 
@@ -254,6 +255,8 @@ func New(cfg Config) (_ *Runner, err error) {
 			Prefix:     prefix,
 			MaxSizeMB:  cfg.LogMaxSizeMB,
 			MaxBackups: cfg.LogMaxBackups,
+
+			OwnBackupsOnly: cfg.LogOwnBackups,
 		}
 		l, err := logger.NewRotatingLogger(logCfg)
 		switch {
