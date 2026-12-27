@@ -251,11 +251,10 @@ func hasLabel(labels []string, label string) bool {
 	return false
 }
 
-// bucketListParams are the query parameters ListBuckets takes, with the
-// operation name that newer SDKs add to every request.
+// bucketListParams are the query parameters ListBuckets takes.
 var bucketListParams = map[string]bool{
 	"max-buckets": true, "continuation-token": true, "prefix": true,
-	"bucket-region": true, "x-id": true,
+	"bucket-region": true,
 }
 
 // listsBuckets reports whether a request for "/" can be ListBuckets, the

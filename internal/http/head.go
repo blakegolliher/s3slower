@@ -1,0 +1,159 @@
+package http
+
+import (
+	"bytes"
+	"math"
+	"strconv"
+)
+
+// A capture is the first bytes of a message: its head, then perhaps some of
+// its body, cut off at the capture limit or where the client's write ended.
+// Nothing here looks past the head, and a line that may have been cut is not
+// taken for a whole one.
+
+var (
+	crlf      = []byte("\r\n")
+	endOfHead = []byte("\r\n\r\n")
+)
+
+// head is the part of a captured message in front of its body.
+type head struct {
+	start         []byte // the request or status line
+	startComplete bool   // its end was captured
+	fields        []byte // the header lines captured whole, each with its CRLF
+	complete      bool   // the empty line that ends the head was captured
+	size          int    // of the whole head with that line, if complete
+}
+
+func splitHead(raw []byte) head {
+	var h head
+	if end := bytes.Index(raw, endOfHead); end != -1 {
+		h.complete, h.size = true, end+len(endOfHead)
+		raw = raw[:end+len(crlf)]
+	}
+	h.start, h.fields, h.startComplete = bytes.Cut(raw, crlf)
+	// Drop a last line without its end. Without any CRLF nothing is left.
+	if end := bytes.LastIndex(h.fields, crlf); end != -1 {
+		h.fields = h.fields[:end+len(crlf)]
+	} else {
+		h.fields = nil
+	}
+	return h
+}
+
+// nextField takes the first line off fields. The name is nil for a line that
+// is not a header field.
+func nextField(fields []byte) (name, value, rest []byte) {
+	line, rest, _ := bytes.Cut(fields, crlf)
+	name, value, ok := bytes.Cut(line, []byte(":"))
+	if !ok {
+		return nil, nil, rest
+	}
+	return bytes.TrimSpace(name), bytes.TrimSpace(value), rest
+}
+
+// isField reports whether name is the header field called want.
+func isField(name []byte, want string) bool {
+	return len(name) == len(want) && bytes.EqualFold(name, []byte(want))
+}
+
+// maxContentLength is the largest body size taken from a header. It is the
+// largest that fits a signed 64-bit integer, which is what servers and
+// clients count in, and is far beyond any object.
+const maxContentLength = math.MaxInt64
+
+// bodyLength is what the length fields of a head say about its body. Once one
+// is malformed, or two disagree, none of them can be trusted.
+type bodyLength struct {
+	value uint64
+	known bool // value can be used; 0 is a value like any other
+	bad   bool
+}
+
+func (l *bodyLength) add(field []byte) {
+	// Digits only: ParseUint takes neither a sign nor a separator.
+	n, err := strconv.ParseUint(string(field), 10, 64)
+	switch {
+	case err != nil, n > maxContentLength, l.known && n != l.value:
+		*l = bodyLength{bad: true}
+	case !l.bad:
+		l.value, l.known = n, true
+	}
+}
+
+// parseRequestLine splits "METHOD target HTTP/1.x". If the line is not
+// complete the version may be missing and the target cut.
+func parseRequestLine(line []byte, complete bool) (method, target []byte, ok bool) {
+	method, rest, ok := bytes.Cut(line, []byte(" "))
+	if !ok || !isMethod(method) {
+		return nil, nil, false
+	}
+	target = rest
+	// A target has no spaces in it. One that does all the same is taken
+	// whole: the request was made, whatever the server says to it.
+	if i := bytes.LastIndexByte(rest, ' '); i != -1 {
+		target = rest[:i]
+		if complete && !isHTTP1(rest[i+1:]) {
+			return nil, nil, false
+		}
+	} else if complete {
+		return nil, nil, false
+	} else {
+		target = withoutCutParam(target)
+	}
+	if !bytes.HasPrefix(target, []byte("/")) && !bytes.HasPrefix(target, []byte("http")) {
+		return nil, nil, false
+	}
+	return method, target, true
+}
+
+// withoutCutParam removes the last query parameter of a target that was cut
+// off, unless a "=" shows that its name is whole. "uploa" is not "uploads".
+func withoutCutParam(target []byte) []byte {
+	query := bytes.IndexByte(target, '?')
+	if query == -1 {
+		return target
+	}
+	last := query + bytes.LastIndexAny(target[query:], "?&")
+	if bytes.IndexByte(target[last:], '=') != -1 {
+		return target
+	}
+	return target[:last]
+}
+
+func isMethod(b []byte) bool {
+	for _, c := range b {
+		if c < 'A' || c > 'Z' {
+			return false
+		}
+	}
+	return len(b) > 0
+}
+
+// isHTTP1 reports whether b is "HTTP/1." and a digit.
+func isHTTP1(b []byte) bool {
+	return len(b) == len("HTTP/1.1") && bytes.HasPrefix(b, []byte("HTTP/1.")) && isDigit(b[7])
+}
+
+func isDigit(c byte) bool { return '0' <= c && c <= '9' }
+
+// parseStatusLine returns the code in "HTTP/1.x NNN reason", or 0 unless
+// it is three digits from 100 to 599. The line may be cut after the code.
+func parseStatusLine(line []byte) int {
+	const start, end = len("HTTP/1.1 "), len("HTTP/1.1 200")
+	if len(line) < end || !isHTTP1(line[:start-1]) || line[start-1] != ' ' ||
+		len(line) > end && line[end] != ' ' {
+		return 0
+	}
+	code := 0
+	for _, c := range line[start:end] {
+		if !isDigit(c) {
+			return 0
+		}
+		code = code*10 + int(c-'0')
+	}
+	if code < 100 || code > 599 {
+		return 0
+	}
+	return code
+}

@@ -34,12 +34,14 @@ type S3Event struct {
 	Bucket    string
 	Endpoint  string
 
-	// Sizes: payload (body) bytes in each direction. Header bytes are
-	// not counted.
+	// Sizes: payload (body) bytes in each direction. Header bytes are not
+	// counted. They are what the message's own length says, so an upload
+	// the server refused or a download cut short counts in full. Without
+	// a length they are estimates: see ParseFromRaw and ParseStatusCode.
 	RequestSize  uint64
 	ResponseSize uint64
 
-	// Status
+	// StatusCode is 0 if the response's status was not captured.
 	StatusCode int
 	IsError    bool
 
@@ -68,12 +70,12 @@ func (e *S3Event) ParseFromRaw(data []byte, endpoints http.Endpoints) {
 	// RequestSize arrives as the size of the write that carried the
 	// request head. Replace it with the body size when known. GET, HEAD
 	// and DELETE never carry a body, and a complete header block without
-	// Content-Length has none either. For a truncated PUT/POST head the
-	// header may simply be past the capture limit, so keep the write size
-	// as a best effort.
+	// a usable Content-Length is counted as having none either. For a
+	// truncated PUT/POST head the header may simply be past the capture
+	// limit, so keep the write size as a best effort.
 	switch {
 	case req.HasContentLength:
-		e.RequestSize = uint64(req.ContentLength)
+		e.RequestSize = req.ContentLength
 	case req.HeadersComplete || (req.Method != "PUT" && req.Method != "POST"):
 		e.RequestSize = 0
 	}
@@ -128,22 +130,28 @@ func (e *S3Event) ParseStatusCode(data, early []byte) {
 	}
 
 	switch {
-	case e.Method == "HEAD":
-		// HEAD carries no body; its Content-Length describes the object.
+	case !hasBody(e.Method, resp.StatusCode):
+		// Such a response can still have a Content-Length. It describes
+		// the object, not anything that was sent.
 		e.ResponseSize = 0
 	case resp.HasContentLength:
 		// The TLS read returns only the first record (e.g. 4096 bytes)
 		// of a larger body; Content-Length has the full payload size.
-		e.ResponseSize = uint64(resp.ContentLength)
-	case headerLen > 0:
-		// No Content-Length (204, chunked): count only the body bytes
-		// that arrived with the head.
-		if uint64(headerLen) < e.ResponseSize {
-			e.ResponseSize -= uint64(headerLen)
-		} else {
-			e.ResponseSize = 0
-		}
+		e.ResponseSize = resp.ContentLength
+	case headerLen > 0 && uint64(headerLen) < e.ResponseSize:
+		// No length (chunked, or up to the end of the connection): an
+		// estimate, the body bytes that arrived with the head.
+		e.ResponseSize -= uint64(headerLen)
+	default:
+		// Nothing says how much of the read was body, or that any was.
+		e.ResponseSize = 0
 	}
+}
+
+// hasBody reports whether a response with this status to a request with this
+// method has a body (RFC 9112, 6.3).
+func hasBody(method string, status int) bool {
+	return method != "HEAD" && status != 204 && status != 304 && (status == 0 || status >= 200)
 }
 
 // SetLatency sets the latency in microseconds and calculates milliseconds.
