@@ -118,7 +118,8 @@ tidy:
 deps:
 	go mod download
 
-# Generate BPF program (requires clang, bpftool)
+# Generate BPF program. Requires clang, llvm-strip and libbpf headers, and
+# bpftool only if the checked-in vmlinux.h is removed.
 KERNEL_VERSION := $(shell uname -r)
 # Kernel source/headers tree providing libbpf headers: RHEL-family
 # (/usr/src/kernels/<ver>) or Debian/Ubuntu (/usr/src/linux-headers-<ver>).
@@ -126,14 +127,18 @@ KERNEL_VERSION := $(shell uname -r)
 KERNEL_SRC ?= $(shell for d in /usr/src/kernels/$(KERNEL_VERSION) /usr/src/linux-headers-$(KERNEL_VERSION) $$(ls -d /usr/src/kernels/* /usr/src/linux-headers-* 2>/dev/null); do \
 	if [ -f $$d/tools/bpf/resolve_btfids/libbpf/include/bpf/bpf_helpers.h ] || [ -f $$d/tools/lib/bpf/bpf_helpers.h ]; then echo $$d; break; fi; done)
 LIBBPF_INCLUDE := -I$(KERNEL_SRC)/tools/lib/bpf -I$(KERNEL_SRC)/tools/bpf/resolve_btfids/libbpf/include
+# Removes the debug information. GNU strip will do if it knows BPF objects
+# (strip --help lists elf64-bpfle): make generate BPF_STRIP=strip
+BPF_STRIP ?= llvm-strip
 
 generate:
 	@echo "Generating BPF program..."
-	@which bpftool > /dev/null || (echo "bpftool required for vmlinux.h generation" && exit 1)
+	@[ -f internal/ebpf/bpf/vmlinux.h ] || which bpftool > /dev/null || (echo "bpftool required for vmlinux.h generation" && exit 1)
 	@which clang > /dev/null || (echo "clang required for BPF compilation" && exit 1)
+	@which $(BPF_STRIP) > /dev/null || (echo "$(BPF_STRIP) required to strip the BPF object (see BPF_STRIP in the Makefile)" && exit 1)
 	@[ -f internal/ebpf/bpf/vmlinux.h ] || bpftool btf dump file /sys/kernel/btf/vmlinux format c > internal/ebpf/bpf/vmlinux.h
 	@echo "Using libbpf headers from: $(KERNEL_SRC)"
-	cd internal/ebpf && GOPACKAGE=ebpf go run github.com/cilium/ebpf/cmd/bpf2go -cc clang -cflags "-O2 -g -Wall -Werror -D__TARGET_ARCH_x86" -target amd64 bpf bpf/s3slower.c -- $(LIBBPF_INCLUDE) -Ibpf
+	cd internal/ebpf && GOPACKAGE=ebpf go run github.com/cilium/ebpf/cmd/bpf2go -cc clang -strip $(BPF_STRIP) -cflags "-O2 -g -Wall -Werror -D__TARGET_ARCH_x86" -target amd64 bpf bpf/s3slower.c -- $(LIBBPF_INCLUDE) -Ibpf
 
 # Build RPM package (timestamped to the second)
 rpm: build $(NFPM)
