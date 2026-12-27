@@ -153,7 +153,7 @@ func TestRetentionCountsClosedFiles(t *testing.T) {
 	}
 
 	l, problems := newTestLogger(t, dir, "test", 2)
-	require.NoError(t, l.WriteHeader())
+	require.NoError(t, l.WriteEvent(event.NewS3Event()))
 	active := filepath.Base(l.currentFile.Name())
 	assert.ElementsMatch(t, []string{
 		"test_2026-01-04_00-00-00.log", "test_2026-01-05_00-00-00.log", active,
@@ -182,7 +182,7 @@ func TestRetentionOrdersTiesByName(t *testing.T) {
 	}
 
 	l, _ := newTestLogger(t, dir, "test", 2)
-	require.NoError(t, l.WriteHeader())
+	require.NoError(t, l.WriteEvent(event.NewS3Event()))
 	assert.ElementsMatch(t, []string{
 		"test_2026-01-01_00-00-00.10.log", "test_2026-01-01_00-00-01.log",
 		filepath.Base(l.currentFile.Name()),
@@ -352,14 +352,69 @@ func TestStartsThatComeToNothingKeepTheBackups(t *testing.T) {
 	assert.FileExists(t, fresh)
 }
 
-// Pruning at start waits for the first line, and happens then.
+// Pruning at start waits for the first request, and happens then. The heading
+// is written whether or not one ever comes.
 func TestStartPrunesOnceItWrites(t *testing.T) {
 	dir := t.TempDir()
 	left := writeBackups(t, dir, 8)
 	l, _ := newTestLogger(t, dir, "s3slower", 3)
 	assert.Equal(t, 8, left())
 	require.NoError(t, l.WriteHeader())
+	assert.Equal(t, 8, left())
+	require.NoError(t, l.WriteEvent(event.NewS3Event()))
 	assert.Equal(t, 3, left())
+}
+
+// A host without S3 traffic is restarted now and then, or somebody attaches to
+// a process that makes no request. The logs that have requests stay.
+func TestLogsWithoutRequestsKeepTheBackups(t *testing.T) {
+	for name, ownOnly := range map[string]bool{"service": false, "attach": true} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			left := writeBackups(t, dir, 5)
+			for range 10 {
+				l, err := NewRotatingLogger(Config{Dir: dir, MaxBackups: 5, OwnBackupsOnly: ownOnly})
+				require.NoError(t, err)
+				require.NoError(t, l.WriteHeader())
+				require.NoError(t, l.Close())
+			}
+			assert.Equal(t, 5, left())
+			files, err := os.ReadDir(dir)
+			require.NoError(t, err)
+			assert.Len(t, files, 5, "and no log with a heading alone is left")
+		})
+	}
+}
+
+// The same for logs of runs that were killed. One with a request in it is a
+// backup, however short.
+func TestHeadingAloneIsNoBackup(t *testing.T) {
+	dir := t.TempDir()
+	left := writeBackups(t, dir, 3)
+	l, _ := newTestLogger(t, dir, "s3slower", 5)
+	require.NoError(t, l.WriteHeader())
+	heading, err := os.ReadFile(l.currentFile.Name())
+	require.NoError(t, err)
+	old := func(name string, content []byte) string {
+		path := filepath.Join(dir, name)
+		require.NoError(t, os.WriteFile(path, content, 0o640))
+		written := time.Now().Add(-time.Hour)
+		require.NoError(t, os.Chtimes(path, written, written))
+		return path
+	}
+	for i := range 10 {
+		old(fmt.Sprintf("s3slower_2026-02-%02d_00-00-00.log", i+1), heading)
+	}
+	sameSize := old("s3slower_2026-03-01_00-00-00.log", []byte(strings.Repeat("r", len(heading)-1)+"\n"))
+	short := old("s3slower_2026-03-02_00-00-00.log", []byte("one request\n"))
+
+	require.NoError(t, l.WriteEvent(event.NewS3Event()))
+	assert.Equal(t, 3, left())
+	assert.FileExists(t, sameSize)
+	assert.FileExists(t, short)
+	files, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	assert.Len(t, files, 3+2+1)
 }
 
 // The service keeps twenty logs and somebody runs s3slower beside it, which

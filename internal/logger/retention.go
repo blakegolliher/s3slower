@@ -148,14 +148,14 @@ func (l *RotatingLogger) pruneBackups() {
 		backups = slices.DeleteFunc(backups, func(f logFile) bool { return !l.wrote[f.path] })
 	}
 
-	// A log without a line in it is left by a start that was killed before
-	// it got anywhere. It is no backup, and must not take the place of one.
-	// A new one may be an instance's that is about to claim it.
+	// A log without a request in it is left by a run that saw none and was
+	// killed. It is no backup, and must not take the place of one. A new one
+	// may be an instance's that is about to claim it.
 	backups = slices.DeleteFunc(backups, func(f logFile) bool {
-		if f.info.Size() > 0 {
+		if !hasNoRequest(f.path, f.info.Size()) {
 			return false
 		}
-		if l.now().Sub(f.info.ModTime()) > emptyLogAge {
+		if l.now().Sub(f.info.ModTime()) > unusedLogAge {
 			problems = append(problems, l.remove(f.path))
 		}
 		return true
@@ -166,8 +166,18 @@ func (l *RotatingLogger) pruneBackups() {
 	l.report(problems)
 }
 
-// emptyLogAge is how old an empty log has to be to be removed.
-const emptyLogAge = time.Minute
+// unusedLogAge is how old a log without a request has to be to be removed.
+const unusedLogAge = time.Minute
+
+// hasNoRequest reports whether the log at path, which is of the given size, is
+// empty or has nothing but the heading in it.
+func hasNoRequest(path string, size int64) bool {
+	if size != int64(len(heading)) {
+		return size == 0
+	}
+	data, err := os.ReadFile(path)
+	return err == nil && string(data) == heading
+}
 
 func (l *RotatingLogger) remove(path string) error {
 	delete(l.wrote, path)

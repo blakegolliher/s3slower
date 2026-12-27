@@ -37,7 +37,7 @@ type RotatingLogger struct {
 	// torn is set while the file ends in part of a line.
 	torn bool
 
-	// pruneDue is set from the start until the first line is written.
+	// pruneDue is set from the start until the first request is written.
 	pruneDue bool
 
 	// wrote holds the paths of this logger's logs that may still be there.
@@ -125,7 +125,8 @@ func NewRotatingLogger(cfg Config) (*RotatingLogger, error) {
 	l.wrote[f.Name()] = true
 	// Every start makes a file, so restarts leave backups as rotations do.
 	// But a start may come to nothing, and one that is tried again every
-	// ten seconds would soon have replaced every log by an empty one.
+	// ten seconds would soon have replaced every log by an empty one. So
+	// would restarts on a host without requests.
 	l.pruneDue = true
 
 	return l, nil
@@ -200,7 +201,11 @@ func (l *RotatingLogger) WriteEvent(e *event.S3Event) error {
 		return os.ErrClosed
 	}
 	l.rotate()
-	return l.write(l.formatEvent(e))
+	err := l.write(l.formatEvent(e))
+	if err == nil && l.pruneDue {
+		l.pruneBackups()
+	}
+	return err
 }
 
 // write appends one record in a single call. If the last one was cut short,
@@ -212,9 +217,6 @@ func (l *RotatingLogger) write(record string) error {
 	n, err := l.currentFile.WriteString(record)
 	l.currentSize += int64(n)
 	l.torn = err != nil && (n > 0 || l.torn)
-	if err == nil && l.pruneDue {
-		l.pruneBackups()
-	}
 	return err
 }
 
@@ -250,32 +252,32 @@ func (l *RotatingLogger) formatEvent(e *event.S3Event) string {
 	)
 }
 
+// heading is what a log begins with.
+var heading = fmt.Sprintf(logLineFormat,
+	"TIMESTAMP              ",
+	"PROC",
+	"OPERATION",
+	"STAT",
+	"METHOD",
+	"BUCKET",
+	"ENDPOINT",
+	"BYTES",
+	"LATENCY_MS",
+	"KEY",
+) + strings.Repeat("-", 170) + "\n"
+
 // WriteHeader writes a header line to the log.
 func (l *RotatingLogger) WriteHeader() error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
-	header := fmt.Sprintf(logLineFormat,
-		"TIMESTAMP              ",
-		"PROC",
-		"OPERATION",
-		"STAT",
-		"METHOD",
-		"BUCKET",
-		"ENDPOINT",
-		"BYTES",
-		"LATENCY_MS",
-		"KEY",
-	)
-	separator := fmt.Sprintf("%s\n", strings.Repeat("-", 170))
-
 	if l.currentFile == nil {
 		return os.ErrClosed
 	}
-	return l.write(header + separator)
+	return l.write(heading)
 }
 
-// Close closes the logger.
+// Close closes the logger. A log without a request in it is removed.
 func (l *RotatingLogger) Close() error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -284,7 +286,7 @@ func (l *RotatingLogger) Close() error {
 		return nil
 	}
 	var removed error
-	if l.currentSize == 0 {
+	if hasNoRequest(l.currentFile.Name(), l.currentSize) {
 		// While the claim on it lasts.
 		removed = ignoreGone(os.Remove(l.currentFile.Name()))
 	}
