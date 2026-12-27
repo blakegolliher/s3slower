@@ -186,7 +186,12 @@ $(NFPM):
 packages: rpm deb
 
 # Install binary, unit and configuration. A configuration that is there stays.
-install: build
+# Under sudo there is often no Go in the PATH: what was built before is
+# installed then.
+install:
+	@if command -v go > /dev/null; then $(MAKE) --no-print-directory build; \
+	elif [ -x $(BUILD_DIR)/$(BINARY_NAME) ]; then echo "no go in the PATH: installing $(BUILD_DIR)/$(BINARY_NAME) as it is"; \
+	else echo "no go in the PATH, and nothing built: run make build first"; exit 1; fi
 	install -Dm755 $(BUILD_DIR)/$(BINARY_NAME) "$(DESTDIR)$(PREFIX)/bin/$(BINARY_NAME)"
 	install -d "$(DESTDIR)$(UNITDIR)" "$(DESTDIR)$(STATEDIR)"
 	install -d -m 750 "$(DESTDIR)$(LOGDIR)"
@@ -196,7 +201,9 @@ install: build
 	@if [ -e "$(DESTDIR)$(SYSCONFDIR)/s3slower/s3slower.yaml" ]; then \
 		echo "kept $(DESTDIR)$(SYSCONFDIR)/s3slower/s3slower.yaml; the default is s3slower.yaml here"; \
 	else \
-		install -Dm644 s3slower.yaml "$(DESTDIR)$(SYSCONFDIR)/s3slower/s3slower.yaml"; \
+		install -d "$(DESTDIR)$(SYSCONFDIR)/s3slower" && \
+		sed -e 's|/var/log/s3slower/|$(LOGDIR)/|' s3slower.yaml > "$(DESTDIR)$(SYSCONFDIR)/s3slower/s3slower.yaml" && \
+		chmod 644 "$(DESTDIR)$(SYSCONFDIR)/s3slower/s3slower.yaml"; \
 	fi
 	@[ -n "$(DESTDIR)" ] || echo "To start it: systemctl daemon-reload && systemctl enable --now s3slower"
 
