@@ -347,6 +347,9 @@ func (t *BPFTracer) attachGoTLS(ex *link.Executable, points *GoTLSProbePoints) (
 	for _, offset := range points.ReadReturns {
 		probes = append(probes, goProbe{"uretprobe_go_tls_read", goTLSRead, points.Read, offset})
 	}
+	if points.Close != 0 {
+		probes = append(probes, goProbe{"uprobe_go_tls_close", goTLSClose, points.Close, 0})
+	}
 	attached, err := attachAll(probes, func(p goProbe) (io.Closer, error) {
 		prog, err := t.program(p.program)
 		if err != nil {

@@ -5,6 +5,7 @@ import (
 	"debug/elf"
 	"debug/gosym"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -94,6 +95,33 @@ func symbolTableProbePoints(t *testing.T, path string) (write, read, readSize ui
 		}
 	}
 	return write, read, readSize, write != 0 && read != 0
+}
+
+// The function that ends a connection is found as well, in the same places.
+func TestAnalyzeGoTLSBinaryFindsClose(t *testing.T) {
+	self, err := os.Executable()
+	require.NoError(t, err)
+	points, err := analyzeGoTLSBinary(self)
+	require.NoError(t, err)
+	require.NotZero(t, points.Close)
+
+	f, err := elf.Open(self)
+	require.NoError(t, err)
+	defer f.Close()
+	symbols, err := f.Symbols()
+	if errors.Is(err, elf.ErrNoSymbols) {
+		t.Skip("this test program is stripped")
+	}
+	require.NoError(t, err)
+	for _, s := range symbols {
+		if s.Name != goTLSClose {
+			continue
+		}
+		text := f.Section(".text")
+		assert.Equal(t, s.Value-text.Addr+text.Offset, points.Close)
+		return
+	}
+	t.Fatal(goTLSClose + " is not in the symbol table")
 }
 
 func hasSymbolTable(t *testing.T, path string) bool {

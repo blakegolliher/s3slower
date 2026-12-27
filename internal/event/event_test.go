@@ -626,13 +626,27 @@ func TestRequestSizeOfAPartialHead(t *testing.T) {
 	}
 }
 
-// All of a short status line fits in the early bytes, with its end.
+// All of a short status line fits in the early bytes, with its end or without
+// the last byte of that.
 func TestEarlyBytesWithTheWholeStatusLine(t *testing.T) {
 	data := []byte("Content-Length: 243\r\n\r\n<Error>")
-	for _, early := range []string{"HTTP/1.1 403 \r\n", "HTTP/1.1 403 \r", "HTTP/1.1 403 For"} {
+	for _, early := range []string{"HTTP/1.1 403 \r\n", "HTTP/1.1 403 No\r\n", "HTTP/1.1 403 Not\r", "HTTP/1.1 403 For"} {
 		e := S3Event{Method: "PUT", ResponseSize: uint64(len(data))}
 		e.ParseStatusCode(data, []byte(early))
 		assert.Equal(t, 403, e.StatusCode, "%q", early)
 		assert.Equal(t, uint64(243), e.ResponseSize, "%q", early)
+	}
+}
+
+// While there is room for more early bytes none are missing: what was read next
+// goes on where they end.
+func TestStatusLineCutBetweenReads(t *testing.T) {
+	const response = "HTTP/1.1 403 Forbidden\r\nContent-Length: 243\r\n\r\n<Error>"
+	for cut := 1; cut < earlyMax; cut++ {
+		data := response[cut:]
+		e := S3Event{Method: "PUT", ResponseSize: uint64(len(data))}
+		e.ParseStatusCode([]byte(data), []byte(response[:cut]))
+		assert.Equal(t, 403, e.StatusCode, "cut at %d", cut)
+		assert.Equal(t, uint64(243), e.ResponseSize, "cut at %d", cut)
 	}
 }

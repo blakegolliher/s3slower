@@ -58,6 +58,9 @@ var syscallProbes = []probeGroup{
 	// sendmsg/recvmsg.
 	{optional: true, probes: []probe{{program: "kprobe_sys_writev", symbols: []string{"do_writev", "sys_writev"}}}},
 	{optional: true, probes: []probe{{program: "kprobe_sys_sendmsg", symbols: []string{"__sys_sendmsg", "sys_sendmsg"}}}},
+	// Tells a request on a new connection from the rest of one that was given
+	// up on the connection that had its file descriptor before.
+	{optional: true, probes: []probe{{program: "kprobe_sys_connect", symbols: []string{"__sys_connect", "sys_connect"}}}},
 	{optional: true, responses: true, probes: []probe{
 		{program: "kprobe_sys_readv", symbols: []string{"do_readv", "sys_readv"}},
 		{program: "kretprobe_sys_readv", symbols: []string{"do_readv", "sys_readv"}, ret: true},
@@ -84,6 +87,9 @@ func libraryProbes(mode ProbeMode) []probeGroup {
 		g.optional = true
 		return g
 	}
+	// What was pending on a connection that ends is not to be taken for part
+	// of the next one, which may have its address.
+	free := func(symbol string) probeGroup { return optional(send(symbol, "uprobe_tls_free")) }
 
 	switch mode {
 	case ProbeModeOpenSSL:
@@ -97,16 +103,19 @@ func libraryProbes(mode ProbeMode) []probeGroup {
 			// Optional because older OpenSSL may not export these symbols.
 			optional(send("SSL_write_ex", "uprobe_ssl_write")),
 			optional(receive("SSL_read_ex", "uprobe_ssl_read_ex", "uretprobe_ssl_read_ex")),
+			free("SSL_free"),
 		}
 	case ProbeModeGnuTLS:
 		return []probeGroup{
 			send("gnutls_record_send", "uprobe_gnutls_send"),
 			receive("gnutls_record_recv", "uprobe_gnutls_recv", "uretprobe_gnutls_recv"),
+			free("gnutls_deinit"),
 		}
 	case ProbeModeNSS:
 		return []probeGroup{
 			send("PR_Write", "uprobe_pr_write"),
 			receive("PR_Read", "uprobe_pr_read", "uretprobe_pr_read"),
+			free("PR_Close"),
 		}
 	case ProbeModeS2N:
 		// s2n_send/s2n_recv have the same arg layout as SSL_write/SSL_read
@@ -114,6 +123,7 @@ func libraryProbes(mode ProbeMode) []probeGroup {
 		return []probeGroup{
 			send("s2n_send", "uprobe_ssl_write"),
 			receive("s2n_recv", "uprobe_ssl_read", "uretprobe_ssl_read"),
+			free("s2n_connection_free"),
 		}
 	}
 	return nil

@@ -23,12 +23,13 @@ import (
 const (
 	goTLSWrite = "crypto/tls.(*Conn).Write"
 	goTLSRead  = "crypto/tls.(*Conn).Read"
+	goTLSClose = "crypto/tls.(*Conn).Close"
 
 	// goEntryPoint is where a program linked by the Go linker starts.
 	goEntryPoint = "_rt0_amd64_linux"
 )
 
-// goAnchorFuncs are looked up along with the two functions to probe. Their
+// goAnchorFuncs are looked up along with the functions to probe. Their
 // addresses can be known from outside the function table, which settles
 // where the Go code starts when the table itself does not say: the entry
 // point, and the functions every cgo build exports to its C side.
@@ -43,6 +44,7 @@ type GoTLSProbePoints struct {
 	// moves goroutine stacks, and with them the hijacked return address), so
 	// the response is picked up by a plain uprobe on every RET instead.
 	ReadReturns []uint64
+	Close       uint64 // file offset of crypto/tls.(*Conn).Close, or 0
 }
 
 // errNoGoTLS reports a file that is not a Go program using crypto/tls. It is
@@ -76,7 +78,7 @@ func analyzeGoTLSBinary(path string) (*GoTLSProbePoints, error) {
 	if err != nil {
 		return nil, err
 	}
-	funcs, err := table.lookup(append([]string{goTLSWrite, goTLSRead}, goAnchorFuncs...)...)
+	funcs, err := table.lookup(append([]string{goTLSWrite, goTLSRead, goTLSClose}, goAnchorFuncs...)...)
 	if err != nil {
 		return nil, fmt.Errorf("unreadable Go function table: %w", err)
 	}
@@ -110,7 +112,15 @@ func analyzeGoTLSBinary(path string) (*GoTLSProbePoints, error) {
 		return nil, fmt.Errorf("%s: %w", goTLSRead, err)
 	}
 
-	return &GoTLSProbePoints{Write: writeOff, Read: readOff, ReadReturns: returns}, nil
+	points := &GoTLSProbePoints{Write: writeOff, Read: readOff, ReadReturns: returns}
+	// A program can be traced without this one.
+	if fn, ok := funcs[goTLSClose]; ok {
+		code, offset, err := readFunc(f, textStart+fn.Entry, fn.End-fn.Entry)
+		if err == nil && startsWithStackCheck(code) {
+			points.Close = offset
+		}
+	}
+	return points, nil
 }
 
 // goTextStart returns the address of the start of the Go code, which the

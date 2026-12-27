@@ -250,7 +250,7 @@ Output formats: `--output table` (default), `top`, `simple`, `json`.
 
 ## Requirements
 
-- Linux kernel 4.4+ with eBPF support
+- Linux kernel 5.6 or later, x86-64
 - Root privileges (eBPF and uprobe attachment)
 - Go clients: built with Go 1.17 or later for x86-64. A symbol table is not needed.
 
@@ -264,4 +264,4 @@ make test
 make rpm        # or: make deb
 ```
 
-After changing `internal/ebpf/bpf/s3slower.c`, regenerate the BPF object with `make generate` (needs `clang`, `bpftool`, and kernel headers that ship libbpf: `kernel-devel` on RHEL-family, `linux-headers-$(uname -r)` on Debian/Ubuntu; override the location with `KERNEL_SRC=...`).
+After changing `internal/ebpf/bpf/s3slower.c`, regenerate the BPF object with `make generate` (needs `clang`, `llvm-strip` or a GNU `strip` that knows BPF objects (`BPF_STRIP=strip`), and kernel headers that ship libbpf: `kernel-devel` on RHEL-family, `linux-headers-$(uname -r)` on Debian/Ubuntu; override the location with `KERNEL_SRC=...`). Then ask a kernel whether it takes the programs, and watch real clients with them; both need root, on a test machine: `go test -exec sudo -run 'TestKernelAcceptsPrograms|TestLive' -v ./internal/ebpf`.

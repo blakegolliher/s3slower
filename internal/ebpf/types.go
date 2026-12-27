@@ -47,7 +47,7 @@ type RawEvent struct {
 	ReqSize         uint32
 	RespSize        uint32
 	ActualRespBytes uint32
-	IsPartial       uint8
+	IsPartial       uint8 // the start of the response was not seen, nor its status
 	ClientType      uint8
 	EarlyLen        uint8 // bytes of EarlyResp in use
 	_               uint8 // padding

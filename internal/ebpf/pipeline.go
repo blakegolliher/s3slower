@@ -393,6 +393,10 @@ func (p *Pipeline) handleEvent(raw *RawEvent) {
 	s3event.ParseStatusCode(raw.RespData[:min(int(raw.RespSize), len(raw.RespData))],
 		raw.EarlyResp[:min(int(raw.EarlyLen), len(raw.EarlyResp))])
 
+	if raw.IsPartial != 0 {
+		p.debugf("the start of a response was missed: pid=%d connection=%#x read=%d bytes, status unknown", raw.PID, raw.FD, raw.RespSize)
+	}
+
 	// Send to processor (non-blocking). If the buffer is full we drop and
 	// account for it so the drop is observable, not silent.
 	if !p.processor.SendEvent(s3event) && onDrop != nil {

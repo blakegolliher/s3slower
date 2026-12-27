@@ -202,3 +202,23 @@ func TestReadExecEvents(t *testing.T) {
 	assert.Equal(t, []uint32{1, 258}, pids)
 	assert.Equal(t, uint64(7), lost)
 }
+
+// Without it an upload that was given up would swallow the first request on the
+// next connection that gets the handle's address.
+func TestLibraryProbesSeeConnectionsEnd(t *testing.T) {
+	for mode, function := range map[ProbeMode]string{
+		ProbeModeOpenSSL: "SSL_free",
+		ProbeModeGnuTLS:  "gnutls_deinit",
+		ProbeModeNSS:     "PR_Close",
+		ProbeModeS2N:     "s2n_connection_free",
+	} {
+		var found []string
+		for _, group := range libraryProbes(mode) {
+			if group.probes[0].program == "uprobe_tls_free" {
+				assert.True(t, group.optional, "%v is of use without it", mode)
+				found = append(found, group.probes[0].symbols...)
+			}
+		}
+		assert.Equal(t, []string{function}, found, "%v", mode)
+	}
+}

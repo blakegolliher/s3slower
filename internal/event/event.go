@@ -99,10 +99,15 @@ func (e *S3Event) ParseFromRaw(data []byte, endpoints http.Endpoints) {
 	}
 }
 
+// earlyMax is how many bytes of a response the BPF program keeps of tiny reads.
+const earlyMax = 16
+
 // ParseStatusCode extracts the status code and payload size from response
 // data, the bytes the response read returned. ResponseSize must already
-// hold that read's byte count. early holds bytes of tiny reads that came
-// before it (see the BPF program's EARLY_RESP_SIZE), or nil.
+// hold that read's byte count. early holds the first bytes of the response if
+// they came before it in tiny reads (see the BPF program's EARLY_RESP_SIZE),
+// or nil. Bytes between early and data are missing if there were more than
+// earlyMax of them.
 func (e *S3Event) ParseStatusCode(data, early []byte) {
 	resp := http.ParseResponse(data)
 	headerLen := resp.HeaderLen
@@ -111,16 +116,17 @@ func (e *S3Event) ParseStatusCode(data, early []byte) {
 	// 100-continue upload one byte at a time. When that response is final
 	// (403, 503 SlowDown) the response read starts at the header lines and
 	// the status is only in early.
-	if resp.StatusCode == 0 && bytes.HasPrefix(early, []byte("HTTP/")) {
-		early = bytes.TrimRight(early, "\r\n") // a short line may be all there
+	if resp.StatusCode == 0 && len(early) > 0 {
 		head := make([]byte, 0, len(early)+2+len(data))
-		head = append(append(append(head, early...), "\r\n"...), data...)
-		if r := http.ParseResponse(head); r.StatusCode >= 200 {
+		head = append(head, early...)
+		if len(early) >= earlyMax {
+			// What is missing ends in the status line, or after it.
+			head = append(bytes.TrimRight(head, "\r\n"), "\r\n"...)
+		}
+		before := len(head)
+		if r := http.ParseResponse(append(head, data...)); r.StatusCode >= 200 {
 			resp = r
-			headerLen = 0
-			if r.HeaderLen > len(early)+2 {
-				headerLen = r.HeaderLen - len(early) - 2
-			}
+			headerLen = max(0, r.HeaderLen-before)
 		}
 	}
 
