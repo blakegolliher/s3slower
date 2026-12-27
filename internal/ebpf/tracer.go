@@ -45,9 +45,6 @@ type BPFTracer struct {
 	running  bool
 	stopCh   chan struct{}
 
-	targetPID    uint32
-	minLatencyUs uint64
-
 	// perfBufferKB is the per-CPU size of the events perf ring in KiB.
 	// Zero means DefaultPerfBufferKB.
 	perfBufferKB int
@@ -755,20 +752,8 @@ func (t *BPFTracer) Stats() ProbeStats {
 }
 
 // SetTargetPID sets the target PID filter.
-func (t *BPFTracer) SetTargetPID(pid uint32) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-
-	t.targetPID = pid
-
-	if t.collection != nil {
-		configMap, ok := t.collection.Maps["config_map"]
-		if ok {
-			key := uint32(configTargetPID)
-			value := uint64(pid)
-			configMap.Update(key, value, ebpf.UpdateAny)
-		}
-	}
+func (t *BPFTracer) SetTargetPID(pid uint32) error {
+	return t.setConfig(configTargetPID, uint64(pid))
 }
 
 // SetDropCallback registers a callback invoked on every perf-ring loss.
@@ -779,19 +764,26 @@ func (t *BPFTracer) SetDropCallback(cb func(reason string, count uint64)) {
 }
 
 // SetMinLatency sets the minimum latency filter.
-func (t *BPFTracer) SetMinLatency(latencyUs uint64) {
+func (t *BPFTracer) SetMinLatency(latencyUs uint64) error {
+	return t.setConfig(configMinLatencyUs, latencyUs)
+}
+
+// setConfig writes a setting to where the BPF programs read it.
+func (t *BPFTracer) setConfig(key uint32, value uint64) error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
-	t.minLatencyUs = latencyUs
-
-	if t.collection != nil {
-		configMap, ok := t.collection.Maps["config_map"]
-		if ok {
-			key := uint32(configMinLatencyUs)
-			configMap.Update(key, latencyUs, ebpf.UpdateAny)
-		}
+	if t.collection == nil {
+		return errors.New("tracer not loaded")
 	}
+	configMap := t.collection.Maps["config_map"]
+	if configMap == nil {
+		return errors.New("config_map not found")
+	}
+	if err := configMap.Update(key, value, ebpf.UpdateAny); err != nil {
+		return fmt.Errorf("failed to write config_map: %w", err)
+	}
+	return nil
 }
 
 // loadBPFSpec loads the embedded BPF program specification.

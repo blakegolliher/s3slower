@@ -62,7 +62,7 @@ func TestNewPipelineWithMock(t *testing.T) {
 
 		pipeline, err := NewPipelineWithMock(config)
 		assert.NoError(t, err)
-		assert.Equal(t, uint64(100000), pipeline.minLatencyUs) // 100ms = 100000us
+		assert.Equal(t, uint64(100000), pipeline.Stats().MinLatencyUs) // 100ms = 100000us
 	})
 }
 
@@ -276,7 +276,7 @@ func TestPipelineFilters(t *testing.T) {
 		assert.NoError(t, err)
 		defer pipeline.Stop()
 
-		pipeline.SetTargetPID(12345)
+		require.NoError(t, pipeline.SetTargetPID(12345))
 
 		stats := pipeline.Stats()
 		assert.Equal(t, uint32(12345), stats.TargetPID)
@@ -294,7 +294,7 @@ func TestPipelineFilters(t *testing.T) {
 		assert.NoError(t, err)
 		defer pipeline.Stop()
 
-		pipeline.SetMinLatency(200) // 200ms
+		require.NoError(t, pipeline.SetMinLatency(200)) // 200ms
 
 		stats := pipeline.Stats()
 		assert.Equal(t, uint64(200000), stats.MinLatencyUs) // 200ms = 200000us

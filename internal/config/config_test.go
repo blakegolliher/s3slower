@@ -429,3 +429,30 @@ func TestPrometheusHosts(t *testing.T) {
 	assert.Equal(t, Hosts{"::", "127.0.0.1"}, SplitHosts(" :: ,127.0.0.1,, "))
 	assert.Nil(t, SplitHosts(""))
 }
+
+// A value that cannot be meant is refused, at start and in a reload, where it
+// used to be ignored or taken for another.
+func TestImpossibleValuesAreRefused(t *testing.T) {
+	for content, name := range map[string]string{
+		"min_latency_ms: -1\n":                         "min_latency_ms",
+		"pid: -1\n":                                    "pid",
+		"pid: 4294967296\n":                            "pid", // 0 in 32 bits: every process
+		"pid: 2147483648\n":                            "pid",
+		"prometheus: {prom_exporter_port: -1}\n":       "prom_exporter_port",
+		"prometheus: {prom_exporter_port: 65536}\n":    "prom_exporter_port",
+		"min_latency_ms: 99999999999999999999999\n":    "min_latency_ms",
+		"prometheus: {prom_exporter_port: \"http\"}\n": "http",
+	} {
+		_, err := parseAppConfig([]byte(content))
+		if assert.Error(t, err, content) && name != "min_latency_ms" {
+			assert.Contains(t, err.Error(), name, content)
+		}
+	}
+	for _, content := range []string{
+		"min_latency_ms: 0\npid: 0\n", "pid: 1\n", "pid: 2147483647\n",
+		"prometheus: {prom_exporter_port: 0}\n", "prometheus: {prom_exporter_port: 65535}\n",
+	} {
+		_, err := parseAppConfig([]byte(content))
+		assert.NoError(t, err, content)
+	}
+}

@@ -21,6 +21,7 @@ type MockTracer struct {
 	onDrop     func(reason string, count uint64)
 	loadErr    error
 	uprobeErr  error
+	filterErr  error
 
 	// calls counts the callbacks under way, which Stop waits for as the
 	// real tracer does.
@@ -187,19 +188,27 @@ func (m *MockTracer) Stats() ProbeStats {
 }
 
 // SetTargetPID sets the target PID filter.
-func (m *MockTracer) SetTargetPID(pid uint32) {
+func (m *MockTracer) SetTargetPID(pid uint32) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
+	if m.filterErr != nil {
+		return m.filterErr
+	}
 	m.targetPID = pid
+	return nil
 }
 
 // SetMinLatency sets the minimum latency filter.
-func (m *MockTracer) SetMinLatency(latencyUs uint64) {
+func (m *MockTracer) SetMinLatency(latencyUs uint64) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
+	if m.filterErr != nil {
+		return m.filterErr
+	}
 	m.minLatency = latencyUs
+	return nil
 }
 
 // SetDropCallback satisfies the Tracer interface. The mock does not emit
@@ -300,6 +309,15 @@ func (m *MockTracer) SetUprobeError(err error) {
 	defer m.mu.Unlock()
 
 	m.uprobeErr = err
+}
+
+// SetFilterError sets an error to return from SetTargetPID and SetMinLatency,
+// or none if it is nil. Test-only fault injection.
+func (m *MockTracer) SetFilterError(err error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	m.filterErr = err
 }
 
 // MockLibraryFinder is a mock implementation of LibraryFinder.

@@ -116,11 +116,15 @@ type Tracer interface {
 	// Stats returns current probe statistics.
 	Stats() ProbeStats
 
-	// SetTargetPID sets the target PID filter.
-	SetTargetPID(pid uint32)
+	// SetTargetPID limits what is captured to one process, or to none in
+	// particular if pid is 0. On an error the filter is what it was. The
+	// programs have to be loaded, and capture everything until this is
+	// called.
+	SetTargetPID(pid uint32) error
 
-	// SetMinLatency sets the minimum latency filter.
-	SetMinLatency(latencyUs uint64)
+	// SetMinLatency sets how long a request has to take to be captured. The
+	// rest is as for SetTargetPID.
+	SetMinLatency(latencyUs uint64) error
 
 	// SetDropCallback registers a callback invoked whenever the perf ring
 	// reports lost samples. Called from the perf-reader goroutine and must

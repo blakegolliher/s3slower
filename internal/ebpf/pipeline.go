@@ -3,6 +3,7 @@ package ebpf
 
 import (
 	"fmt"
+	"math"
 	"os"
 	"strings"
 	"sync"
@@ -22,7 +23,7 @@ type DropCallback func(reason string, count uint64)
 // Stop closes the channel of events, so a pipeline that was stopped cannot be
 // started again.
 //
-// mu guards the fields from running to minLatencyUs. It may be held while the
+// mu guards the fields from running to minLatencyMs. It may be held while the
 // tracer is called, except for Stop, which waits for callbacks that need it.
 // The tracer makes its callbacks without holding a lock of its own.
 type Pipeline struct {
@@ -34,8 +35,8 @@ type Pipeline struct {
 	running      bool
 	stopped      bool
 	onDrop       DropCallback
-	targetPID    uint32
-	minLatencyUs uint64
+	targetPID    uint32 // the tracer's filters, once started
+	minLatencyMs uint64
 
 	// stopCh ends what the pipeline runs in the background, which Stop then
 	// waits for: the sweep for programs that are gone and the removal
@@ -162,7 +163,7 @@ func newPipeline(tracer Tracer, finder LibraryFinder, config PipelineConfig) *Pi
 		processor:     event.NewEventProcessor(bufferSize),
 		mode:          config.Mode,
 		targetPID:     config.TargetPID,
-		minLatencyUs:  config.MinLatencyMs * 1000,
+		minLatencyMs:  config.MinLatencyMs,
 		libraryPath:   config.LibraryPath,
 		libraryFinder: finder,
 		s3Endpoints:   config.S3Endpoints,
@@ -190,9 +191,12 @@ func (p *Pipeline) Start() error {
 		return fmt.Errorf("failed to load tracer: %w", err)
 	}
 
-	// Set filters
-	p.tracer.SetTargetPID(p.targetPID)
-	p.tracer.SetMinLatency(p.minLatencyUs)
+	// Set the filters while no probe is on. Without them s3slower would
+	// report more than it was asked to, of processes it was not asked about.
+	if err := p.setFilters(p.targetPID, p.minLatencyMs); err != nil {
+		p.tracer.Close()
+		return err
+	}
 
 	// Attach probes based on mode
 	if err := p.attachProbes(); err != nil {
@@ -223,6 +227,32 @@ func (p *Pipeline) Start() error {
 	}
 
 	return nil
+}
+
+// setFilters tells the tracer what to capture.
+func (p *Pipeline) setFilters(pid uint32, minLatencyMs uint64) error {
+	latencyUs, err := LatencyUs(minLatencyMs)
+	if err != nil {
+		return err
+	}
+	if err := p.tracer.SetTargetPID(pid); err != nil {
+		return fmt.Errorf("failed to set the process filter: %w", err)
+	}
+	if err := p.tracer.SetMinLatency(latencyUs); err != nil {
+		return fmt.Errorf("failed to set the minimum latency: %w", err)
+	}
+	return nil
+}
+
+// LatencyUs converts a minimum latency from milliseconds, as it is set, to
+// microseconds, as the BPF programs compare it. It fails if there is no such
+// number of microseconds.
+func LatencyUs(ms uint64) (uint64, error) {
+	const usPerMs = 1000
+	if ms > math.MaxUint64/usPerMs {
+		return 0, fmt.Errorf("a minimum latency of %d ms is too large", ms)
+	}
+	return ms * usPerMs, nil
 }
 
 // attachOlderOpenSSL attaches to the versions of OpenSSL that are installed
@@ -319,6 +349,16 @@ func (p *Pipeline) attachProbes() error {
 
 // handleEvent processes a raw event from the BPF tracer.
 func (p *Pipeline) handleEvent(raw *RawEvent) {
+	p.mu.RLock()
+	targetPID, onDrop := p.targetPID, p.onDrop
+	p.mu.RUnlock()
+
+	// The BPF programs see to this. It is checked again because what is at
+	// stake is the requests of a process nobody asked about.
+	if targetPID != 0 && raw.PID != targetPID {
+		return
+	}
+
 	// Convert raw event to S3Event
 	s3event := event.NewS3Event()
 
@@ -341,13 +381,8 @@ func (p *Pipeline) handleEvent(raw *RawEvent) {
 
 	// Send to processor (non-blocking). If the buffer is full we drop and
 	// account for it so the drop is observable, not silent.
-	if !p.processor.SendEvent(s3event) {
-		p.mu.RLock()
-		onDrop := p.onDrop
-		p.mu.RUnlock()
-		if onDrop != nil {
-			onDrop("channel_full", 1)
-		}
+	if !p.processor.SendEvent(s3event) && onDrop != nil {
+		onDrop("channel_full", 1)
 	}
 }
 
@@ -454,7 +489,7 @@ func (p *Pipeline) Stats() PipelineStats {
 		TracerStats:  tracerStats,
 		Mode:         p.mode,
 		TargetPID:    p.targetPID,
-		MinLatencyUs: p.minLatencyUs,
+		MinLatencyUs: p.minLatencyMs * 1000,
 		Running:      p.running,
 	}
 }
@@ -468,20 +503,32 @@ type PipelineStats struct {
 	Running      bool
 }
 
-// SetTargetPID updates the target PID filter.
-func (p *Pipeline) SetTargetPID(pid uint32) {
+// SetTargetPID updates the target PID filter of a running pipeline. If it
+// fails the filter is what it was.
+func (p *Pipeline) SetTargetPID(pid uint32) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
+	if err := p.tracer.SetTargetPID(pid); err != nil {
+		return fmt.Errorf("failed to set the process filter: %w", err)
+	}
 	p.targetPID = pid
-	p.tracer.SetTargetPID(pid)
+	return nil
 }
 
-// SetMinLatency updates the minimum latency filter.
-func (p *Pipeline) SetMinLatency(latencyMs uint64) {
+// SetMinLatency updates the minimum latency filter of a running pipeline. If
+// it fails the filter is what it was.
+func (p *Pipeline) SetMinLatency(latencyMs uint64) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
-	p.minLatencyUs = latencyMs * 1000
-	p.tracer.SetMinLatency(p.minLatencyUs)
+	latencyUs, err := LatencyUs(latencyMs)
+	if err != nil {
+		return err
+	}
+	if err := p.tracer.SetMinLatency(latencyUs); err != nil {
+		return fmt.Errorf("failed to set the minimum latency: %w", err)
+	}
+	p.minLatencyMs = latencyMs
+	return nil
 }

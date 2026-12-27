@@ -188,6 +188,9 @@ func New(cfg Config) (_ *Runner, err error) {
 	if _, err := ebpf.PerfBufferBytes(cfg.PerfBufferKB); err != nil {
 		return nil, err
 	}
+	if _, err := ebpf.LatencyUs(cfg.MinLatencyMs); err != nil {
+		return nil, err
+	}
 
 	hn, hostErr := os.Hostname()
 	if hostErr != nil {
@@ -372,25 +375,22 @@ func (r *Runner) onProcessDetach(pid int) {
 //
 // Reloads come one at a time, from the config watcher.
 func (r *Runner) handleAppConfigChange(cfg *config.AppConfig) {
-	r.mu.Lock()
+	r.mu.RLock()
 	prev, pipeline := r.lastAppCfg, r.pipeline
-	r.lastAppCfg = cfg
-	oldLatency := r.minLatencyMs
-	newLatency := oldLatency
+	r.mu.RUnlock()
+	applied := *cfg
+
 	// Zero is a valid new value and clears the filter.
 	if prev == nil || prev.MinLatencyMs != cfg.MinLatencyMs {
-		newLatency = uint64(max(cfg.MinLatencyMs, 0))
-	}
-	r.minLatencyMs = newLatency
-	r.mu.Unlock()
-
-	if newLatency != oldLatency {
-		// The filter runs in the kernel, so the running tracer has to be
-		// told; remembering the number here is not enough.
-		if pipeline != nil {
-			pipeline.SetMinLatency(newLatency)
+		if err := r.setMinLatency(pipeline, uint64(cfg.MinLatencyMs)); err != nil {
+			fmt.Fprintf(os.Stderr, "warning: min_latency_ms is still %d: %v. Save the config file again to retry\n",
+				r.MinLatencyMs(), err)
+			// So that the same number is an edit the next time as well.
+			applied.MinLatencyMs = -1
+			if prev != nil {
+				applied.MinLatencyMs = prev.MinLatencyMs
+			}
 		}
-		fmt.Fprintf(os.Stderr, "Updated min latency to %dms\n", newLatency)
 	}
 
 	if (prev == nil || prev.Debug != cfg.Debug) && r.debug.Swap(cfg.Debug) != cfg.Debug {
@@ -421,6 +421,29 @@ func (r *Runner) handleAppConfigChange(cfg *config.AppConfig) {
 			warnStatic("pid")
 		}
 	}
+
+	r.mu.Lock()
+	r.lastAppCfg = &applied
+	r.mu.Unlock()
+}
+
+// setMinLatency changes the minimum latency. The filter runs in the kernel, so
+// the running tracer comes first: were it to fail after the number had been
+// changed here, s3slower would announce one filter and use another.
+func (r *Runner) setMinLatency(pipeline *ebpf.Pipeline, ms uint64) error {
+	if ms == r.MinLatencyMs() {
+		return nil
+	}
+	if pipeline != nil {
+		if err := pipeline.SetMinLatency(ms); err != nil {
+			return err
+		}
+	}
+	r.mu.Lock()
+	r.minLatencyMs = ms
+	r.mu.Unlock()
+	fmt.Fprintf(os.Stderr, "Updated min latency to %dms\n", ms)
+	return nil
 }
 
 // handleTargetsChange is called when the targets config file changes. The

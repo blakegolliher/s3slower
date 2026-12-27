@@ -81,8 +81,8 @@ func TestPipelineSettingsAreSynchronized(t *testing.T) {
 	p, tracer := startMockPipeline(t, 1)
 	var wg sync.WaitGroup
 	for _, use := range []func(i int){
-		func(i int) { p.SetMinLatency(uint64(i % 2)) },
-		func(i int) { p.SetTargetPID(uint32(i % 2)) },
+		func(i int) { assert.NoError(t, p.SetMinLatency(uint64(i%2))) },
+		func(i int) { assert.NoError(t, p.SetTargetPID(uint32(i%2))) },
 		func(i int) { p.SetDebug(i%2 == 0); p.debugf("") },
 		func(int) { p.SetDropCallback(func(string, uint64) {}) },
 		func(int) { p.Stats() },

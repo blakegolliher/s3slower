@@ -4,6 +4,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"sort"
 	"strings"
@@ -152,9 +153,12 @@ func CollectExtraLabelKeys(targets []TargetConfig) []string {
 
 // AppConfig represents the main application configuration.
 type AppConfig struct {
-	MinLatencyMs int  `yaml:"min_latency_ms"`
-	PID          int  `yaml:"pid,omitempty"`
-	Debug        bool `yaml:"debug"`
+	// MinLatencyMs is how long a request has to take to be reported. Zero
+	// reports them all.
+	MinLatencyMs int `yaml:"min_latency_ms"`
+	// PID is the one process to trace. Zero, or leaving it out, traces all.
+	PID   int  `yaml:"pid,omitempty"`
+	Debug bool `yaml:"debug"`
 	// PerfBufferKB is the size in KiB of each CPU's kernel perf ring.
 	// Zero, or leaving it out, keeps the built-in default.
 	PerfBufferKB int `yaml:"perf_buffer_kb,omitempty"`
@@ -255,7 +259,29 @@ func parseAppConfig(data []byte) (*AppConfig, error) {
 	if err := yaml.Unmarshal(data, config); err != nil {
 		return nil, fmt.Errorf("failed to parse YAML: %w", err)
 	}
+	if err := config.validate(); err != nil {
+		return nil, err
+	}
 	return config, nil
+}
+
+// MaxPID is the largest process ID there can be: the kernel's type for one is
+// a signed 32-bit number.
+const MaxPID = math.MaxInt32
+
+// validate refuses values that would otherwise be ignored or turned into
+// others. A negative PID, say, would trace every process.
+func (c *AppConfig) validate() error {
+	if c.MinLatencyMs < 0 {
+		return fmt.Errorf("min_latency_ms: %d is negative (0 reports every request)", c.MinLatencyMs)
+	}
+	if c.PID < 0 || c.PID > MaxPID {
+		return fmt.Errorf("pid: %d is not a process ID (leave it out, or 0, to trace every process)", c.PID)
+	}
+	if c.Prometheus.Port < 0 || c.Prometheus.Port > math.MaxUint16 {
+		return fmt.Errorf("prom_exporter_port: %d is not a port", c.Prometheus.Port)
+	}
+	return nil
 }
 
 // readForReload reads a file that has changed. An empty one is an error: it

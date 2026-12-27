@@ -218,7 +218,7 @@ func TestMockTracer(t *testing.T) {
 		err := tracer.Load()
 		assert.NoError(t, err)
 
-		tracer.SetTargetPID(12345)
+		assert.NoError(t, tracer.SetTargetPID(12345))
 		assert.Equal(t, uint32(12345), tracer.TargetPID())
 	})
 
@@ -229,7 +229,7 @@ func TestMockTracer(t *testing.T) {
 		err := tracer.Load()
 		assert.NoError(t, err)
 
-		tracer.SetMinLatency(1000)
+		assert.NoError(t, tracer.SetMinLatency(1000))
 		assert.Equal(t, uint64(1000), tracer.MinLatency())
 	})
 
@@ -338,7 +338,7 @@ func TestEventFiltering(t *testing.T) {
 		err := tracer.Load()
 		assert.NoError(t, err)
 
-		tracer.SetTargetPID(12345)
+		assert.NoError(t, tracer.SetTargetPID(12345))
 
 		err = tracer.AttachKprobes()
 		assert.NoError(t, err)
@@ -379,7 +379,7 @@ func TestEventFiltering(t *testing.T) {
 		err := tracer.Load()
 		assert.NoError(t, err)
 
-		tracer.SetMinLatency(5000) // 5ms
+		assert.NoError(t, tracer.SetMinLatency(5000)) // 5ms
 
 		err = tracer.AttachKprobes()
 		assert.NoError(t, err)
