@@ -663,7 +663,7 @@ int kprobe_sys_sendto(struct pt_regs *ctx) {
 }
 
 // Reads the first buffer of the vector a writev, readv, sendmsg or recvmsg
-// call is given: -1 if there is none or it is empty.
+// call is given: -1 if there is none. It can be empty.
 //
 // Only the first is looked at. A client that writes a vector builds the
 // request's head in one buffer and puts it first, the body after it (hyper
@@ -674,7 +674,7 @@ static __always_inline int first_iovec(__u64 vec, __u64 vlen, struct user_iovec_
         return -1;
     if (bpf_probe_read_user(first, sizeof(*first), (const void *)vec) < 0)
         return -1;
-    return first->len == 0 ? -1 : 0;
+    return 0;
 }
 
 // Adds up the sizes of the buffers of a vector. One of more buffers than are
@@ -898,7 +898,7 @@ int kprobe_sys_readv(struct pt_regs *ctx) {
         return 0;
 
     struct user_iovec_t first = {};
-    if (first_iovec((__u64)PT_REGS_PARM2(ctx), (__u64)PT_REGS_PARM3(ctx), &first) < 0)
+    if (first_iovec((__u64)PT_REGS_PARM2(ctx), (__u64)PT_REGS_PARM3(ctx), &first) < 0 || first.len == 0)
         return 0;
 
     return save_read(pid_tgid, fd, first.base, first.len);
@@ -920,7 +920,7 @@ int kprobe_sys_recvmsg(struct pt_regs *ctx) {
     if (bpf_probe_read_user(&msg, sizeof(msg), (const void *)PT_REGS_PARM2(ctx)) < 0)
         return 0;
     struct user_iovec_t first = {};
-    if (first_iovec(msg.iov, msg.iovlen, &first) < 0)
+    if (first_iovec(msg.iov, msg.iovlen, &first) < 0 || first.len == 0)
         return 0;
 
     return save_read(pid_tgid, fd, first.base, first.len);

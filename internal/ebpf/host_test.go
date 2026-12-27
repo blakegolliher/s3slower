@@ -445,6 +445,12 @@ func TestVectorWithTheBody(t *testing.T) {
 		c.write(uploadBody[:10], uploadBody[10:20], uploadBody[20:])
 		followedByAGet(t, c)
 
+		// The first of them may be empty.
+		c.at(1000)
+		c.write(putHead)
+		c.write("", uploadBody)
+		followedByAGet(t, c)
+
 		// More buffers than are looked at.
 		c.at(1000)
 		c.write(append([]string{putHead}, strings.Split(uploadBody[:10], "")...)...)

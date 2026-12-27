@@ -14,7 +14,7 @@ S3Slower is an eBPF-based tracer that measures the latency of every S3 request l
 
 ## Deploy
 
-**1. Install the package.** It sets up the `s3slower` user, drops the config in `/etc/s3slower/`, and enables the systemd unit at boot.
+**1. Install the package.** It puts the config in `/etc/s3slower/` and enables the systemd unit at boot. The service runs as root, which eBPF needs.
 
 ```bash
 sudo dnf install ./s3slower-*.rpm      # RHEL, Rocky, AlmaLinux, Fedora, Amazon Linux
@@ -106,7 +106,7 @@ prometheus:
 
 An interface is named by its address. `"::"` already covers IPv4, so do not list `"0.0.0.0"` beside it. On the command line the same is `--host 127.0.0.1,10.0.0.5 --port 9000`.
 
-If an address or the port cannot be had, s3slower says which and does not start; under systemd it tries again every 10 seconds and the reason is in `journalctl -u s3slower`. Port 9000 is also MinIO's default: on a host that runs MinIO, give one of the two another port.
+If an address or the port cannot be had, s3slower says which and does not start; under systemd it tries again every 10 seconds, five times in all, and the reason is in `journalctl -u s3slower`. After that it stays stopped until you start it; within the next ten minutes that takes a `systemctl reset-failed s3slower` first. Port 9000 is also MinIO's default: on a host that runs MinIO, give one of the two another port.
 
 ### Request log
 
@@ -243,6 +243,7 @@ Output formats: `--output table` (default), `top`, `simple`, `json`.
 | `--min-latency` | Min latency (ms) to report | 0 |
 | `--watch` | Only report these process names or client labels (e.g. `python3,aws,boto3`) | - |
 | `--mode` | Probe mode: auto, http, openssl, gnutls, nss, s2n, gotls | auto |
+| `--library` | The TLS library or Go program to trace, with a `--mode` other than auto and http | found by itself |
 | `--output` | Output format: table, top, simple, json | table |
 | `--log-dir` | Log directory | /var/log/s3slower |
 | `--no-log` | Disable file logging | false |

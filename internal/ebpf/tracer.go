@@ -568,8 +568,8 @@ func (t *BPFTracer) WatchExec(onExec func(pid uint32), onLost func(count uint64)
 
 // readExecEvents reads exec notifications from the perf buffer. Same
 // shutdown model as readEvents — Close() on the reader returns
-// perf.ErrClosed and exits the loop cleanly. Non-close errors log once
-// and back off so a wedged ring can't busy-spin a CPU.
+// perf.ErrClosed and exits the loop cleanly. Other errors are printed once
+// a minute at most, and back off so a wedged ring can't busy-spin a CPU.
 func readExecEvents(read func() (perf.Record, error), stop <-chan struct{}, onExec func(pid uint32), onLost func(count uint64)) {
 	const readErrBackoff = 100 * time.Millisecond
 
@@ -623,7 +623,8 @@ func (t *BPFTracer) SetTargetPID(pid uint32) error {
 	return t.setConfig(configTargetPID, uint64(pid))
 }
 
-// SetDropCallback registers a callback invoked on every perf-ring loss.
+// SetDropCallback registers a callback for samples that are lost: those the
+// perf ring had no room for, and those that cannot be read.
 func (t *BPFTracer) SetDropCallback(cb func(reason string, count uint64)) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
