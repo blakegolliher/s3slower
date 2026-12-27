@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -73,17 +74,11 @@ func TestNewRotatingLogger(t *testing.T) {
 	})
 
 	t.Run("fails_on_invalid_directory", func(t *testing.T) {
-		cfg := Config{
-			Dir: "/root/cannot_create_here_without_permission",
-		}
+		file := filepath.Join(t.TempDir(), "file")
+		require.NoError(t, os.WriteFile(file, nil, 0o600))
 
-		logger, err := NewRotatingLogger(cfg)
-		if err == nil {
-			// If we're running as root, this might succeed
-			logger.Close()
-			t.Skip("running as root, cannot test permission error")
-		}
-		assert.Error(t, err)
+		_, err := NewRotatingLogger(Config{Dir: filepath.Join(file, "logs")})
+		assert.ErrorIs(t, err, syscall.ENOTDIR)
 	})
 }
 

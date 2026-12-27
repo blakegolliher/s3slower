@@ -90,10 +90,22 @@ type topView struct {
 	cur    int
 	totals map[string]uint64
 	outErr error // of the last redraw
+
+	// now is the time, and newTicker what says when to draw. Tests have
+	// their own.
+	now       func() time.Time
+	newTicker func() (ticks <-chan time.Time, stop func())
 }
 
 func newTopView() *topView {
-	t := &topView{totals: map[string]uint64{}}
+	t := &topView{
+		totals: map[string]uint64{},
+		now:    time.Now,
+		newTicker: func() (<-chan time.Time, func()) {
+			ticker := time.NewTicker(time.Second)
+			return ticker.C, ticker.Stop
+		},
+	}
 	for i := range t.slots {
 		t.slots[i] = newSlot()
 	}
@@ -277,18 +289,18 @@ func humanBytes(v float64) string {
 
 // run redraws the view every second until stop is closed.
 func (t *topView) run(out io.Writer, stop <-chan struct{}) {
-	ticker := time.NewTicker(time.Second)
-	defer ticker.Stop()
-	last := time.Now()
+	last := t.now()
+	ticks, stopTicker := t.newTicker()
+	defer stopTicker()
 	for {
 		select {
 		case <-stop:
 			return
-		case <-ticker.C:
+		case <-ticks:
 			// The tick may be an old one: a terminal that is slow, or was
 			// stopped with Ctrl-S, holds up the redraw while requests go on
 			// being added. The time they were added in is what counts.
-			now := time.Now()
+			now := t.now()
 			t.closeSlot(now.Sub(last))
 			last = now
 			// Home the cursor, clear the screen, draw.

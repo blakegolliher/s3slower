@@ -414,24 +414,24 @@ func TestEventFiltering(t *testing.T) {
 	})
 }
 
-// BenchmarkEventProcessing benchmarks event processing overhead.
-func BenchmarkEventProcessing(b *testing.B) {
-	tracer := NewMockTracer()
-	_ = tracer.Load()
-	_ = tracer.AttachKprobes()
+// BenchmarkParseRawEvent measures the decoding of a sample from the perf ring.
+func BenchmarkParseRawEvent(b *testing.B) {
+	want := RawEvent{PID: 4242, LatencyUs: 5000, ReqSize: 700, RespSize: 4096}
+	copy(want.Data[:], "GET /bucket/key HTTP/1.1\r\n")
+	copy(want.RespData[:], "HTTP/1.1 200 OK\r\n")
+	var sample bytes.Buffer
+	require.NoError(b, binary.Write(&sample, binary.LittleEndian, &want))
 
-	events := make([]*RawEvent, 1000)
-	for i := range events {
-		events[i] = &RawEvent{
-			PID:       uint32(i),
-			LatencyUs: uint64(i * 1000),
+	b.ReportAllocs()
+	b.SetBytes(int64(sample.Len()))
+	var got *RawEvent
+	for range b.N {
+		var err error
+		if got, err = parseRawEvent(sample.Bytes()); err != nil {
+			b.Fatal(err)
 		}
 	}
-
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		tracer.InjectEvent(events[i%len(events)])
-	}
+	require.Equal(b, want, *got)
 }
 
 // TestParseRawEvent checks the fixed-offset decoder against the

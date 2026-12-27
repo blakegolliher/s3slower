@@ -2,7 +2,6 @@ package terminal
 
 import (
 	"bytes"
-	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -73,12 +72,13 @@ func TestTopViewExcludesCurrentSlot(t *testing.T) {
 func TestTopModeWriter(t *testing.T) {
 	var buf safeBuffer
 	w := NewWriter(&buf, OutputModeTop, 50)
+	clock := newFakeClock(w)
 	w.WriteHeader()
 	w.WriteEvent(topEvent(http.OpPutObject, "awscli", 5, 1024, 0, false))
 	assert.Empty(t, buf.String(), "top mode draws only on ticks")
 
 	w.Start()
-	time.Sleep(1100 * time.Millisecond)
+	clock.tick(time.Second)
 	w.Stop()
 	assert.Contains(t, buf.String(), "\x1b[H\x1b[2J")
 	assert.Contains(t, buf.String(), "PUT_OBJECT")
@@ -210,20 +210,81 @@ func (b *blockedOnce) Write(p []byte) (int, error) {
 func TestTopViewMeasuresTheDelay(t *testing.T) {
 	out := &blockedOnce{entered: make(chan struct{}), release: make(chan struct{})}
 	w := NewWriter(out, OutputModeTop, 50)
+	clock := newFakeClock(w)
 	w.Start()
+	clock.tick(time.Second)
 	<-out.entered
 	for range 100 {
 		w.WriteEvent(topEvent(http.OpGetObject, "s3go", 1, 0, 0, false))
 	}
-	time.Sleep(1500 * time.Millisecond)
+	clock.advance(3 * time.Second) // while the terminal holds up the first screen
 	close(out.release)
-	assert.Eventually(t, func() bool { return strings.Contains(out.String(), "GET_OBJECT") }, 5*time.Second, 5*time.Millisecond)
+	clock.tick(time.Second)
 	w.Stop()
-	var seconds, rate float64
 	screens := strings.Split(out.String(), "s3slower top")
-	_, err := fmt.Sscanf(screens[2][strings.Index(screens[2], "(last"):], "(last %fs) %f req/s", &seconds, &rate)
-	assert.NoError(t, err)
-	assert.Less(t, rate, 45.0, "100 requests in 2.5 seconds or more; by ticks it was 2")
+	assert.Len(t, screens, 3)
+	assert.Contains(t, screens[2], "(last 5s)   20.0 req/s", "100 requests in the 5 seconds since the start")
+}
+
+// Stop waits for a draw that is under way, and nothing is drawn after it.
+func TestStopWaitsForASlowRedraw(t *testing.T) {
+	out := &blockedOnce{entered: make(chan struct{}), release: make(chan struct{})}
+	w := NewWriter(out, OutputModeTop, 0)
+	clock := newFakeClock(w)
+	w.Start()
+	clock.tick(time.Second)
+	<-out.entered
+
+	stopped := make(chan struct{})
+	go func() { w.Stop(); close(stopped) }()
+	select {
+	case <-stopped:
+		t.Fatal("Stop returned during a redraw")
+	case <-time.After(20 * time.Millisecond):
+	}
+	close(out.release)
+	<-stopped
+	assert.Equal(t, 1, strings.Count(out.String(), "s3slower top"))
+	select {
+	case clock.ticks <- time.Time{}:
+		t.Fatal("the view is still waiting to be drawn")
+	default:
+	}
+}
+
+// fakeClock is the time of a writer's top view, which moves when it is told.
+type fakeClock struct {
+	mu      sync.Mutex
+	time    time.Time
+	ticks   chan time.Time
+	started chan struct{} // closed when the view waits for its first tick
+}
+
+func newFakeClock(w *Writer) *fakeClock {
+	c := &fakeClock{time: time.Unix(1_800_000_000, 0), ticks: make(chan time.Time), started: make(chan struct{})}
+	w.top.now = func() time.Time {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		return c.time
+	}
+	w.top.newTicker = func() (<-chan time.Time, func()) {
+		close(c.started)
+		return c.ticks, func() {}
+	}
+	return c
+}
+
+func (c *fakeClock) advance(d time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.time = c.time.Add(d)
+}
+
+// tick has the view drawn after d. It returns when the redraw has begun.
+func (c *fakeClock) tick(d time.Duration) {
+	<-c.started
+	c.advance(d)
+	c.ticks <- time.Time{}
 }
 
 func TestHumanBytes(t *testing.T) {

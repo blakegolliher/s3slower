@@ -190,19 +190,8 @@ func TestLibraryPatterns(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			patterns := getLibraryPatterns(tt.mode)
 			for _, expected := range tt.patterns {
-				found := false
-				for _, pattern := range patterns {
-					if pattern == expected {
-						found = true
-						break
-					}
-				}
-				// At least one of the expected patterns should be present
-				if !found {
-					// This is OK, patterns may vary
-				}
+				assert.Contains(t, patterns, expected)
 			}
-			assert.NotEmpty(t, patterns)
 		})
 	}
 }

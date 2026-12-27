@@ -97,12 +97,14 @@ func TestNewRunner(t *testing.T) {
 	t.Run("handles_invalid_log_directory", func(t *testing.T) {
 		cfg := DefaultConfig()
 		cfg.EnableLogging = true
-		cfg.LogDir = "/root/cannot_write_here"
+		file := filepath.Join(t.TempDir(), "file")
+		require.NoError(t, os.WriteFile(file, nil, 0o600))
+		cfg.LogDir = filepath.Join(file, "logs") // no directory can be made there, not by root either
 
 		r, err := New(cfg)
-		// Should still succeed but without logger (non-fatal warning)
-		require.NoError(t, err)
+		require.NoError(t, err, "there are other outputs")
 		defer r.Close()
+		assert.Nil(t, r.logger)
 	})
 }
 
@@ -388,10 +390,10 @@ func TestDebugMode(t *testing.T) {
 
 // BenchmarkHandleEvent benchmarks event handling.
 func BenchmarkHandleEvent(b *testing.B) {
-	var buf bytes.Buffer
+	var out lineCounter
 	r := &Runner{
 		config:   DefaultConfig(),
-		terminal: terminal.NewWriter(&buf, terminal.OutputModeTable, 50),
+		terminal: terminal.NewWriter(&out, terminal.OutputModeTable, 50),
 	}
 
 	evt := &event.S3Event{
@@ -405,10 +407,23 @@ func BenchmarkHandleEvent(b *testing.B) {
 		IsS3Traffic:  true,
 	}
 
+	b.ReportAllocs()
 	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		r.handleEvent(evt)
+	for range b.N {
+		if err := r.handleEvent(evt); err != nil {
+			b.Fatal(err)
+		}
 	}
+	b.StopTimer()
+	require.Equal(b, b.N, int(out), "requests written")
+}
+
+// lineCounter is an output that keeps nothing but the number of its lines.
+type lineCounter int
+
+func (c *lineCounter) Write(p []byte) (int, error) {
+	*c += lineCounter(bytes.Count(p, []byte("\n")))
+	return len(p), nil
 }
 
 // TestWatchFilter tests that --watch restricts reported events to the
