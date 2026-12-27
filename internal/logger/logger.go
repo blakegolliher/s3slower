@@ -224,15 +224,15 @@ func (l *RotatingLogger) formatEvent(e *event.S3Event) string {
 	}
 	return fmt.Sprintf(logLineFormat,
 		e.Timestamp.Format("2006-01-02 15:04:05.000"),
-		proc,
+		event.Printable(proc),
 		string(e.Operation),
 		status,
-		e.Method,
-		e.Bucket,
-		e.Endpoint,
+		event.Printable(e.Method),
+		event.Printable(e.Bucket),
+		event.Printable(e.Endpoint),
 		bytes,
 		fmt.Sprintf("%.2f", e.LatencyMs),
-		key,
+		event.Printable(key),
 	)
 }
 

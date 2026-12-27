@@ -4,6 +4,7 @@ package logger
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -582,4 +583,17 @@ func TestLogLineOfAPresignedRequest(t *testing.T) {
 	for _, secret := range []string{signature, "AKIAIOSFODNN7EXAMPLE", "FwoGZXIvYXdzEXAMPLE", "X-Amz-", "?"} {
 		assert.NotContains(t, string(content), secret)
 	}
+}
+
+// One request is one line of the log, whatever it says.
+func TestOneLinePerEvent(t *testing.T) {
+	l, err := NewRotatingLogger(Config{Dir: t.TempDir()})
+	require.NoError(t, err)
+	defer l.Close()
+	line := l.formatEvent(&event.S3Event{
+		Comm: "a\nb", Method: "GET\t", Bucket: "b\nc", Endpoint: "h\x1b[2J", Path: "/b/k\r\nx\xff", Range: "bytes=0-1\n",
+	})
+	assert.Equal(t, 1, strings.Count(line, "\n"))
+	assert.True(t, strings.HasSuffix(line, "| /b/k\\r\\nx\\xff [bytes=0-1\\n]\n"), line)
+	assert.NotContains(t, line, "\x1b")
 }

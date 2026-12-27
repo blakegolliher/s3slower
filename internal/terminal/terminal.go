@@ -9,6 +9,7 @@ import (
 	"os"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/s3slower/s3slower/internal/event"
 )
@@ -152,9 +153,10 @@ func (w *Writer) WriteEvent(e *event.S3Event) error {
 func (w *Writer) writeTableEvent(e *event.S3Event) error {
 	timeStr := e.Timestamp.Format("15:04:05.000")
 
-	key := truncateLeft(displayKey(e), w.maxURLLen)
+	// Escaped before they are cut, so that the columns keep their widths.
+	key := truncateLeft(event.Printable(displayKey(e)), w.maxURLLen)
 	if e.Range != "" {
-		key += " [" + e.Range + "]"
+		key += " [" + event.Printable(e.Range) + "]"
 	}
 
 	operation := abbreviateOp(string(e.Operation))
@@ -181,13 +183,13 @@ func (w *Writer) writeTableEvent(e *event.S3Event) error {
 
 	return w.write(fmt.Sprintf("%-12s %-*s %-8s %4s %10d %9.2f %-*s %-*s %s\n",
 		timeStr,
-		procWidth, truncateRight(proc, procWidth),
+		procWidth, truncateRight(event.Printable(proc), procWidth),
 		operation,
 		status,
 		displayBytes,
 		e.LatencyMs,
-		bucketWidth, truncateRight(e.Bucket, bucketWidth),
-		endpointWidth, truncateRight(e.Endpoint, endpointWidth),
+		bucketWidth, truncateRight(event.Printable(e.Bucket), bucketWidth),
+		endpointWidth, truncateRight(event.Printable(e.Endpoint), endpointWidth),
 		key,
 	))
 }
@@ -212,28 +214,45 @@ func displayKey(e *event.S3Event) string {
 // truncateRight shortens s to at most n characters, marking the cut with
 // a trailing "~".
 func truncateRight(s string, n int) string {
-	if len(s) <= n {
+	if utf8.RuneCountInString(s) <= n {
 		return s
 	}
-	return s[:n-1] + "~"
+	return firstRunes(s, n-1) + "~"
 }
 
 // truncateLeft shortens s to at most n characters, keeping the end (the
-// most specific part of an object key) and marking the cut with "...".
+// most specific part of an object key) and marking the cut with "...". In
+// three characters or fewer there is no room for the mark beside the key.
 func truncateLeft(s string, n int) string {
-	if n <= 3 || len(s) <= n {
+	const mark = "..."
+	length := utf8.RuneCountInString(s)
+	if length <= n {
 		return s
 	}
-	return "..." + s[len(s)-(n-3):]
+	if n <= len(mark) {
+		return s[len(firstRunes(s, length-max(n, 0))):]
+	}
+	return mark + s[len(firstRunes(s, length-(n-len(mark)))):]
+}
+
+// firstRunes returns the first n characters of s.
+func firstRunes(s string, n int) string {
+	for i := range s {
+		if n <= 0 {
+			return s[:i]
+		}
+		n--
+	}
+	return s
 }
 
 func (w *Writer) writeSimpleEvent(e *event.S3Event) error {
 	return w.write(fmt.Sprintf("%s %d %s %s %s %.2fms\n",
 		e.Timestamp.Format(time.RFC3339),
 		e.PID,
-		e.Comm,
-		e.Method,
-		e.Path,
+		event.Printable(e.Comm),
+		event.Printable(e.Method),
+		event.Printable(e.Path),
 		e.LatencyMs,
 	))
 }
