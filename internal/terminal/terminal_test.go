@@ -225,11 +225,11 @@ func TestAbbreviateOp(t *testing.T) {
 		http.OpListPrefix, http.OpListBuckets, http.OpMPUCreate, http.OpMPUPart,
 		http.OpMPUComplete, http.OpMPUAbort, http.OpMPUList, http.OpMPUListParts,
 		http.OpCreateBucket, http.OpDeleteBucket, http.OpHeadBucket, http.OpBucketConfig,
-		http.OpUnknown,
+		http.OpObjectConfig, http.OpUnknown,
 	}
 	seen := map[string]http.S3Operation{}
 	for _, op := range ops {
-		abbr := abbreviateOp(string(op))
+		abbr := abbreviateOp(op)
 		assert.LessOrEqual(t, len(abbr), 8, "%s -> %s", op, abbr)
 		if prev, dup := seen[abbr]; dup {
 			t.Errorf("%s and %s both abbreviate to %s", prev, op, abbr)

@@ -371,7 +371,11 @@ func (p *Pipeline) attachProbes() error {
 	}
 }
 
-// handleEvent processes a raw event from the BPF tracer.
+// handleEvent makes an event of a sample from the BPF programs, which have paired
+// the request with its response and measured the latency. Its time stamp is the
+// present. The sizes are at first those of the one write and the one read that
+// were captured; ParseFromRaw and ParseStatusCode replace them with those of the
+// bodies where the heads tell.
 func (p *Pipeline) handleEvent(raw *RawEvent) {
 	p.mu.RLock()
 	targetPID, onDrop := p.targetPID, p.onDrop

@@ -172,7 +172,7 @@ func (w *Writer) writeTableEvent(e *event.S3Event) error {
 		key += " [" + event.Printable(e.Range) + "]"
 	}
 
-	operation := abbreviateOp(string(e.Operation))
+	operation := abbreviateOp(e.Operation)
 	if operation == "" {
 		operation = "-"
 	}
@@ -309,51 +309,51 @@ func (w *Writer) writeJSONEvent(e *event.S3Event) error {
 
 // abbreviateOp returns a shortened (at most 8 characters) operation name
 // for display.
-func abbreviateOp(op string) string {
+func abbreviateOp(op http.S3Operation) string {
 	switch op {
-	case "GET_OBJECT":
+	case http.OpGetObject:
 		return "GET"
-	case "GET_OBJECT_RANGE":
+	case http.OpGetObjectRange:
 		return "GET_RNG"
-	case "PUT_OBJECT":
+	case http.OpPutObject:
 		return "PUT"
-	case "COPY_OBJECT":
+	case http.OpCopyObject:
 		return "COPY"
-	case "DELETE_OBJECT":
+	case http.OpDeleteObject:
 		return "DELETE"
-	case "DELETE_OBJECTS":
+	case http.OpDeleteObjects:
 		return "DEL_BULK"
-	case "HEAD_OBJECT":
+	case http.OpHeadObject:
 		return "HEAD"
-	case "LIST_OBJECTS":
+	case http.OpListObjects:
 		return "LIST"
-	case "LIST_PREFIX":
+	case http.OpListPrefix:
 		return "LIST_PFX"
-	case "LIST_BUCKETS":
+	case http.OpListBuckets:
 		return "LIST_BKT"
-	case "MPU_CREATE":
+	case http.OpMPUCreate:
 		return "MPU_INIT"
-	case "MPU_PART":
+	case http.OpMPUPart:
 		return "MPU_PART"
-	case "MPU_COMPLETE":
+	case http.OpMPUComplete:
 		return "MPU_DONE"
-	case "MPU_ABORT":
+	case http.OpMPUAbort:
 		return "MPU_ABRT"
-	case "MPU_LIST":
+	case http.OpMPUList:
 		return "MPU_LIST"
-	case "MPU_LIST_PARTS":
+	case http.OpMPUListParts:
 		return "MPU_LSTP"
-	case "CREATE_BUCKET":
+	case http.OpCreateBucket:
 		return "CRT_BKT"
-	case "DELETE_BUCKET":
+	case http.OpDeleteBucket:
 		return "DEL_BKT"
-	case "HEAD_BUCKET":
+	case http.OpHeadBucket:
 		return "HEAD_BKT"
-	case "BUCKET_CONFIG":
+	case http.OpBucketConfig:
 		return "BKT_CFG"
-	case "OBJECT_CONFIG":
+	case http.OpObjectConfig:
 		return "OBJ_CFG"
 	default:
-		return op
+		return string(op)
 	}
 }
