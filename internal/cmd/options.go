@@ -197,7 +197,11 @@ func (o *options) applyFlags(cfg *runner.Config) error {
 		cfg.PrometheusPort = o.port
 	}
 	if o.given("host") {
-		cfg.PrometheusHosts = config.SplitHosts(o.host)
+		hosts, err := config.ParseHosts(o.host)
+		if err != nil {
+			return fmt.Errorf("invalid --host: %w", err)
+		}
+		cfg.PrometheusHosts = hosts
 	}
 
 	cfg.EnableLogging = !o.noLog

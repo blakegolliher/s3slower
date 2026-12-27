@@ -519,8 +519,6 @@ func prometheusAddrs(cfg Config) []string {
 	addrs := make([]string, 0, len(hosts))
 	seen := make(map[string]bool, len(hosts))
 	for _, host := range hosts {
-		// A literal IPv6 address may be written with its brackets.
-		host = strings.TrimSuffix(strings.TrimPrefix(host, "["), "]")
 		addr := net.JoinHostPort(host, strconv.Itoa(cfg.PrometheusPort))
 		if !seen[addr] {
 			seen[addr] = true
@@ -540,6 +538,7 @@ func (r *Runner) Run(ctx context.Context) error {
 			return fmt.Errorf("prometheus exporter: %w (set prometheus.prom_exporter_host and "+
 				"prom_exporter_port in the config file, or --host and --port)", err)
 		}
+		defer r.exporter.Stop()
 	}
 
 	// Start target watcher for process detection
@@ -625,9 +624,9 @@ func (r *Runner) Run(ctx context.Context) error {
 		defer r.terminal.Stop()
 	}
 
-	// Start Prometheus server if enabled
-	if r.config.EnablePrometheus && r.metrics != nil {
-		go r.startPrometheusServer()
+	var metricsServer <-chan error // never ready if there is none
+	if r.config.EnablePrometheus && r.exporter != nil {
+		metricsServer = r.startPrometheusServer()
 	}
 
 	if r.debug.Load() {
@@ -657,6 +656,11 @@ func (r *Runner) Run(ctx context.Context) error {
 		case <-sigCh:
 			fmt.Fprintln(os.Stderr, "\nReceived interrupt, shutting down...")
 			return nil
+
+		case err := <-metricsServer:
+			// Someone relies on the metrics. That they are gone has to
+			// show, as it does if they cannot be served at start.
+			return fmt.Errorf("the prometheus exporter has stopped: %w", err)
 
 		case <-cleanupTicker.C:
 			if r.targetWatcher != nil {
@@ -746,15 +750,18 @@ func (r *Runner) recordMetrics(evt *event.S3Event) {
 	)
 }
 
-// startPrometheusServer starts the Prometheus HTTP server.
-func (r *Runner) startPrometheusServer() {
-	if r.exporter == nil {
-		return
-	}
+// startPrometheusServer serves the metrics on the addresses that are listened
+// on, until the exporter is stopped. If it stops for another reason, the
+// channel it returns receives that.
+func (r *Runner) startPrometheusServer() <-chan error {
 	fmt.Fprintf(os.Stderr, "Prometheus metrics on %s\n", strings.Join(r.exporter.Addrs(), ", "))
-	if err := r.exporter.Start(); err != nil {
-		fmt.Fprintf(os.Stderr, "Prometheus server error: %v\n", err)
-	}
+	failed := make(chan error, 1)
+	go func() {
+		if err := r.exporter.Serve(); err != nil {
+			failed <- err
+		}
+	}()
+	return failed
 }
 
 // isLikelyS3Event determines if an event is real S3 traffic vs internal HTTP noise.

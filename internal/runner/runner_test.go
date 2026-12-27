@@ -459,7 +459,7 @@ func TestPrometheusAddrs(t *testing.T) {
 	assert.Equal(t, []string{"[::]:9000"}, prometheusAddrs(cfg))
 
 	cfg.PrometheusPort = 9100
-	cfg.PrometheusHosts = []string{"127.0.0.1", "10.0.0.5", "::1", "[fd00::5]", "127.0.0.1", "metrics.internal"}
+	cfg.PrometheusHosts = []string{"127.0.0.1", "10.0.0.5", "::1", "fd00::5", "127.0.0.1", "metrics.internal"}
 	assert.Equal(t, []string{"127.0.0.1:9100", "10.0.0.5:9100", "[::1]:9100", "[fd00::5]:9100", "metrics.internal:9100"},
 		prometheusAddrs(cfg))
 

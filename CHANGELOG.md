@@ -29,6 +29,9 @@
 - **Saving a config file could reset every setting for a moment.** Many programs empty a file and then write it, and an empty file was taken for one with no settings. A file is read once it has been left alone for a tenth of a second, and one that is empty or does not parse is reported and leaves the settings as they were. Write `{}` or `targets: []` to clear a file deliberately.
 - **A directory that could not be watched went unnoticed**, and with it every later change of the file in it. There is a warning at start now, and the settings in the file are used all the same.
 - **`--debug` was lost at the first reload of the config file.** Like `--min-latency` it now stays until `debug` itself is edited, and an edit also reaches the tracing pipeline's messages. A `prom_labels` key that is new in a reload is reported as needing a restart.
+- **`prom_exporter_host: "0.0.0.0"` was served over IPv6 as well.** It is every interface over IPv4 only now, as the config file says; `"::"`, the default, is both.
+- **An empty or malformed metrics address opened the metrics to every interface.** `--host ""`, `prom_exporter_host: []` and the like fell back to the default. They are errors, as are a bracket without its counterpart and an address with a port in it. Leaving the setting out still selects the default.
+- **S3Slower went on without the metrics if serving them failed later.** It ends with the reason now, as it does if it cannot serve them at start. Stopping it in the moment between taking the port and serving on it could leave the port open.
 - **`--output table` did nothing if the config file had `table_format: false`.** A flag that is given goes over the file, for this one as for the others.
 - Words after the flags are refused. `s3slower run aws` ran as if the `aws` were not there, where `--watch aws` was meant.
 - `s3slower version` prints to standard output, as `--version` does, not to standard error.

@@ -406,7 +406,8 @@ func TestPrometheusHosts(t *testing.T) {
 		{"flow_list", `prom_exporter_host: ["127.0.0.1", "::1"]`, Hosts{"127.0.0.1", "::1"}},
 		{"block_list", "prom_exporter_host:\n    - 127.0.0.1\n    - 10.0.0.5", Hosts{"127.0.0.1", "10.0.0.5"}},
 		{"not_given", `prom_exporter_port: 9100`, Hosts{"::"}},
-		{"empty_keeps_nothing", `prom_exporter_host: ""`, nil},
+		{"no_value", `prom_exporter_host:`, nil}, // as if it were not there
+		{"in_brackets", `prom_exporter_host: "[::1]"`, Hosts{"::1"}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -426,8 +427,26 @@ func TestPrometheusHosts(t *testing.T) {
 		assert.Contains(t, err.Error(), "prom_exporter_host")
 	})
 
-	assert.Equal(t, Hosts{"::", "127.0.0.1"}, SplitHosts(" :: ,127.0.0.1,, "))
-	assert.Nil(t, SplitHosts(""))
+	// An address that is none is an error, not every interface.
+	for _, content := range []string{
+		`""`, `" , "`, `[]`, `["", ","]`, `"[::1"`, `"::1]"`, `["127.0.0.1", "[::1"]`, `"[127.0.0.1]"`, `"[]"`,
+		`"127.0.0.1:9100"`, `"[::1]:9100"`, `"http://127.0.0.1"`, `"::g"`,
+	} {
+		_, err := parseAppConfig([]byte("prometheus: {prom_exporter_host: " + content + "}"))
+		if assert.Error(t, err, content) {
+			assert.Contains(t, err.Error(), "prom_exporter_host", content)
+		}
+	}
+
+	for in, want := range map[string]Hosts{
+		" :: ,127.0.0.1,, ":           {"::", "127.0.0.1"},
+		"[fd00::5],metrics.internal":  {"fd00::5", "metrics.internal"},
+		"fe80::1%eth0,::ffff:1.2.3.4": {"fe80::1%eth0", "::ffff:1.2.3.4"},
+	} {
+		got, err := ParseHosts(in)
+		require.NoError(t, err, in)
+		assert.Equal(t, want, got)
+	}
 }
 
 // A file asks for the exporter by having something in the section for it.

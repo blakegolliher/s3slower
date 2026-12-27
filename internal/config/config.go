@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net/netip"
 	"os"
 	"sort"
 	"strings"
@@ -202,31 +203,63 @@ func (p *PrometheusConfig) UnmarshalYAML(value *yaml.Node) error {
 //	prom_exporter_host: ["127.0.0.1", "10.0.0.5"]
 type Hosts []string
 
-// SplitHosts reads addresses separated by commas, as --host takes them.
-func SplitHosts(s string) Hosts {
+// ParseHosts reads addresses separated by commas, as --host takes them. It
+// fails if there is none: an address that was given and is not one must not
+// end up as the default, which is every interface.
+func ParseHosts(s string) (Hosts, error) {
 	var hosts Hosts
-	for _, host := range strings.Split(s, ",") {
-		if host = strings.TrimSpace(host); host != "" {
-			hosts = append(hosts, host)
+	for _, item := range strings.Split(s, ",") {
+		if item = strings.TrimSpace(item); item == "" {
+			continue
+		}
+		host, err := parseHost(item)
+		if err != nil {
+			return nil, err
+		}
+		hosts = append(hosts, host)
+	}
+	if len(hosts) == 0 {
+		return nil, fmt.Errorf("%q has no address in it", s)
+	}
+	return hosts, nil
+}
+
+// parseHost checks one address: a hostname, an IPv4 address, or an IPv6
+// address, which may be in brackets and is returned without them.
+func parseHost(s string) (string, error) {
+	host := s
+	if strings.ContainsAny(s, "[]") {
+		host = strings.TrimSuffix(strings.TrimPrefix(s, "["), "]")
+		if len(host) != len(s)-2 || !strings.Contains(host, ":") {
+			return "", fmt.Errorf("%q is not an address: brackets go around an IPv6 address", s)
 		}
 	}
-	return hosts
+	if strings.Contains(host, ":") {
+		if _, err := netip.ParseAddr(host); err != nil {
+			return "", fmt.Errorf("%q is not an address (the port is a setting of its own)", s)
+		}
+	}
+	return host, nil
 }
 
 // UnmarshalYAML accepts a string or a list of strings.
 func (h *Hosts) UnmarshalYAML(value *yaml.Node) error {
 	switch value.Kind {
 	case yaml.ScalarNode:
-		*h = SplitHosts(value.Value)
+		hosts, err := ParseHosts(value.Value)
+		if err != nil {
+			return fmt.Errorf("line %d: prom_exporter_host: %w", value.Line, err)
+		}
+		*h = hosts
 		return nil
 	case yaml.SequenceNode:
 		var items []string
 		if err := value.Decode(&items); err != nil {
 			return err
 		}
-		var hosts Hosts
-		for _, item := range items {
-			hosts = append(hosts, SplitHosts(item)...)
+		hosts, err := ParseHosts(strings.Join(items, ","))
+		if err != nil {
+			return fmt.Errorf("line %d: prom_exporter_host: %w", value.Line, err)
 		}
 		*h = hosts
 		return nil

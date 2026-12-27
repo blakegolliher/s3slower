@@ -2,6 +2,7 @@
 package metrics
 
 import (
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -317,6 +318,102 @@ func TestExporterListenIsAllOrNothing(t *testing.T) {
 	again.Close()
 
 	assert.Error(t, exp.Serve(), "nothing is listening")
+}
+
+// 0.0.0.0 is every interface with IPv4 only, :: every interface with both, as
+// s3slower.yaml says.
+func TestExporterWildcards(t *testing.T) {
+	listen := func(addr string) (port string) {
+		exp, err := NewExporter([]string{addr}, nil, nil)
+		require.NoError(t, err)
+		require.NoError(t, exp.Listen())
+		t.Cleanup(func() { exp.Stop() })
+		go exp.Serve()
+		_, port, err = net.SplitHostPort(exp.Addrs()[0])
+		require.NoError(t, err)
+		return port
+	}
+	hasIPv6 := false
+	if l, err := net.Listen("tcp", "[::1]:0"); err == nil {
+		l.Close()
+		hasIPv6 = true
+	}
+
+	port := listen("0.0.0.0:0")
+	assert.Equal(t, http.StatusOK, get(t, "127.0.0.1:"+port, "/health"))
+	_, err := net.Dial("tcp", "[::1]:"+port)
+	assert.Error(t, err, "0.0.0.0 was served over IPv6")
+
+	if hasIPv6 {
+		port = listen("[::]:0")
+		assert.Equal(t, http.StatusOK, get(t, "127.0.0.1:"+port, "/health"))
+		assert.Equal(t, http.StatusOK, get(t, "[::1]:"+port, "/health"))
+	}
+}
+
+// Whichever of Serve and Stop comes first, nothing is listened on after Stop,
+// and the port can be used at once.
+func TestExporterStopIsFinal(t *testing.T) {
+	for name, serve := range map[string]bool{"never_served": false, "served": true} {
+		t.Run(name, func(t *testing.T) {
+			exp, err := NewExporter([]string{"127.0.0.1:0"}, nil, nil)
+			require.NoError(t, err)
+			require.NoError(t, exp.Listen())
+			addr := exp.Addrs()[0]
+			served := make(chan error, 1)
+			if serve {
+				go func() { served <- exp.Serve() }()
+				assert.Equal(t, http.StatusOK, get(t, addr, "/health"))
+				assert.ErrorContains(t, exp.Serve(), "already")
+			}
+			require.NoError(t, exp.Stop())
+			require.NoError(t, exp.Stop())
+
+			l, err := net.Listen("tcp", addr)
+			require.NoError(t, err, "the port was not released")
+			l.Close()
+			if serve {
+				assert.NoError(t, <-served)
+			}
+			assert.NoError(t, exp.Serve(), "a Serve that comes late is not an error")
+			assert.Error(t, exp.Listen())
+			assert.Equal(t, []string{"127.0.0.1:0"}, exp.Addrs())
+		})
+	}
+}
+
+// Serve and Stop at the same time. This is for the race detector, and for the
+// moment between binding a port and serving on it.
+func TestExporterStopDuringServe(t *testing.T) {
+	for range 50 {
+		exp, err := NewExporter([]string{"127.0.0.1:0", "127.0.0.1:0"}, nil, nil)
+		require.NoError(t, err)
+		require.NoError(t, exp.Listen())
+		served := make(chan error, 1)
+		go func() { served <- exp.Serve() }()
+		require.NoError(t, exp.Stop())
+		require.NoError(t, <-served)
+	}
+}
+
+// brokenListener fails to accept connections, as one does whose file
+// descriptor went away.
+type brokenListener struct{ net.Listener }
+
+func (brokenListener) Accept() (net.Conn, error) { return nil, errors.New("broken") }
+
+// One address that fails ends them all, with its error.
+func TestExporterFailsAsAWhole(t *testing.T) {
+	exp, err := NewExporter([]string{"127.0.0.1:0", "127.0.0.1:0"}, nil, nil)
+	require.NoError(t, err)
+	require.NoError(t, exp.Listen())
+	addrs := exp.Addrs()
+	exp.listeners[1] = brokenListener{exp.listeners[1]}
+	assert.ErrorContains(t, exp.Serve(), "broken")
+	for _, addr := range addrs {
+		_, err := net.Dial("tcp", addr)
+		assert.Error(t, err)
+	}
 }
 
 func TestExporterNeedsAnAddress(t *testing.T) {
