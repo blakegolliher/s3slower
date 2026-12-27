@@ -278,3 +278,40 @@ func TestRunCanceledDuringStartup(t *testing.T) {
 	assert.False(t, tracer.IsLoaded())
 	require.NoError(t, r.Close())
 }
+
+// A config file that is saved between being read for the settings and being
+// watched is not one that nobody has seen.
+func TestConfigSavedBeforeItWasWatched(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "s3slower.yaml")
+	writeConfig(t, path, 100)
+	read, err := config.LoadAppConfig(path)
+	require.NoError(t, err)
+	writeConfig(t, path, 250)
+
+	cfg := DefaultConfig()
+	cfg.EnableLogging = false
+	cfg.ConfigPath, cfg.FileSettings, cfg.MinLatencyMs = path, read, 100
+	r, err := New(cfg)
+	require.NoError(t, err)
+	defer r.Close()
+	tracer, _, stop := startRunner(t, r)
+	require.Eventually(t, func() bool { return tracer.MinLatency() == 250_000 }, 5*time.Second, time.Millisecond)
+	require.NoError(t, stop())
+}
+
+func TestNewRefusesUnknownNames(t *testing.T) {
+	for _, change := range []func(*Config){
+		func(c *Config) { c.Mode = "tls" },
+		func(c *Config) { c.OutputFormat = "yaml" },
+		func(c *Config) { c.MinLatencyMs = 1 << 63 },
+	} {
+		cfg := DefaultConfig()
+		cfg.EnableLogging = false
+		change(&cfg)
+		_, err := New(cfg)
+		assert.Error(t, err)
+	}
+	r, err := New(Config{}) // none given is no mistake
+	require.NoError(t, err)
+	require.NoError(t, r.Close())
+}

@@ -2,6 +2,7 @@
 package runner
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -46,11 +47,8 @@ type Config struct {
 	LogPrefix        string // Log file basename prefix; empty defaults to "s3slower".
 	LogMaxSizeMB     int
 	LogMaxBackups    int
-	OutputFormat     string // "table", "simple", "json", "top"
-
-	// Screen settings
-	TableFormat  bool
-	MaxURLLength int
+	OutputFormat     string // a name terminal.ParseOutputMode knows; empty selects "table"
+	MaxURLLength     int
 
 	// Watch settings: when set, only events from these process names
 	// (or client labels such as "boto3") are reported.
@@ -63,6 +61,12 @@ type Config struct {
 	// Config file paths for hot-reload
 	ConfigPath  string
 	TargetsPath string
+
+	// FileSettings is what ConfigPath held when this Config was made from
+	// it. The file may have been saved since; Run then applies the
+	// difference as it does for any later change. Nil means that the file
+	// has not been read before.
+	FileSettings *config.AppConfig
 
 	// MetricsOptionalLabels lists high-cardinality Prometheus labels
 	// (bucket, endpoint) that operators have opted into. Empty by default.
@@ -89,7 +93,6 @@ func DefaultConfig() Config {
 		PrometheusPort:  9000,
 		PrometheusHosts: []string{"::"},
 		OutputFormat:    "table",
-		TableFormat:     true,
 		MaxURLLength:    50,
 	}
 }
@@ -191,6 +194,19 @@ func New(cfg Config) (_ *Runner, err error) {
 	if _, err := ebpf.LatencyUs(cfg.MinLatencyMs); err != nil {
 		return nil, err
 	}
+	if cfg.Mode == "" {
+		cfg.Mode = string(ebpf.ProbeModeAuto)
+	}
+	if _, ok := ebpf.ParseProbeMode(cfg.Mode); !ok {
+		return nil, fmt.Errorf("unknown probe mode %q", cfg.Mode)
+	}
+	if cfg.OutputFormat == "" {
+		cfg.OutputFormat = "table"
+	}
+	outputMode, ok := terminal.ParseOutputMode(cfg.OutputFormat)
+	if !ok {
+		return nil, fmt.Errorf("unknown output format %q", cfg.OutputFormat)
+	}
 
 	hn, hostErr := os.Hostname()
 	if hostErr != nil {
@@ -224,19 +240,6 @@ func New(cfg Config) (_ *Runner, err error) {
 
 	// Set up terminal output
 	if cfg.EnableTerminal {
-		outputMode := terminal.OutputModeTable
-		switch cfg.OutputFormat {
-		case "json":
-			outputMode = terminal.OutputModeJSON
-		case "simple":
-			outputMode = terminal.OutputModeSimple
-		case "top":
-			outputMode = terminal.OutputModeTop
-		default:
-			if !cfg.TableFormat {
-				outputMode = terminal.OutputModeSimple
-			}
-		}
 		r.terminal = terminal.NewWriter(os.Stdout, outputMode, cfg.MaxURLLength)
 	}
 
@@ -275,7 +278,7 @@ func New(cfg Config) (_ *Runner, err error) {
 			// Set up callbacks
 			cw.OnAppConfigChange(r.handleAppConfigChange)
 			cw.OnTargetsChange(r.handleTargetsChange)
-			r.lastAppCfg = cw.AppConfig()
+			r.lastAppCfg = cmp.Or(cfg.FileSettings, cw.AppConfig())
 			r.targets = cw.Targets()
 			if err := cw.WatchError(); err != nil {
 				fmt.Fprintf(os.Stderr, "warning: changes to the config files may go unnoticed until s3slower is restarted: %v\n", err)
@@ -549,11 +552,7 @@ func (r *Runner) Run(ctx context.Context) error {
 		defer r.targetWatcher.Stop()
 	}
 
-	// Convert mode string to ProbeMode
-	mode, known := ebpf.ParseProbeMode(r.config.Mode)
-	if !known && r.config.Mode != "" {
-		fmt.Fprintf(os.Stderr, "warning: unknown probe mode %q, using auto\n", r.config.Mode)
-	}
+	mode, _ := ebpf.ParseProbeMode(r.config.Mode) // New has checked it
 
 	// Create pipeline configuration
 	pipelineCfg := ebpf.PipelineConfig{
@@ -598,6 +597,9 @@ func (r *Runner) Run(ctx context.Context) error {
 	// running pipeline. Edits made since the file was first read are not
 	// lost: the file has been watched since New and they are still queued.
 	if r.configWatcher != nil {
+		if latest := r.configWatcher.AppConfig(); latest != nil && !reflect.DeepEqual(latest, r.lastAppCfg) {
+			r.handleAppConfigChange(latest)
+		}
 		r.configWatcher.Start()
 		defer r.configWatcher.Stop()
 	}

@@ -23,6 +23,22 @@ const (
 	OutputModeTop // refreshing per-operation summary
 )
 
+// ParseOutputMode returns the output mode with the given name, as the --output
+// flag takes it, and whether there is one.
+func ParseOutputMode(name string) (OutputMode, bool) {
+	switch name {
+	case "table":
+		return OutputModeTable, true
+	case "simple":
+		return OutputModeSimple, true
+	case "json":
+		return OutputModeJSON, true
+	case "top":
+		return OutputModeTop, true
+	}
+	return OutputModeTable, false
+}
+
 // Writer handles terminal output.
 type Writer struct {
 	out           io.Writer
