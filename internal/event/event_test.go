@@ -614,3 +614,25 @@ func BenchmarkParseFromRawWithBody(b *testing.B) {
 		})
 	}
 }
+
+// A client may write its head in parts. A first part without the length is
+// all head; a write that was cut off by the capture limit may not be.
+func TestRequestSizeOfAPartialHead(t *testing.T) {
+	head := []byte("PUT /b/k HTTP/1.1\r\nHost: 10.0.0.1:9000\r\n")
+	for write, want := range map[uint64]uint64{uint64(len(head)): 0, 100_000: 100_000} {
+		e := S3Event{RequestSize: write}
+		e.ParseFromRaw(head, nil)
+		assert.Equal(t, want, e.RequestSize)
+	}
+}
+
+// All of a short status line fits in the early bytes, with its end.
+func TestEarlyBytesWithTheWholeStatusLine(t *testing.T) {
+	data := []byte("Content-Length: 243\r\n\r\n<Error>")
+	for _, early := range []string{"HTTP/1.1 403 \r\n", "HTTP/1.1 403 \r", "HTTP/1.1 403 For"} {
+		e := S3Event{Method: "PUT", ResponseSize: uint64(len(data))}
+		e.ParseStatusCode(data, []byte(early))
+		assert.Equal(t, 403, e.StatusCode, "%q", early)
+		assert.Equal(t, uint64(243), e.ResponseSize, "%q", early)
+	}
+}

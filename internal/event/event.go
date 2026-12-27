@@ -72,11 +72,14 @@ func (e *S3Event) ParseFromRaw(data []byte, endpoints http.Endpoints) {
 	// and DELETE never carry a body, and a complete header block without
 	// a usable Content-Length is counted as having none either. For a
 	// truncated PUT/POST head the header may simply be past the capture
-	// limit, so keep the write size as a best effort.
+	// limit, so keep the write size as a best effort. If all of the write
+	// was captured it is the client that sent the head in parts, and none
+	// of this one is body.
 	switch {
 	case req.HasContentLength:
 		e.RequestSize = req.ContentLength
-	case req.HeadersComplete || (req.Method != "PUT" && req.Method != "POST"):
+	case req.HeadersComplete, req.Method != "PUT" && req.Method != "POST",
+		e.RequestSize <= uint64(len(data)):
 		e.RequestSize = 0
 	}
 
@@ -109,6 +112,7 @@ func (e *S3Event) ParseStatusCode(data, early []byte) {
 	// (403, 503 SlowDown) the response read starts at the header lines and
 	// the status is only in early.
 	if resp.StatusCode == 0 && bytes.HasPrefix(early, []byte("HTTP/")) {
+		early = bytes.TrimRight(early, "\r\n") // a short line may be all there
 		head := make([]byte, 0, len(early)+2+len(data))
 		head = append(append(append(head, early...), "\r\n"...), data...)
 		if r := http.ParseResponse(head); r.StatusCode >= 200 {

@@ -11,40 +11,53 @@ import (
 // Nothing here looks past the head, and a line that may have been cut is not
 // taken for a whole one.
 
-var (
-	crlf      = []byte("\r\n")
-	endOfHead = []byte("\r\n\r\n")
-)
-
 // head is the part of a captured message in front of its body.
 type head struct {
 	start         []byte // the request or status line
 	startComplete bool   // its end was captured
-	fields        []byte // the header lines captured whole, each with its CRLF
+	fields        []byte // the header lines captured whole, with their ends
 	complete      bool   // the empty line that ends the head was captured
 	size          int    // of the whole head with that line, if complete
 }
 
 func splitHead(raw []byte) head {
 	var h head
-	if end := bytes.Index(raw, endOfHead); end != -1 {
-		h.complete, h.size = true, end+len(endOfHead)
-		raw = raw[:end+len(crlf)]
+	var rest []byte
+	h.start, rest, h.startComplete = cutLine(raw)
+	h.fields = rest
+	for len(rest) > 0 {
+		line, after, whole := cutLine(rest)
+		if !whole {
+			break
+		}
+		if len(line) == 0 {
+			h.complete, h.size = true, len(raw)-len(after)
+			break
+		}
+		rest = after
 	}
-	h.start, h.fields, h.startComplete = bytes.Cut(raw, crlf)
-	// Drop a last line without its end. Without any CRLF nothing is left.
-	if end := bytes.LastIndex(h.fields, crlf); end != -1 {
-		h.fields = h.fields[:end+len(crlf)]
-	} else {
-		h.fields = nil
-	}
+	// Without the empty line, or a last line that was cut.
+	h.fields = h.fields[:len(h.fields)-len(rest)]
 	return h
+}
+
+// cutLine takes the first line off b. Lines end in CRLF; one that ends in LF
+// alone is a line too, as it is to servers (RFC 9112, 2.2). Were it not, the
+// headers of a client that writes them so would be part of the request line,
+// and be logged with it. whole is false, and rest empty, if the line has no
+// end.
+func cutLine(b []byte) (line, rest []byte, whole bool) {
+	line, rest, whole = bytes.Cut(b, []byte("\n"))
+	if whole {
+		line = bytes.TrimSuffix(line, []byte("\r"))
+	}
+	return line, rest, whole
 }
 
 // nextField takes the first line off fields. The name is nil for a line that
 // is not a header field.
 func nextField(fields []byte) (name, value, rest []byte) {
-	line, rest, _ := bytes.Cut(fields, crlf)
+	line, rest, _ := cutLine(fields)
 	name, value, ok := bytes.Cut(line, []byte(":"))
 	if !ok {
 		return nil, nil, rest
@@ -102,6 +115,10 @@ func parseRequestLine(line []byte, complete bool) (method, target []byte, ok boo
 		target = withoutCutParam(target)
 	}
 	if !bytes.HasPrefix(target, []byte("/")) && !bytes.HasPrefix(target, []byte("http")) {
+		return nil, nil, false
+	}
+	// Control characters are another matter: no server takes them.
+	if bytes.ContainsFunc(target, func(r rune) bool { return r < ' ' || r == 0x7f }) {
 		return nil, nil, false
 	}
 	return method, target, true

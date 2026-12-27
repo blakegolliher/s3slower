@@ -296,3 +296,32 @@ func FuzzParse(f *testing.F) {
 		}
 	})
 }
+
+// Servers take a line that ends in LF alone. What follows it is not part of
+// the request line, and must not be reported as if it were the key.
+func TestBareLineFeeds(t *testing.T) {
+	r := ParseRequest([]byte("GET /b/k HTTP/1.1\nHost: 10.0.0.1\nx-amz-security-token: SECRET\nRange: bytes=0-1\n\nbody: x\n"))
+	assert.Equal(t, Request{Method: "GET", Path: "/b/k", Host: "10.0.0.1", Range: "bytes=0-1", HeadersComplete: true}, r)
+
+	mixed := ParseRequest([]byte("PUT /b HTTP/1.1\r\nHost: h\nContent-Length: 12\r\n\nContent-Length: 99\r\n\r\n"))
+	assert.Equal(t, Request{Method: "PUT", Path: "/b", Host: "h", ContentLength: 12, HasContentLength: true, HeadersComplete: true}, mixed)
+
+	resp := ParseResponse([]byte("HTTP/1.1 200 OK\nContent-Length: 5\n\nhello"))
+	assert.Equal(t, Response{StatusCode: 200, ContentLength: 5, HasContentLength: true, HeaderLen: 35}, resp)
+
+	for _, raw := range []string{
+		"GET /b/k\n2026-01-01 | forged HTTP/1.1\r\n\r\n",
+		"GET /b/k\rforged HTTP/1.1\r\n\r\n",
+		"GET /b/\x1b[2J HTTP/1.1\r\n\r\n",
+		"GET /b/k\x7f HTTP/1.1\r\n",
+	} {
+		assert.Equal(t, Request{}, ParseRequest([]byte(raw)), "%q", raw)
+	}
+}
+
+func TestIdentityIsNoTransferEncoding(t *testing.T) {
+	for encoding, known := range map[string]bool{"identity": true, "Identity": true, "chunked": false, "gzip, chunked": false} {
+		r := ParseResponse([]byte("HTTP/1.1 200 OK\r\nTransfer-Encoding: " + encoding + "\r\nContent-Length: 1000000\r\n\r\n"))
+		assert.Equal(t, known, r.HasContentLength, encoding)
+	}
+}

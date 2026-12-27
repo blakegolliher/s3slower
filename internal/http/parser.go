@@ -115,7 +115,8 @@ func ParseResponse(raw []byte) Response {
 			case isField(name, "content-length"):
 				length.add(value)
 			case isField(name, "transfer-encoding"):
-				chunked = true
+				// identity is none, from before RFC 9112 dropped it.
+				chunked = chunked || !bytes.EqualFold(value, []byte("identity"))
 			}
 		}
 		// A transfer encoding overrides the length (RFC 9112, 6.3).
@@ -142,8 +143,8 @@ func IsIPAddress(s string) bool {
 // apart from unrelated HTTP traffic (Prometheus scrapes, Grafana queries). The
 // body is not looked at: anything can be in there.
 func IsLikelyS3Traffic(data []byte) bool {
-	if end := bytes.Index(data, endOfHead); end != -1 {
-		data = data[:end]
+	if h := splitHead(data); h.complete {
+		data = data[:h.size]
 	}
 	lower := bytes.ToLower(data)
 	return bytes.Contains(lower, []byte("x-amz-")) ||
