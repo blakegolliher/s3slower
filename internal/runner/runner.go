@@ -649,8 +649,8 @@ func (r *Runner) recordMetrics(evt *event.S3Event) {
 	r.metrics.RecordRequest(
 		labels,
 		evt.LatencyMs,
-		int64(evt.RequestSize),
-		int64(evt.ResponseSize),
+		evt.RequestSize,
+		evt.ResponseSize,
 		evt.IsError,
 		evt.StatusCode,
 	)

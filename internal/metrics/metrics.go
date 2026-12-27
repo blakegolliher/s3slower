@@ -4,11 +4,15 @@ package metrics
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"net/http"
+	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
@@ -57,24 +61,41 @@ var CoreLabels = []string{"comm", "s3_operation"}
 var OptionalLabels = []string{"bucket", "endpoint"}
 
 // IsReservedLabel reports whether name is used by s3slower's own metrics
-// (core, optional or status labels) and so cannot be a target prom_label.
+// (core, optional or status labels, and the "le" of a histogram's buckets)
+// and so cannot be a target prom_label.
 func IsReservedLabel(name string) bool {
-	for _, l := range CoreLabels {
-		if l == name {
-			return true
-		}
-	}
-	return name == "status_code" || IsOptionalLabel(name)
+	return name == "status_code" || name == "le" ||
+		slices.Contains(CoreLabels, name) || IsOptionalLabel(name)
 }
 
 // IsOptionalLabel returns true if name is a recognised optional label.
 func IsOptionalLabel(name string) bool {
-	for _, l := range OptionalLabels {
-		if l == name {
-			return true
+	return slices.Contains(OptionalLabels, name)
+}
+
+// validateLabels checks the labels to be added to the core ones. The client
+// library accepts some that it only panics over at the first observation.
+func validateLabels(optionalLabels, extraLabels []string) error {
+	seen := make(map[string]bool)
+	for _, name := range optionalLabels {
+		if !IsOptionalLabel(name) {
+			return fmt.Errorf("unknown optional label %q (valid: %v)", name, OptionalLabels)
 		}
+		if seen[name] {
+			return fmt.Errorf("label %q is given twice", name)
+		}
+		seen[name] = true
 	}
-	return false
+	for _, name := range extraLabels {
+		if IsReservedLabel(name) {
+			return fmt.Errorf("label %q is reserved", name)
+		}
+		if seen[name] {
+			return fmt.Errorf("label %q is given twice", name)
+		}
+		seen[name] = true
+	}
+	return nil
 }
 
 // responseStatusLabels returns the label set for ResponseStatusTotal.
@@ -191,7 +212,10 @@ func (m *Metrics) RecordDrop(reason string, count uint64) {
 // RecordRequest records a single S3 request. The `labels` map must
 // contain every label the request vectors were registered with;
 // RecordRequest derives ResponseStatusTotal's narrower label set from it.
-func (m *Metrics) RecordRequest(labels prometheus.Labels, durationMs float64, reqBytes, respBytes int64, isError bool, statusCode int) {
+//
+// The sizes are unsigned because a counter panics when it is told to go down.
+func (m *Metrics) RecordRequest(labels prometheus.Labels, durationMs float64, reqBytes, respBytes uint64, isError bool, statusCode int) {
+	labels = validText(labels)
 	m.RequestsTotal.With(labels).Inc()
 	m.RequestDurationMs.With(labels).Observe(durationMs)
 	m.RequestBytesTotal.With(labels).Add(float64(reqBytes))
@@ -213,6 +237,26 @@ func (m *Metrics) RecordRequest(labels prometheus.Labels, durationMs float64, re
 	}
 }
 
+// validText returns labels with values that are valid UTF-8, as the client
+// library insists on. They come from process names, which the kernel cuts at
+// 15 bytes whatever is there, and from requests, which can hold anything.
+func validText(labels prometheus.Labels) prometheus.Labels {
+	var fixed prometheus.Labels // the caller's map is not ours to change
+	for name, value := range labels {
+		if utf8.ValidString(value) {
+			continue
+		}
+		if fixed == nil {
+			fixed = maps.Clone(labels)
+		}
+		fixed[name] = strings.ToValidUTF8(value, "\uFFFD")
+	}
+	if fixed == nil {
+		return labels
+	}
+	return fixed
+}
+
 // Exporter serves the metrics over HTTP, on one address or several.
 type Exporter struct {
 	metrics  *Metrics
@@ -229,6 +273,9 @@ type Exporter struct {
 func NewExporter(addrs []string, optionalLabels, extraLabels []string) (*Exporter, error) {
 	if len(addrs) == 0 {
 		return nil, errors.New("no address to serve the metrics on")
+	}
+	if err := validateLabels(optionalLabels, extraLabels); err != nil {
+		return nil, err
 	}
 	reg := prometheus.NewRegistry()
 	metrics := New(optionalLabels, extraLabels)

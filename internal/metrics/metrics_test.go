@@ -5,6 +5,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
@@ -62,53 +63,110 @@ func TestRegister(t *testing.T) {
 	})
 }
 
-// TestRecordRequest tests the RecordRequest function.
+// gather returns the samples of a metrics instance as "name{labels}" with
+// their values, a histogram as its _count and _sum. A series that was only
+// looked up, and never recorded, shows as one with the value 0.
+func gather(t *testing.T, m *Metrics) map[string]float64 {
+	t.Helper()
+	reg := prometheus.NewRegistry()
+	require.NoError(t, m.Register(reg))
+	families, err := reg.Gather()
+	require.NoError(t, err)
+	samples := map[string]float64{}
+	for _, family := range families {
+		for _, metric := range family.Metric {
+			var labels []string
+			for _, l := range metric.Label {
+				labels = append(labels, l.GetName()+"="+l.GetValue())
+			}
+			set := "{" + strings.Join(labels, ",") + "}"
+			if h := metric.GetHistogram(); h != nil {
+				samples[family.GetName()+"_count"+set] = float64(h.GetSampleCount())
+				samples[family.GetName()+"_sum"+set] = h.GetSampleSum()
+			} else {
+				samples[family.GetName()+set] = metric.GetCounter().GetValue()
+			}
+		}
+	}
+	return samples
+}
+
+// TestRecordRequest holds everything that is exported for a request, so that
+// a series too many is as much of a failure as one that is missing.
 func TestRecordRequest(t *testing.T) {
-	t.Run("records_with_only_core_labels", func(t *testing.T) {
+	t.Run("core_labels", func(t *testing.T) {
 		m := New(nil, nil)
-		labels := prometheus.Labels{
-			"comm":         "aws",
-			"s3_operation": "GET_OBJECT",
-		}
-
+		labels := prometheus.Labels{"comm": "aws", "s3_operation": "GET_OBJECT"}
 		m.RecordRequest(labels, 100.5, 1024, 2048, false, 200)
+		m.RecordRequest(labels, 9.5, 0, 6<<30, false, 206)
 
-		counter, err := m.RequestsTotal.GetMetricWith(labels)
-		require.NoError(t, err)
-		assert.NotNil(t, counter)
+		const set = "{comm=aws,s3_operation=GET_OBJECT}"
+		assert.Equal(t, map[string]float64{
+			"s3slower_requests_total" + set:                                           2,
+			"s3slower_request_duration_ms_count" + set:                                2,
+			"s3slower_request_duration_ms_sum" + set:                                  110,
+			"s3slower_request_bytes_total" + set:                                      1024,
+			"s3slower_response_bytes_total" + set:                                     2048 + 6<<30,
+			"s3slower_response_status_total{s3_operation=GET_OBJECT,status_code=200}": 1,
+			"s3slower_response_status_total{s3_operation=GET_OBJECT,status_code=206}": 1,
+		}, gather(t, m), "no request failed, so there is no error series")
 	})
 
-	t.Run("records_with_optional_labels", func(t *testing.T) {
-		m := New([]string{"bucket", "endpoint"}, nil)
-		labels := prometheus.Labels{
-			"comm":         "aws",
-			"s3_operation": "GET_OBJECT",
-			"bucket":       "test-bucket",
-			"endpoint":     "10.0.0.1",
-		}
+	t.Run("optional_and_extra_labels_and_an_error", func(t *testing.T) {
+		m := New([]string{"bucket", "endpoint"}, []string{"team"})
+		m.RecordRequest(prometheus.Labels{
+			"comm": "aws", "s3_operation": "PUT_OBJECT",
+			"bucket": "b", "endpoint": "10.0.0.1", "team": "",
+		}, 500, 7, 0, true, 503)
 
-		m.RecordRequest(labels, 500.0, 0, 0, true, 503)
-
-		counter, err := m.RequestErrorsTotal.GetMetricWith(labels)
-		require.NoError(t, err)
-		assert.NotNil(t, counter)
+		const set = "{bucket=b,comm=aws,endpoint=10.0.0.1,s3_operation=PUT_OBJECT,team=}"
+		assert.Equal(t, map[string]float64{
+			"s3slower_requests_total" + set:                                                    1,
+			"s3slower_request_errors_total" + set:                                              1,
+			"s3slower_request_duration_ms_count" + set:                                         1,
+			"s3slower_request_duration_ms_sum" + set:                                           500,
+			"s3slower_request_bytes_total" + set:                                               7,
+			"s3slower_response_bytes_total" + set:                                              0,
+			"s3slower_response_status_total{bucket=b,s3_operation=PUT_OBJECT,status_code=503}": 1,
+		}, gather(t, m))
 	})
 
-	t.Run("response_status_omits_bucket_when_disabled", func(t *testing.T) {
+	t.Run("unknown_status", func(t *testing.T) {
 		m := New(nil, nil)
-		labels := prometheus.Labels{
-			"comm":         "aws",
-			"s3_operation": "GET_OBJECT",
+		m.RecordRequest(prometheus.Labels{"comm": "aws", "s3_operation": "GET_OBJECT"}, 1, 0, 0, false, 0)
+		for name := range gather(t, m) {
+			assert.NotContains(t, name, "status")
 		}
-		m.RecordRequest(labels, 10, 0, 0, false, 200)
-
-		counter, err := m.ResponseStatusTotal.GetMetricWith(prometheus.Labels{
-			"status_code":  "200",
-			"s3_operation": "GET_OBJECT",
-		})
-		require.NoError(t, err)
-		assert.NotNil(t, counter)
 	})
+}
+
+// A label value that is not UTF-8 is exported as far as it can be. The bytes
+// are the client's; the caller's map is left as it was.
+func TestRecordRequestWithInvalidText(t *testing.T) {
+	m := New([]string{"bucket", "endpoint"}, nil)
+	labels := prometheus.Labels{
+		"comm": "worker\xe2", "s3_operation": "GET_OBJECT", "bucket": "\xff\xfe", "endpoint": "ключ",
+	}
+	assert.NotPanics(t, func() { m.RecordRequest(labels, 1, 0, 0, false, 200) })
+	assert.Equal(t, "worker\xe2", labels["comm"])
+	assert.Equal(t, 1.0, gather(t, m)["s3slower_requests_total{bucket=\uFFFD,comm=worker\uFFFD,endpoint=ключ,s3_operation=GET_OBJECT}"])
+}
+
+// What would only panic at the first request is refused at start instead.
+func TestNewExporterChecksLabels(t *testing.T) {
+	for name, tc := range map[string]struct{ optional, extra []string }{
+		"histogram_bucket":  {nil, []string{"le"}},
+		"core":              {nil, []string{"comm"}},
+		"status":            {nil, []string{"status_code"}},
+		"optional_as_extra": {nil, []string{"bucket"}},
+		"repeated":          {nil, []string{"team", "team"}},
+		"repeated_optional": {[]string{"bucket", "bucket"}, nil},
+		"unknown_optional":  {[]string{"key"}, nil},
+		"not_a_label_name":  {nil, []string{"__team"}},
+	} {
+		_, err := NewExporter([]string{"127.0.0.1:0"}, tc.optional, tc.extra)
+		assert.Error(t, err, name)
+	}
 }
 
 // TestRecordDrop tests the RecordDrop function.
@@ -187,7 +245,7 @@ func TestRecordRequest_ExtraBucketLabel(t *testing.T) {
 }
 
 func TestIsReservedLabel(t *testing.T) {
-	for _, n := range []string{"comm", "s3_operation", "bucket", "endpoint", "status_code"} {
+	for _, n := range []string{"comm", "s3_operation", "bucket", "endpoint", "status_code", "le"} {
 		assert.True(t, IsReservedLabel(n), n)
 	}
 	assert.False(t, IsReservedLabel("team"))
