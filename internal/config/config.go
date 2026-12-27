@@ -172,22 +172,11 @@ type PrometheusConfig struct {
 	Host Hosts `yaml:"prom_exporter_host"`
 	Port int   `yaml:"prom_exporter_port"`
 
-	// Configured is set if the file has a prometheus section with
-	// something in it. Host and Port have their defaults either way, and
-	// do not tell a file that asks for the exporter from one that does not
-	// mention it.
+	// Configured is set if the file has a prometheus section, also one
+	// with nothing in it. Host and Port have their defaults either way,
+	// and do not tell a file that asks for the exporter from one that does
+	// not mention it.
 	Configured bool `yaml:"-"`
-}
-
-// UnmarshalYAML is called only if the section is there. What it leaves out
-// keeps the value it had.
-func (p *PrometheusConfig) UnmarshalYAML(value *yaml.Node) error {
-	type plain PrometheusConfig // without this method
-	if err := value.Decode((*plain)(p)); err != nil {
-		return err
-	}
-	p.Configured = true
-	return nil
 }
 
 // Hosts are the addresses the Prometheus exporter listens on. In the
@@ -304,6 +293,13 @@ func parseAppConfig(data []byte) (*AppConfig, error) {
 	if err := yaml.Unmarshal(data, config); err != nil {
 		return nil, fmt.Errorf("failed to parse YAML: %w", err)
 	}
+	// A section whose settings are all commented out is a null to YAML and
+	// changes nothing in config, but it is there.
+	var sections struct{ Prometheus yaml.Node }
+	if err := yaml.Unmarshal(data, &sections); err != nil {
+		return nil, fmt.Errorf("failed to parse YAML: %w", err)
+	}
+	config.Prometheus.Configured = !sections.Prometheus.IsZero()
 	if err := config.validate(); err != nil {
 		return nil, err
 	}
@@ -322,6 +318,11 @@ func (c *AppConfig) validate() error {
 	}
 	if c.PID < 0 || c.PID > MaxPID {
 		return fmt.Errorf("pid: %d is not a process ID (leave it out, or 0, to trace every process)", c.PID)
+	}
+	// Leaving the address out keeps the default, so this is one without a
+	// value. It must not be taken for every interface.
+	if len(c.Prometheus.Host) == 0 {
+		return errors.New("prom_exporter_host: no address is given (leave the setting out to serve on every interface)")
 	}
 	if c.Prometheus.Port < 0 || c.Prometheus.Port > math.MaxUint16 {
 		return fmt.Errorf("prom_exporter_port: %d is not a port", c.Prometheus.Port)

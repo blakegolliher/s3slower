@@ -399,26 +399,6 @@ func TestConfigWatcher_FileGoneForAWhile(t *testing.T) {
 	next(t, configs)
 }
 
-// A pipe can be read once, and the caller has done that.
-func TestConfigWatcher_PipeIsNotAnEmptyFile(t *testing.T) {
-	t.Parallel()
-	read, write, err := os.Pipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer read.Close()
-	write.Close()
-	cw, err := NewConfigWatcher(fmt.Sprintf("/dev/fd/%d", read.Fd()), "")
-	if err == nil {
-		t.Error("want an error")
-	}
-	defer cw.Stop()
-	if cw.AppConfig() != nil {
-		t.Errorf("got %+v", cw.AppConfig())
-	}
-	cw.Start()
-}
-
 func TestNewConfigWatcher_NoConfigPath(t *testing.T) {
 	// Should work with empty paths
 	cw, err := NewConfigWatcher("", "")

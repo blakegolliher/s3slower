@@ -16,7 +16,7 @@
   ```
 
   Nothing changes for the packaged service, which is started with `--prometheus` and whose config file has the section, nor for `prom_exporter_port: 0`, which keeps the endpoint off unless there is `--prometheus`.
-- **S3Slower does not start if it cannot serve the metrics it was asked for.** When the port was taken (9000 is also MinIO's default) it printed one line and went on tracing with no metrics endpoint, which looks the same from outside as a host with no S3 traffic. It now stops at start, before any probe is attached, with the address and the settings to change. Under the packaged unit systemd retries every 10 seconds.
+- **S3Slower does not start if it cannot serve the metrics it was asked for.** When the port was taken (9000 is also MinIO's default) it printed one line and went on tracing with no metrics endpoint, which looks the same from outside as a host with no S3 traffic. It now stops at start, before any probe is attached, with the address and the settings to change. Under the packaged unit systemd tries again every 10 seconds, and leaves the service stopped after five starts.
 
 - **Linux 5.6 or later is required.** The README said 4.4, but S3Slower has needed 5.5 for a while and does not load on less.
 
@@ -35,10 +35,10 @@
 - **The `top` view hid slow requests on a busy host.** Past 20,000 requests a second for one operation or client, the rest were counted but their latencies were not looked at, and P99 and MAX were those of the first 20,000. MAX is exact now at any rate. P50 and P99 are shown as `-`, with a note, when there were too many requests to tell.
 - P50 and P99 in the `top` view were one rank too high: 51 and 100 for the latencies 1 to 100, not 50 and 99.
 - When the terminal held up the `top` view, the requests of several seconds were shown as those of one.
-- **A line break in a key made two lines of one request.** A listing prefix, process name or header with control characters in it went to the terminal and the request log as it was, and could also change the terminal's state. They are written as `\n`, `\x1b` and so on in the table, `simple` and `top` outputs and the log. JSON is as before.
+- **A line break in a key made two lines of one request.** A listing prefix, process name or header with control characters in it went to the terminal and the request log as it was, and could also change the terminal's state. They are written as `\n`, `\x1b` and so on in the table, `simple` and `top` outputs, the log, and messages that name a process or program. JSON is as before.
 - Long names are cut between characters, not within one.
 - **`prom_exporter_host: "0.0.0.0"` was served over IPv6 as well.** It is every interface over IPv4 only now, as the config file says; `"::"`, the default, is both.
-- **An empty or malformed metrics address opened the metrics to every interface.** `--host ""`, `prom_exporter_host: []` and the like fell back to the default. They are errors, as are a bracket without its counterpart and an address with a port in it. Leaving the setting out still selects the default.
+- **An empty or malformed metrics address opened the metrics to every interface.** `--host ""`, `prom_exporter_host:` with nothing after it, `[]` and the like fell back to the default. They are errors, as are a bracket without its counterpart and an address with a port in it. Leaving the setting out still selects the default.
 - **S3Slower went on without the metrics if serving them failed later.** It ends with the reason now, as it does if it cannot serve them at start. Stopping it in the moment between taking the port and serving on it could leave the port open.
 - **`--output table` did nothing if the config file had `table_format: false`.** A flag that is given goes over the file, for this one as for the others.
 - Words after the flags are refused. `s3slower run aws` ran as if the `aws` were not there, where `--watch aws` was meant.

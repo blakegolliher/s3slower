@@ -405,7 +405,6 @@ func TestPrometheusHosts(t *testing.T) {
 		{"flow_list", `prom_exporter_host: ["127.0.0.1", "::1"]`, Hosts{"127.0.0.1", "::1"}},
 		{"block_list", "prom_exporter_host:\n    - 127.0.0.1\n    - 10.0.0.5", Hosts{"127.0.0.1", "10.0.0.5"}},
 		{"not_given", `prom_exporter_port: 9100`, Hosts{"::"}},
-		{"no_value", `prom_exporter_host:`, nil}, // as if it were not there
 		{"in_brackets", `prom_exporter_host: "[::1]"`, Hosts{"::1"}},
 	}
 	for _, tt := range tests {
@@ -428,7 +427,7 @@ func TestPrometheusHosts(t *testing.T) {
 
 	// An address that is none is an error, not every interface.
 	for _, content := range []string{
-		`""`, `" , "`, `[]`, `["", ","]`, `"[::1"`, `"::1]"`, `["127.0.0.1", "[::1"]`, `"[127.0.0.1]"`, `"[]"`,
+		``, `null`, `~`, `""`, `" , "`, `[]`, `["", ","]`, `"[::1"`, `"::1]"`, `["127.0.0.1", "[::1"]`, `"[127.0.0.1]"`, `"[]"`,
 		`"127.0.0.1:9100"`, `"[::1]:9100"`, `"http://127.0.0.1"`, `"::g"`,
 	} {
 		_, err := parseAppConfig([]byte("prometheus: {prom_exporter_host: " + content + "}"))
@@ -448,11 +447,13 @@ func TestPrometheusHosts(t *testing.T) {
 	}
 }
 
-// A file asks for the exporter by having something in the section for it.
+// A file asks for the exporter by having a section for it, whatever is in that.
 func TestPrometheusSectionIsNoticed(t *testing.T) {
 	for content, want := range map[string]PrometheusConfig{
-		"debug: true\n":                                   {Host: Hosts{"::"}, Port: 9000},
-		"prometheus:\n":                                   {Host: Hosts{"::"}, Port: 9000},
+		"debug: true\n": {Host: Hosts{"::"}, Port: 9000},
+		"prometheus:\n": {Host: Hosts{"::"}, Port: 9000, Configured: true},
+		"prometheus:\n  # prom_exporter_port: 9100\n": {Host: Hosts{"::"}, Port: 9000, Configured: true},
+		"# prometheus:\n":                                 {Host: Hosts{"::"}, Port: 9000},
 		"prometheus: {}":                                  {Host: Hosts{"::"}, Port: 9000, Configured: true},
 		"prometheus: {prom_exporter_port: 9100}":          {Host: Hosts{"::"}, Port: 9100, Configured: true},
 		"prometheus: {prom_exporter_host: 127.0.0.1}":     {Host: Hosts{"127.0.0.1"}, Port: 9000, Configured: true},

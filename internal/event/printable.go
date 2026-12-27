@@ -1,11 +1,19 @@
 package event
 
 import (
+	"fmt"
+	"os"
 	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf8"
 )
+
+// Messagef prints a message for the user to standard error. It is one line of
+// text whatever is in it, such as the name of another user's program.
+func Messagef(format string, args ...any) {
+	fmt.Fprintln(os.Stderr, Printable(fmt.Sprintf(format, args...)))
+}
 
 // Printable returns s with everything that is not a visible character or a
 // space written as an escape sequence, such as \n or \x1b. What an event says

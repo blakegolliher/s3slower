@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"cmp"
 	"fmt"
 	"math"
 	"path/filepath"
@@ -205,8 +206,8 @@ func (o *options) applyFlags(cfg *runner.Config) error {
 	}
 
 	cfg.EnableLogging = !o.noLog
-	if o.logDir != "" && o.given("log-dir") {
-		cfg.LogDir = o.logDir
+	if o.given("log-dir") {
+		cfg.LogDir = cmp.Or(o.logDir, runner.DefaultConfig().LogDir)
 	}
 	if o.given("log-max-size") {
 		cfg.LogMaxSizeMB = o.logMaxSizeMB

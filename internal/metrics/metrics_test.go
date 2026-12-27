@@ -419,3 +419,18 @@ func TestExporterNeedsAnAddress(t *testing.T) {
 	_, err := NewExporter(nil, nil, nil)
 	assert.Error(t, err)
 }
+
+// The other spelling of 0.0.0.0 is IPv4 only as well.
+func TestMappedIPv4AddressIsIPv4(t *testing.T) {
+	for addr, want := range map[string]string{
+		"0.0.0.0:0": "tcp4", "[::ffff:0.0.0.0]:0": "tcp4", "[::ffff:127.0.0.1]:0": "tcp4",
+		"[::]:0": "tcp", "[::1]:0": "tcp", "localhost:0": "tcp",
+	} {
+		assert.Equal(t, want, network(addr), addr)
+	}
+	exp, err := NewExporter([]string{"[::ffff:127.0.0.1]:0"}, nil, nil)
+	require.NoError(t, err)
+	require.NoError(t, exp.Listen())
+	assert.True(t, strings.HasPrefix(exp.Addrs()[0], "127.0.0.1:"), exp.Addrs()[0])
+	require.NoError(t, exp.Stop())
+}

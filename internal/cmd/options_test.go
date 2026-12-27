@@ -101,7 +101,8 @@ screen: {table_format: false, max_url_length: 80}
 			want: fromFile(func(c *runner.Config) { c.LogMaxSizeMB = 3 })},
 		{name: "port_0_serves_nothing", yaml: "prometheus: {prom_exporter_port: 0}",
 			want: fromFile(nil)},
-		{name: "empty_prometheus_section", yaml: "prometheus:\n", want: fromFile(nil)},
+		{name: "empty_prometheus_section", yaml: "prometheus:\n  # prom_exporter_port: 9100\n",
+			want: fromFile(func(c *runner.Config) { c.EnablePrometheus = true })},
 		{name: "prometheus_address_only", yaml: "prometheus: {prom_exporter_host: 127.0.0.1}",
 			want: fromFile(func(c *runner.Config) { c.EnablePrometheus, c.PrometheusHosts = true, []string{"127.0.0.1"} })},
 		{name: "prometheus_port_only", yaml: "prometheus: {prom_exporter_port: 9100}",
@@ -119,6 +120,8 @@ screen: {table_format: false, max_url_length: 80}
 				c.PerfBufferKB, c.S3Endpoints = 128, []string{"b.example"}
 				c.LogDir, c.LogPrefix, c.LogMaxSizeMB = "/l", "x", 9
 			})},
+		{name: "empty_log_dir_is_the_default", yaml: "file: {samples_path: /data/x.log}", args: []string{"--log-dir", ""},
+			want: fromFile(func(c *runner.Config) { c.LogPrefix = "x" })},
 		{name: "output_goes_over_table_format", yaml: "screen: {table_format: false}", args: []string{"--output", "table"},
 			want: fromFile(func(c *runner.Config) { c.MaxURLLength = 50 })},
 		{name: "prometheus_without_a_port_in_the_file", yaml: "prometheus: {prom_exporter_port: 0}", args: []string{"--prometheus"},

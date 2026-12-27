@@ -309,7 +309,7 @@ func (e *Exporter) Metrics() *Metrics {
 // would be every interface with IPv6 as well, as :: is.
 func network(addr string) string {
 	if host, _, err := net.SplitHostPort(addr); err == nil {
-		if ip, err := netip.ParseAddr(host); err == nil && ip.Is4() {
+		if ip, err := netip.ParseAddr(host); err == nil && ip.Unmap().Is4() {
 			return "tcp4"
 		}
 	}

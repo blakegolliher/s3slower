@@ -16,6 +16,7 @@ import (
 
 	"github.com/s3slower/s3slower/internal/config"
 	"github.com/s3slower/s3slower/internal/ebpf"
+	"github.com/s3slower/s3slower/internal/event"
 	"github.com/s3slower/s3slower/internal/metrics"
 	"github.com/s3slower/s3slower/internal/terminal"
 )
@@ -360,4 +361,68 @@ func TestReloadNamesSettingsThatNeedARestart(t *testing.T) {
 		assert.Equal(t, "warning: "+section+" settings changed in config file; restart s3slower to apply\n", stderr)
 		assert.Empty(t, captureStderr(t, func() { r.handleAppConfigChange(&edited) }), "the same file again")
 	}
+}
+
+// The file was edited between the two times it is read.
+func TestStartupNamesTheFilterInForce(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "s3slower.yaml")
+	require.NoError(t, os.WriteFile(path, []byte("min_latency_ms: 100\n"), 0o644))
+	first, err := config.LoadAppConfig(path)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(path, []byte("min_latency_ms: 5\n"), 0o644))
+
+	cfg := DefaultConfig()
+	cfg.EnableLogging = false
+	cfg.ConfigPath, cfg.FileSettings, cfg.MinLatencyMs = path, first, 100
+	stderr := captureStderr(t, func() {
+		r, err := New(cfg)
+		require.NoError(t, err)
+		defer r.Close()
+		tracer, _, stop := startRunner(t, r)
+		require.NoError(t, stop())
+		assert.Equal(t, uint64(5000), tracer.MinLatency())
+	})
+	assert.Contains(t, stderr, "Min latency: 5ms")
+	assert.NotContains(t, stderr, "Min latency: 100ms")
+}
+
+// --config <(...) is a pipe. It has been read by now and is empty, which says
+// nothing about the settings that were in it.
+func TestConfigFromAPipe(t *testing.T) {
+	read, write, err := os.Pipe()
+	require.NoError(t, err)
+	defer read.Close()
+	require.NoError(t, write.Close())
+	targets := filepath.Join(t.TempDir(), "targets.yaml")
+	require.NoError(t, os.WriteFile(targets, []byte("targets: []\n"), 0o644))
+
+	for _, targetsPath := range []string{"", targets} {
+		cfg := DefaultConfig()
+		cfg.EnableLogging = false
+		cfg.ConfigPath, cfg.TargetsPath = fmt.Sprintf("/dev/fd/%d", read.Fd()), targetsPath
+		cfg.FileSettings, cfg.MinLatencyMs = &config.AppConfig{MinLatencyMs: 7}, 7
+		stderr := captureStderr(t, func() {
+			r, err := New(cfg)
+			require.NoError(t, err)
+			defer r.Close()
+			tracer, _, stop := startRunner(t, r)
+			require.NoError(t, stop())
+			assert.Equal(t, uint64(7000), tracer.MinLatency())
+		})
+		assert.NotContains(t, stderr, "warning")
+	}
+}
+
+// Any user can start a program with a name like this.
+func TestMessagesShowNamesAsText(t *testing.T) {
+	const name = "x\x1b[2J\ny"
+	stderr := captureStderr(t, func() {
+		r := &Runner{}
+		r.debug.Store(true)
+		r.onProcessAttach(7, name, &config.TargetConfig{ID: "t"})
+		_ = r.handleEvent(&event.S3Event{Method: "GET", Bucket: name, Endpoint: name, Operation: "UNKNOWN"})
+	})
+	assert.Contains(t, stderr, `Detected S3 client: x\x1b[2J\ny (PID 7, target: t)`)
+	assert.NotContains(t, stderr, "\x1b")
+	assert.Equal(t, 3, strings.Count(stderr, "\n"), stderr)
 }

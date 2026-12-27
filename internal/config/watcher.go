@@ -66,7 +66,7 @@ func NewConfigWatcher(configPath, targetsPath string) (*ConfigWatcher, error) {
 	var problems []error
 	if configPath != "" {
 		cw.configFile = watch(configPath)
-		cfg, err := loadConfigAgain(configPath)
+		cfg, err := LoadAppConfig(configPath)
 		if err != nil {
 			problems = append(problems, fmt.Errorf("failed to load app config %s: %w", configPath, err))
 		}
@@ -81,18 +81,6 @@ func NewConfigWatcher(configPath, targetsPath string) (*ConfigWatcher, error) {
 		cw.targets = targets
 	}
 	return cw, errors.Join(problems...)
-}
-
-// loadConfigAgain loads the app config, which the caller may have done before.
-// A pipe, which is what a shell makes of --config <(...), is empty by now.
-// That does not mean that the settings are.
-func loadConfigAgain(path string) (*AppConfig, error) {
-	if info, err := os.Stat(path); err == nil && !info.Mode().IsRegular() {
-		if _, err := readForReload(path); err != nil {
-			return nil, err
-		}
-	}
-	return LoadAppConfig(path)
 }
 
 // Start begins watching for file changes. Calling it again has no effect.

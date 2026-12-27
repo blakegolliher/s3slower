@@ -269,9 +269,14 @@ func New(cfg Config) (_ *Runner, err error) {
 		}
 	}
 
-	// Set up config watcher for hot-reload
-	if cfg.ConfigPath != "" || cfg.TargetsPath != "" {
-		cw, err := config.NewConfigWatcher(cfg.ConfigPath, cfg.TargetsPath)
+	// Set up config watcher for hot-reload. What the caller has read from a
+	// pipe, as with --config <(...), cannot be read again.
+	configPath := cfg.ConfigPath
+	if info, err := os.Stat(configPath); err == nil && !info.Mode().IsRegular() && cfg.FileSettings != nil {
+		configPath = ""
+	}
+	if configPath != "" || cfg.TargetsPath != "" {
+		cw, err := config.NewConfigWatcher(configPath, cfg.TargetsPath)
 		if err != nil {
 			// Not fatal: it is used once it has been corrected.
 			fmt.Fprintf(os.Stderr, "warning: going on without a config file: %v\n", err)
@@ -336,7 +341,7 @@ func (r *Runner) onProcessAttach(pid int, comm string, target *config.TargetConf
 	r.debugf("Matched process: pid=%d comm=%s target=%s",
 		pid, comm, target.ID)
 
-	fmt.Fprintf(os.Stderr, "Detected S3 client: %s (PID %d, target: %s)\n",
+	event.Messagef("Detected S3 client: %s (PID %d, target: %s)",
 		comm, pid, target.ID)
 
 	// Store the target association for label enrichment. The process may
@@ -613,8 +618,8 @@ func (r *Runner) Run(ctx context.Context) error {
 	if r.config.TargetPID > 0 {
 		fmt.Fprintf(os.Stderr, "  Target PID: %d\n", r.config.TargetPID)
 	}
-	if r.config.MinLatencyMs > 0 {
-		fmt.Fprintf(os.Stderr, "  Min latency: %dms\n", r.config.MinLatencyMs)
+	if ms := r.MinLatencyMs(); ms > 0 {
+		fmt.Fprintf(os.Stderr, "  Min latency: %dms\n", ms)
 	}
 	if r.logger != nil {
 		fmt.Fprintf(os.Stderr, "  Logging to: %s\n", r.config.LogDir)
@@ -947,7 +952,7 @@ func (r *Runner) isLocalEndpoint(endpoint string) bool {
 // debugf prints a debug message if debug mode is enabled.
 func (r *Runner) debugf(format string, args ...interface{}) {
 	if r.debug.Load() {
-		fmt.Fprintf(os.Stderr, "[DEBUG] "+format+"\n", args...)
+		event.Messagef("[DEBUG] "+format, args...)
 	}
 }
 
