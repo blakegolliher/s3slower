@@ -63,6 +63,7 @@ type topView struct {
 	filled int // slots completed so far, up to topWindow
 	totals map[string]uint64
 	start  time.Time
+	outErr error // of the last redraw
 }
 
 func newTopView() *topView {
@@ -73,7 +74,8 @@ func newTopView() *topView {
 	return t
 }
 
-func (t *topView) add(e *event.S3Event) {
+// add counts an event and returns the error of the last redraw, if it failed.
+func (t *topView) add(e *event.S3Event) error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	s := t.slots[t.cur]
@@ -85,6 +87,7 @@ func (t *topView) add(e *event.S3Event) {
 	addTo(s.ops, op, e)
 	addTo(s.clients, client, e)
 	t.totals[op]++
+	return t.outErr
 }
 
 func addTo(m map[string]*agg, key string, e *event.S3Event) {
@@ -247,7 +250,10 @@ func (t *topView) run(out io.Writer, stop <-chan struct{}) {
 		case now := <-ticker.C:
 			t.tick()
 			// Home the cursor, clear the screen, draw.
-			fmt.Fprint(out, "\x1b[H\x1b[2J"+t.render(now))
+			_, err := io.WriteString(out, "\x1b[H\x1b[2J"+t.render(now))
+			t.mu.Lock()
+			t.outErr = err
+			t.mu.Unlock()
 		}
 	}
 }

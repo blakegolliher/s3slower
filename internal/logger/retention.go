@@ -144,7 +144,7 @@ func (l *RotatingLogger) pruneBackups() {
 // The errors name the operation and the file.
 func (l *RotatingLogger) report(problems []error) {
 	if err := errors.Join(problems...); err != nil {
-		l.warn(err)
+		l.logf("%v", err)
 	}
 }
 

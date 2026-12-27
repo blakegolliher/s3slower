@@ -3,6 +3,7 @@ package runner
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -103,6 +104,11 @@ type Runner struct {
 	exporter      *metrics.Exporter
 	metrics       *metrics.Metrics
 	configWatcher *config.ConfigWatcher
+
+	// Used by the event loop only.
+	terminalHealth outputHealth
+	logHealth      outputHealth
+
 	targetWatcher *watcher.TargetWatcher
 
 	// s3Endpoints is Config.S3Endpoints, cleaned up.
@@ -149,15 +155,17 @@ type Runner struct {
 	localAddrs   map[string]bool
 }
 
-// New creates a new runner.
-func New(cfg Config) (*Runner, error) {
+// New creates a new runner. It opens the request log and watches the config
+// files; Close releases them, whether or not Run was called. If New fails it
+// has released them itself.
+func New(cfg Config) (_ *Runner, err error) {
 	if _, err := ebpf.PerfBufferBytes(cfg.PerfBufferKB); err != nil {
 		return nil, err
 	}
 
-	hn, err := os.Hostname()
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "warning: failed to read hostname: %v\n", err)
+	hn, hostErr := os.Hostname()
+	if hostErr != nil {
+		fmt.Fprintf(os.Stderr, "warning: failed to read hostname: %v\n", hostErr)
 	}
 	r := &Runner{
 		config:       cfg,
@@ -165,6 +173,11 @@ func New(cfg Config) (*Runner, error) {
 		minLatencyMs: cfg.MinLatencyMs,
 		localAddrs:   collectLocalAddrsFast(hn),
 	}
+	defer func() {
+		if err != nil {
+			err = errors.Join(err, r.Close())
+		}
+	}()
 	go r.resolveLocalAddrsBackground()
 
 	var rejected []string
@@ -204,11 +217,13 @@ func New(cfg Config) (*Runner, error) {
 			MaxBackups: cfg.LogMaxBackups,
 		}
 		l, err := logger.NewRotatingLogger(logCfg)
-		if err != nil {
-			// Non-fatal: warn and continue without logging
-			fmt.Fprintf(os.Stderr, "warning: failed to create logger: %v\n", err)
-		} else {
+		switch {
+		case err == nil:
 			r.logger = l
+		case r.terminal == nil && !cfg.EnablePrometheus:
+			return nil, fmt.Errorf("%w: %s: %w", errNoOutput, logName, err)
+		default:
+			fmt.Fprintf(os.Stderr, "warning: no %s will be written: %v\n", logName, err)
 		}
 	}
 
@@ -510,14 +525,11 @@ func (r *Runner) Run(ctx context.Context) error {
 	}
 	fmt.Fprintln(os.Stderr)
 
-	// Write headers
+	r.writeHeaders()
+	defer r.summarizeOutputs()
 	if r.terminal != nil {
-		r.terminal.WriteHeader()
 		r.terminal.Start()
 		defer r.terminal.Stop()
-	}
-	if r.logger != nil {
-		r.logger.WriteHeader()
 	}
 
 	// Start Prometheus server if enabled
@@ -566,87 +578,82 @@ func (r *Runner) Run(ctx context.Context) error {
 			if !ok {
 				return nil
 			}
-			r.handleEvent(evt)
+			if err := r.handleEvent(evt); err != nil {
+				return err
+			}
 		}
 	}
 }
 
-// handleEvent processes a single event.
-func (r *Runner) handleEvent(evt *event.S3Event) {
+// handleEvent reports a request, unless a filter leaves it out. It returns an
+// error only when no output can be written any more.
+func (r *Runner) handleEvent(evt *event.S3Event) error {
 	r.debugf("Event: pid=%d method=%s op=%s bucket=%s endpoint=%s s3=%v latency=%.2fms",
 		evt.PID, evt.Method, evt.Operation, evt.Bucket, evt.Endpoint, evt.IsS3Traffic, evt.LatencyMs)
 
 	if len(r.watch) > 0 && !r.watch[evt.Comm] && !r.watch[evt.Process] && !r.watch[evt.ClientType] {
-		return
+		return nil
 	}
 
 	// Skip clearly non-HTTP traffic (no method, no bucket, no S3 markers)
 	if evt.Bucket == "" && evt.Operation == "UNKNOWN" && !evt.IsS3Traffic {
-		return
+		return nil
 	}
 
 	// Check against current min latency filter (from hot-reload)
 	minLatency := r.MinLatencyMs()
 	if minLatency > 0 && evt.LatencyMs < float64(minLatency) {
-		return // Skip events below the threshold
+		return nil
 	}
 
 	// Filter non-S3 traffic. The BPF captures ALL HTTP traffic system-wide
 	// including Prometheus scrapes, Grafana queries, OTel pushes, dnf, health checks.
 	if !r.isLikelyS3Event(evt) {
-		return
+		return nil
 	}
 
-	// Write to terminal
-	if r.terminal != nil {
-		r.terminal.WriteEvent(evt)
-	}
+	return r.report(evt)
+}
 
-	// Write to log file
-	if r.logger != nil {
-		r.logger.WriteEvent(evt)
+// recordMetrics adds a request to the Prometheus metrics.
+func (r *Runner) recordMetrics(evt *event.S3Event) {
+	labels := map[string]string{
+		"comm":         evt.ClientType,
+		"s3_operation": string(evt.Operation),
 	}
-
-	// Record Prometheus metrics
-	if r.metrics != nil {
-		labels := map[string]string{
-			"comm":         evt.ClientType,
-			"s3_operation": string(evt.Operation),
+	for _, k := range r.optionalLabelKeys {
+		switch k {
+		case "bucket":
+			labels["bucket"] = evt.Bucket
+		case "endpoint":
+			labels["endpoint"] = evt.Endpoint
 		}
-		for _, k := range r.optionalLabelKeys {
-			switch k {
-			case "bucket":
-				labels["bucket"] = evt.Bucket
-			case "endpoint":
-				labels["endpoint"] = evt.Endpoint
-			}
-		}
-
-		// Pre-fill every registered extra-label key so the call to
-		// CounterVec.With below never panics with cardinality mismatch.
-		// Events from PIDs not in targetLabels (startup race, non-target
-		// traffic that slips past isLikelyS3Event, or a target without
-		// its own prom_labels) get empty strings for the missing keys.
-		r.mu.RLock()
-		perPID := r.targetLabels[evt.PID]
-		for _, k := range r.extraLabelKeys {
-			if v, ok := perPID[k]; ok {
-				labels[k] = v
-			} else {
-				labels[k] = ""
-			}
-		}
-		r.mu.RUnlock()
-
-		r.metrics.RecordRequest(
-			labels,
-			evt.LatencyMs,
-			int64(evt.RequestSize),
-			int64(evt.ResponseSize),
-			evt.IsError,
-			evt.StatusCode,
-		)
 	}
+
+	// Pre-fill every registered extra-label key so the call to
+	// CounterVec.With below never panics with cardinality mismatch.
+	// Events from PIDs not in targetLabels (startup race, non-target
+	// traffic that slips past isLikelyS3Event, or a target without
+	// its own prom_labels) get empty strings for the missing keys.
+	r.mu.RLock()
+	perPID := r.targetLabels[evt.PID]
+	for _, k := range r.extraLabelKeys {
+		if v, ok := perPID[k]; ok {
+			labels[k] = v
+		} else {
+			labels[k] = ""
+		}
+	}
+	r.mu.RUnlock()
+
+	r.metrics.RecordRequest(
+		labels,
+		evt.LatencyMs,
+		int64(evt.RequestSize),
+		int64(evt.ResponseSize),
+		evt.IsError,
+		evt.StatusCode,
+	)
 }
 
 // startPrometheusServer starts the Prometheus HTTP server.
@@ -839,7 +846,8 @@ func (r *Runner) debugf(format string, args ...interface{}) {
 	}
 }
 
-// Close cleans up resources.
+// Close releases everything New acquired. Calling it again does nothing. The
+// error is that of the request log, whose last lines may not be on disk.
 func (r *Runner) Close() error {
 	if r.exporter != nil {
 		r.exporter.Stop()
@@ -854,8 +862,9 @@ func (r *Runner) Close() error {
 		r.pipeline.Stop()
 	}
 	if r.logger != nil {
-		r.logger.Sync()
-		r.logger.Close()
+		if err := errors.Join(r.logger.Sync(), r.logger.Close()); err != nil {
+			return fmt.Errorf("%s: %w", logName, err)
+		}
 	}
 	return nil
 }

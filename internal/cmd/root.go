@@ -3,6 +3,7 @@ package cmd
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -217,15 +218,7 @@ to enable metrics collection.`,
 			cfg.ConfigPath = configFile
 			cfg.TargetsPath = targetsFile
 
-			// Create and run
-			r, err := runner.New(cfg)
-			if err != nil {
-				return fmt.Errorf("failed to create runner: %w", err)
-			}
-			defer r.Close()
-
-			ctx := context.Background()
-			return r.Run(ctx)
+			return trace(context.Background(), cfg)
 		},
 	}
 
@@ -293,14 +286,7 @@ The tracer will automatically detect the TLS library used.`,
 				cfg.LogDir = logDir
 			}
 
-			r, err := runner.New(cfg)
-			if err != nil {
-				return fmt.Errorf("failed to create runner: %w", err)
-			}
-			defer r.Close()
-
-			ctx := context.Background()
-			return r.Run(ctx)
+			return trace(context.Background(), cfg)
 		},
 	}
 
@@ -315,4 +301,14 @@ The tracer will automatically detect the TLS library used.`,
 		"S3 endpoints that are also reached as <bucket>.<endpoint> (e.g., s3.example.com); AWS needs none")
 
 	return cmd
+}
+
+// trace runs the tracer until it is interrupted or fails.
+func trace(ctx context.Context, cfg runner.Config) (err error) {
+	r, err := runner.New(cfg)
+	if err != nil {
+		return fmt.Errorf("failed to create runner: %w", err)
+	}
+	defer func() { err = errors.Join(err, r.Close()) }()
+	return r.Run(ctx)
 }

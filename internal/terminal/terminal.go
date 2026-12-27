@@ -30,8 +30,12 @@ type Writer struct {
 	maxURLLen     int
 	headerPrinted bool
 
+	// torn is set while the output ends in part of a record.
+	torn bool
+
 	top     *topView
 	topStop chan struct{}
+	topDone chan struct{}
 }
 
 // NewWriter creates a new terminal writer.
@@ -57,35 +61,48 @@ func NewWriter(out io.Writer, mode OutputMode, maxURLLen int) *Writer {
 // background work.
 func (w *Writer) Start() {
 	if w.top != nil && w.topStop == nil {
-		w.topStop = make(chan struct{})
-		go w.top.run(w.out, w.topStop)
+		stop, done := make(chan struct{}), make(chan struct{})
+		w.topStop, w.topDone = stop, done
+		go func() {
+			defer close(done)
+			w.top.run(w.out, stop)
+		}()
 	}
 }
 
-// Stop ends periodic redraws started by Start.
+// Stop ends the redraws started by Start. A redraw that is under way is
+// waited for: nothing is written once Stop has returned.
 func (w *Writer) Stop() {
 	if w.topStop != nil {
 		close(w.topStop)
-		w.topStop = nil
+		<-w.topDone
+		w.topStop, w.topDone = nil, nil
 	}
 }
 
-// WriteHeader writes the table header.
-func (w *Writer) WriteHeader() {
+// WriteHeader writes the table header, the first time it is called. The other
+// formats have none.
+func (w *Writer) WriteHeader() error {
 	if w.headerPrinted {
-		return
+		return nil
 	}
-
-	switch w.mode {
-	case OutputModeTable:
-		w.writeTableHeader()
-	case OutputModeSimple:
-		// No header for simple mode
-	case OutputModeJSON, OutputModeTop:
-		// No header
-	}
-
 	w.headerPrinted = true
+	if w.mode != OutputModeTable {
+		return nil
+	}
+	return w.write(tableHeader())
+}
+
+// write sends one whole record to the output in a single call, so that a
+// failure cannot leave half of what one call wrote mixed with another's. If
+// the last record was cut short, this one starts on a line of its own.
+func (w *Writer) write(record string) error {
+	if w.torn {
+		record = "\n" + record
+	}
+	n, err := io.WriteString(w.out, record)
+	w.torn = err != nil && (n > 0 || w.torn)
+	return err
 }
 
 // Table column widths.
@@ -95,28 +112,28 @@ const (
 	endpointWidth = 22
 )
 
-func (w *Writer) writeTableHeader() {
-	fmt.Fprintf(w.out, "%-12s %-*s %-8s %4s %10s %9s %-*s %-*s %s\n",
+func tableHeader() string {
+	return fmt.Sprintf("%-12s %-*s %-8s %4s %10s %9s %-*s %-*s %s\n%s\n",
 		"TIME", procWidth, "PROC", "OP", "STAT", "BYTES", "LAT(ms)",
-		bucketWidth, "BUCKET", endpointWidth, "ENDPOINT", "KEY")
-	fmt.Fprintf(w.out, "%s\n", strings.Repeat("-", 130))
+		bucketWidth, "BUCKET", endpointWidth, "ENDPOINT", "KEY",
+		strings.Repeat("-", 130))
 }
 
-// WriteEvent writes a single event.
-func (w *Writer) WriteEvent(e *event.S3Event) {
+// WriteEvent writes a single event. In the top view, which is drawn once a
+// second, it returns the error of the last redraw.
+func (w *Writer) WriteEvent(e *event.S3Event) error {
 	switch w.mode {
-	case OutputModeTable:
-		w.writeTableEvent(e)
 	case OutputModeSimple:
-		w.writeSimpleEvent(e)
+		return w.writeSimpleEvent(e)
 	case OutputModeJSON:
-		w.writeJSONEvent(e)
+		return w.writeJSONEvent(e)
 	case OutputModeTop:
-		w.top.add(e)
+		return w.top.add(e)
 	}
+	return w.writeTableEvent(e)
 }
 
-func (w *Writer) writeTableEvent(e *event.S3Event) {
+func (w *Writer) writeTableEvent(e *event.S3Event) error {
 	timeStr := e.Timestamp.Format("15:04:05.000")
 
 	key := truncateLeft(displayKey(e), w.maxURLLen)
@@ -146,7 +163,7 @@ func (w *Writer) writeTableEvent(e *event.S3Event) {
 		displayBytes = e.RequestSize
 	}
 
-	fmt.Fprintf(w.out, "%-12s %-*s %-8s %4s %10d %9.2f %-*s %-*s %s\n",
+	return w.write(fmt.Sprintf("%-12s %-*s %-8s %4s %10d %9.2f %-*s %-*s %s\n",
 		timeStr,
 		procWidth, truncateRight(proc, procWidth),
 		operation,
@@ -156,7 +173,7 @@ func (w *Writer) writeTableEvent(e *event.S3Event) {
 		bucketWidth, truncateRight(e.Bucket, bucketWidth),
 		endpointWidth, truncateRight(e.Endpoint, endpointWidth),
 		key,
-	)
+	))
 }
 
 // displayKey returns the object key for the KEY column: the path after the
@@ -194,15 +211,15 @@ func truncateLeft(s string, n int) string {
 	return "..." + s[len(s)-(n-3):]
 }
 
-func (w *Writer) writeSimpleEvent(e *event.S3Event) {
-	fmt.Fprintf(w.out, "%s %d %s %s %s %.2fms\n",
+func (w *Writer) writeSimpleEvent(e *event.S3Event) error {
+	return w.write(fmt.Sprintf("%s %d %s %s %s %.2fms\n",
 		e.Timestamp.Format(time.RFC3339),
 		e.PID,
 		e.Comm,
 		e.Method,
 		e.Path,
 		e.LatencyMs,
-	)
+	))
 }
 
 // jsonEvent is the JSON representation of an S3 event.
@@ -226,7 +243,7 @@ type jsonEvent struct {
 	ClientType   string  `json:"client_type,omitempty"`
 }
 
-func (w *Writer) writeJSONEvent(e *event.S3Event) {
+func (w *Writer) writeJSONEvent(e *event.S3Event) error {
 	je := jsonEvent{
 		Timestamp:    e.Timestamp.Format(time.RFC3339Nano),
 		PID:          e.PID,
@@ -249,10 +266,9 @@ func (w *Writer) writeJSONEvent(e *event.S3Event) {
 
 	data, err := json.Marshal(je)
 	if err != nil {
-		return
+		return err
 	}
-	w.out.Write(data)
-	w.out.Write([]byte("\n"))
+	return w.write(string(data) + "\n")
 }
 
 // abbreviateOp returns a shortened (at most 8 characters) operation name

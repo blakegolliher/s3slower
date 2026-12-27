@@ -25,12 +25,12 @@ func writeFile(t *testing.T, dir, name string, mode os.FileMode, modTime time.Ti
 
 // newTestLogger returns a logger in dir that reports its maintenance
 // problems to the returned slice.
-func newTestLogger(t *testing.T, dir, prefix string, backups int) (*RotatingLogger, *[]error) {
+func newTestLogger(t *testing.T, dir, prefix string, backups int) (*RotatingLogger, *[]string) {
 	t.Helper()
-	problems := &[]error{}
+	problems := &[]string{}
 	l, err := NewRotatingLogger(Config{
 		Dir: dir, Prefix: prefix, MaxBackups: backups,
-		Warn: func(err error) { *problems = append(*problems, err) },
+		Logf: func(format string, args ...any) { *problems = append(*problems, fmt.Sprintf(format, args...)) },
 	})
 	require.NoError(t, err)
 	t.Cleanup(func() { l.Close() })
@@ -211,7 +211,7 @@ func TestRetentionKeepsAnotherInstancesActiveFile(t *testing.T) {
 func TestFailedRotationKeepsLogging(t *testing.T) {
 	dir := t.TempDir()
 	backup := writeFile(t, dir, "test_2026-01-01_00-00-00.log", 0o640, time.Unix(100, 0))
-	l, _ := newTestLogger(t, dir, "test", 1)
+	l, problems := newTestLogger(t, dir, "test", 1)
 	active := l.currentFile.Name()
 	require.NoError(t, l.WriteEvent(event.NewS3Event()))
 	l.maxSize = 1
@@ -224,12 +224,17 @@ func TestFailedRotationKeepsLogging(t *testing.T) {
 	l.open = func(string, int, os.FileMode) (*os.File, error) { opens++; return nil, fail }
 
 	for range 3 {
-		require.ErrorIs(t, l.WriteEvent(event.NewS3Event()), fail)
+		require.NoError(t, l.WriteEvent(event.NewS3Event()), "the line is in the log")
 	}
-	assert.Equal(t, 1, opens, "the open is not retried for every event")
+	now = now.Add(rotateRetryInterval)
+	require.NoError(t, l.WriteEvent(event.NewS3Event()))
+	assert.Equal(t, 2, opens, "the open is retried, but not for every event")
+	require.Len(t, *problems, 1, "said once")
+	assert.Contains(t, (*problems)[0], fail.Error())
+	assert.Contains(t, (*problems)[0], active)
 	content, err := os.ReadFile(active)
 	require.NoError(t, err)
-	assert.Equal(t, 4, countLines(content), "no line is lost")
+	assert.Equal(t, 5, countLines(content), "no line is lost")
 	assert.FileExists(t, backup)
 
 	l.open = realOpen
@@ -237,6 +242,28 @@ func TestFailedRotationKeepsLogging(t *testing.T) {
 	require.NoError(t, l.WriteEvent(event.NewS3Event()))
 	assert.NotEqual(t, active, l.currentFile.Name())
 	assert.NoFileExists(t, backup)
+	require.Len(t, *problems, 2)
+	assert.Contains(t, (*problems)[1], l.currentFile.Name(), "and that it works again")
+}
+
+// A line the disk had room for only part of must not take the next one with
+// it, and the caller has to hear of it.
+func TestLineAfterAFailedWriteStartsAfresh(t *testing.T) {
+	dir := t.TempDir()
+	l, _ := newTestLogger(t, dir, "test", 1)
+	path := l.currentFile.Name()
+	_, err := l.currentFile.WriteString("2026-01-01 half a li")
+	require.NoError(t, err)
+	l.torn = true // as write leaves it after a short write
+
+	require.NoError(t, l.WriteEvent(event.NewS3Event()))
+	require.NoError(t, l.WriteEvent(event.NewS3Event()))
+	content, err := os.ReadFile(path)
+	require.NoError(t, err)
+	assert.Equal(t, 3, countLines(content), "%s", content)
+
+	require.NoError(t, l.currentFile.Close())
+	assert.ErrorIs(t, l.WriteEvent(event.NewS3Event()), os.ErrClosed)
 }
 
 // A file that cannot be tightened or removed is named, and does not keep
@@ -256,9 +283,8 @@ func TestMaintenanceProblemsAreReported(t *testing.T) {
 	l.pruneBackups()
 
 	require.Len(t, *problems, 1)
-	assert.ErrorContains(t, (*problems)[0], "remove")
-	assert.ErrorContains(t, (*problems)[0], stuck)
-	assert.ErrorIs(t, (*problems)[0], os.ErrPermission)
+	assert.Contains(t, (*problems)[0], "remove "+stuck)
+	assert.Contains(t, (*problems)[0], os.ErrPermission.Error())
 }
 
 func countLines(b []byte) int {

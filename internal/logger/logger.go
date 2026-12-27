@@ -2,7 +2,6 @@
 package logger
 
 import (
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -33,12 +32,14 @@ type RotatingLogger struct {
 	currentFile *os.File
 	currentSize int64
 
-	warn func(error) // told about maintenance that failed
+	// torn is set while the file ends in part of a line.
+	torn bool
 
-	// rotateErr is why the last rotation failed, and rotateAt when to try
-	// again. Until then lines go to the current file, however large.
-	rotateErr error
-	rotateAt  time.Time
+	logf func(format string, args ...any)
+
+	// rotateAt is when to try again after a rotation that failed. Until
+	// then lines go to the current file, however large. Zero otherwise.
+	rotateAt time.Time
 
 	// Replaced by tests.
 	now  func() time.Time
@@ -56,9 +57,11 @@ type Config struct {
 	MaxSizeMB  int    // Max size in MB before rotation
 	MaxBackups int    // Number of old (closed) logs to keep
 
-	// Warn is told about old logs that could not be tightened or removed.
-	// It is called with the logger locked. Nil prints to stderr.
-	Warn func(error)
+	// Logf is told what went wrong in looking after the files: a log that
+	// could not be rotated, an old one that could not be removed. No line
+	// is lost to these; WriteEvent returns the errors that lose one. It
+	// is called with the logger locked. Nil prints to stderr.
+	Logf func(format string, args ...any)
 }
 
 // NewRotatingLogger creates a new rotating logger.
@@ -82,8 +85,10 @@ func NewRotatingLogger(cfg Config) (*RotatingLogger, error) {
 		return nil, fmt.Errorf("failed to create log directory: %w", err)
 	}
 
-	if cfg.Warn == nil {
-		cfg.Warn = func(err error) { fmt.Fprintf(os.Stderr, "warning: request log: %v\n", err) }
+	if cfg.Logf == nil {
+		cfg.Logf = func(format string, args ...any) {
+			fmt.Fprintf(os.Stderr, "request log: "+format+"\n", args...)
+		}
 	}
 
 	l := &RotatingLogger{
@@ -91,7 +96,7 @@ func NewRotatingLogger(cfg Config) (*RotatingLogger, error) {
 		prefix:     cfg.Prefix,
 		maxSize:    int64(cfg.MaxSizeMB) * 1024 * 1024,
 		maxBackups: cfg.MaxBackups,
-		warn:       cfg.Warn,
+		logf:       cfg.Logf,
 		now:        time.Now,
 		open:       os.OpenFile,
 	}
@@ -138,35 +143,35 @@ func (l *RotatingLogger) openNewFile() (*os.File, int64, error) {
 }
 
 // rotate moves on to a new file once the current one is full. If none can be
-// opened the current one stays in use, and the reason is returned for every
-// line until a later attempt succeeds.
-func (l *RotatingLogger) rotate() error {
-	if l.currentSize < l.maxSize {
-		return nil
-	}
-	if l.rotateErr != nil && l.now().Before(l.rotateAt) {
-		return l.rotateErr
+// opened the current one stays in use until a later attempt succeeds.
+func (l *RotatingLogger) rotate() {
+	if l.currentSize < l.maxSize || l.now().Before(l.rotateAt) {
+		return
 	}
 
 	f, size, err := l.openNewFile()
 	if err != nil {
-		l.rotateErr = fmt.Errorf("cannot rotate the log, still writing to %s: %w", l.currentFile.Name(), err)
+		if l.rotateAt.IsZero() {
+			l.logf("cannot rotate, still writing to %s: %v", l.currentFile.Name(), err)
+		}
 		l.rotateAt = l.now().Add(rotateRetryInterval)
-		return l.rotateErr
+		return
 	}
-	old := l.currentFile
-	l.currentFile, l.currentSize, l.rotateErr = f, size, nil
-	if err := old.Close(); err != nil {
-		l.warn(err)
+	if !l.rotateAt.IsZero() {
+		l.logf("rotated after earlier failures, now writing to %s", f.Name())
+		l.rotateAt = time.Time{}
 	}
+	if err := l.currentFile.Close(); err != nil {
+		l.logf("%v", err)
+	}
+	l.currentFile, l.currentSize, l.torn = f, size, false
 	// Only now, with the new file open: a rotation that failed must not
 	// have cost a backup.
 	l.pruneBackups()
-	return nil
 }
 
-// WriteEvent writes an event to the log file. An error means that the line
-// was not written, or that it was but the log could not be rotated.
+// WriteEvent writes an event to the log file. An error means that its line is
+// not in the log, or not all of it.
 func (l *RotatingLogger) WriteEvent(e *event.S3Event) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -174,10 +179,20 @@ func (l *RotatingLogger) WriteEvent(e *event.S3Event) error {
 	if l.currentFile == nil {
 		return os.ErrClosed
 	}
-	rotateErr := l.rotate()
-	n, err := l.currentFile.WriteString(l.formatEvent(e))
+	l.rotate()
+	return l.write(l.formatEvent(e))
+}
+
+// write appends one record in a single call. If the last one was cut short,
+// by a full disk say, this one starts on a line of its own.
+func (l *RotatingLogger) write(record string) error {
+	if l.torn {
+		record = "\n" + record
+	}
+	n, err := l.currentFile.WriteString(record)
 	l.currentSize += int64(n)
-	return errors.Join(err, rotateErr)
+	l.torn = err != nil && (n > 0 || l.torn)
+	return err
 }
 
 // logLineFormat is shared by the header and event lines so they align.
@@ -243,9 +258,7 @@ func (l *RotatingLogger) WriteHeader() error {
 	if l.currentFile == nil {
 		return os.ErrClosed
 	}
-	n, err := l.currentFile.WriteString(header + separator)
-	l.currentSize += int64(n)
-	return err
+	return l.write(header + separator)
 }
 
 // Close closes the logger.

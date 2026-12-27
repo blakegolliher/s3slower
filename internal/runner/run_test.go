@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -55,15 +56,32 @@ func startRunner(t *testing.T, r *Runner) (tracer *ebpf.MockTracer, out *syncBuf
 // startRunnerWithOutput is startRunner with the output format of choice.
 func startRunnerWithOutput(t *testing.T, r *Runner, mode terminal.OutputMode) (tracer *ebpf.MockTracer, out *syncBuffer, stop func() error) {
 	t.Helper()
+	out = &syncBuffer{}
+	tracer, done, cancel := startRunnerTo(t, r, out, mode)
+	return tracer, out, func() error {
+		cancel()
+		select {
+		case err := <-done:
+			return err
+		case <-time.After(5 * time.Second):
+			t.Fatal("Run did not return after cancel")
+			return nil
+		}
+	}
+}
 
+// startRunnerTo runs r with a mock tracer and its terminal output going to
+// out. It returns once the pipeline is running; done receives Run's error.
+func startRunnerTo(t *testing.T, r *Runner, out io.Writer, mode terminal.OutputMode) (tracer *ebpf.MockTracer, done <-chan error, cancel func()) {
+	t.Helper()
 	tracer = ebpf.NewMockTracer()
 	r.newPipeline = func(cfg ebpf.PipelineConfig) (*ebpf.Pipeline, error) {
 		return ebpf.NewPipelineWithTracer(tracer, ebpf.NewMockLibraryFinder(), cfg), nil
 	}
-	out = &syncBuffer{}
 	r.terminal = terminal.NewWriter(out, mode, 0)
 
 	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
 	runErr := make(chan error, 1)
 	go func() { runErr <- r.Run(ctx) }()
 
@@ -72,18 +90,7 @@ func startRunnerWithOutput(t *testing.T, r *Runner, mode terminal.OutputMode) (t
 		defer r.mu.RUnlock()
 		return r.pipeline != nil
 	}, 5*time.Second, 5*time.Millisecond, "Run did not start the pipeline")
-
-	stop = func() error {
-		cancel()
-		select {
-		case err := <-runErr:
-			return err
-		case <-time.After(5 * time.Second):
-			t.Fatal("Run did not return after cancel")
-			return nil
-		}
-	}
-	return tracer, out, stop
+	return tracer, runErr, cancel
 }
 
 // s3Request builds the event the kernel reports for one S3 request.
