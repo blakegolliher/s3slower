@@ -2,11 +2,13 @@ package ebpf
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -433,4 +435,19 @@ func TestSkippedFilesAreBounded(t *testing.T) {
 	}
 	_, latest := pipeline.goSkipped[fileKey{ino: maxGoSkipped * 2}]
 	assert.True(t, latest)
+}
+
+// Any user can give a program such a name.
+func TestMessagesShowProgramNamesAsText(t *testing.T) {
+	p := newPipeline(NewMockTracer(), NewMockLibraryFinder(), PipelineConfig{Mode: ProbeModeAuto, Debug: true})
+	p.goTiming.retry = time.Hour
+	stderr := captureStderr(t, func() {
+		p.goMu.Lock()
+		defer p.goMu.Unlock()
+		p.retryGoFile(fileKey{}, "/tmp/x\x1b[2J\ny", errors.New("no"))
+		p.retryGoFile(fileKey{}, "/tmp/x\x1b[2J\ny", errors.New("no"))
+	})
+	assert.Contains(t, stderr, `HTTPS requests from /tmp/x\x1b[2J\ny are not traced for now`)
+	assert.NotContains(t, stderr, "\x1b")
+	assert.Equal(t, 2, strings.Count(stderr, "\n"), stderr)
 }

@@ -4,10 +4,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
 	"strings"
 
 	"github.com/cilium/ebpf/link"
+
+	"github.com/s3slower/s3slower/internal/event"
 )
 
 // Probes go on in groups. Those of a group are of use only together: a read
@@ -147,7 +148,7 @@ func attachGroups(groups []probeGroup, attach func(probe) (io.Closer, error)) ([
 			// A library without the function is an older one, whose
 			// programs do not call it either.
 			if !errors.Is(err, link.ErrNoSymbol) {
-				fmt.Fprintf(os.Stderr, "warning: %v\n", err)
+				event.Messagef("warning: %v", err)
 			}
 			continue
 		}

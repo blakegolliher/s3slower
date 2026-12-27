@@ -585,7 +585,7 @@ func TestOneLinePerEvent(t *testing.T) {
 	require.NoError(t, err)
 	defer l.Close()
 	line := l.formatEvent(&event.S3Event{
-		Comm: "a\nb", Method: "GET\t", Bucket: "b\nc", Endpoint: "h\x1b[2J", Path: "/b/k\r\nx\xff", Range: "bytes=0-1\n",
+		Comm: "a\nb", Method: "GET\t\x1b", Bucket: "b\nc", Endpoint: "h\x1b[2J", Path: "/b/k\r\nx\xff", Range: "bytes=0-1\n",
 	})
 	assert.Equal(t, 1, strings.Count(line, "\n"))
 	assert.True(t, strings.HasSuffix(line, "| /b/k\\r\\nx\\xff [bytes=0-1\\n]\n"), line)

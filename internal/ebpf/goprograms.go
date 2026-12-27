@@ -13,6 +13,8 @@ import (
 	"strconv"
 	"syscall"
 	"time"
+
+	"github.com/s3slower/s3slower/internal/event"
 )
 
 // goTiming is how often s3slower looks after the Go programs. Tests have less
@@ -127,8 +129,8 @@ func (p *Pipeline) onExecLoss(count uint64) {
 	p.execsMissed.Add(count)
 	p.debugf("Missed the start of %d programs, looking through the processes", count)
 	p.execsMissedAt.Do(func() {
-		fmt.Fprintf(os.Stderr, "warning: more programs are being started than can be followed. Go programs among those missed "+
-			"are looked for, but not found if they ended at once; further cases are reported with --debug only\n")
+		event.Messagef("warning: more programs are being started than can be followed. Go programs among those missed " +
+			"are looked for, but not found if they ended at once; further cases are reported with --debug only")
 	})
 	p.requestScan()
 }
@@ -218,9 +220,9 @@ func (p *Pipeline) couldNotOpen(exe string, err error) {
 	}
 	p.debugf("Cannot read %s: %v", name, err)
 	p.unreadableOnce.Do(func() {
-		fmt.Fprintf(os.Stderr, "warning: cannot read %s (%v). Go programs that cannot be read are not traced; "+
+		event.Messagef("warning: cannot read %s (%v). Go programs that cannot be read are not traced; "+
 			"s3slower needs to run as root with CAP_SYS_PTRACE and CAP_DAC_READ_SEARCH to read every program. "+
-			"Others it cannot read are listed with --debug only.\n", name, unwrapPathError(err))
+			"Others it cannot read are listed with --debug only.", name, unwrapPathError(err))
 	})
 }
 
@@ -288,7 +290,7 @@ func (p *Pipeline) traceFile(f *os.File, name string) {
 			return
 		}
 		// What is in the file will not change with time.
-		fmt.Fprintf(os.Stderr, "warning: HTTPS requests from %s will not be traced: %v\n", name, err)
+		event.Messagef("warning: HTTPS requests from %s will not be traced: %v", name, err)
 		p.skipGoFile(key)
 		return
 	}
@@ -300,7 +302,7 @@ func (p *Pipeline) traceFile(f *os.File, name string) {
 	}
 	if _, ok := p.goFailed[key]; ok {
 		delete(p.goFailed, key)
-		fmt.Fprintf(os.Stderr, "HTTPS requests from %s are traced now\n", name)
+		event.Messagef("HTTPS requests from %s are traced now", name)
 	}
 
 	// The same file with other contents was rewritten in place, and the
@@ -340,13 +342,13 @@ func (p *Pipeline) retryGoFile(key fileKey, name string, err error) {
 	}
 	failure.attempts++
 	if failure.attempts >= maxGoAttempts {
-		fmt.Fprintf(os.Stderr, "warning: HTTPS requests from %s will not be traced: %v\n", name, err)
+		event.Messagef("warning: HTTPS requests from %s will not be traced: %v", name, err)
 		delete(p.goFailed, key)
 		p.skipGoFile(key)
 		return
 	}
 	if failure.attempts == 1 {
-		fmt.Fprintf(os.Stderr, "warning: HTTPS requests from %s are not traced for now: %v. Trying again\n", name, err)
+		event.Messagef("warning: HTTPS requests from %s are not traced for now: %v. Trying again", name, err)
 	} else {
 		p.debugf("Attempt %d to trace %s: %v", failure.attempts, name, err)
 	}

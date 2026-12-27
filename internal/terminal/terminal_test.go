@@ -274,7 +274,7 @@ func TestDisplayKeyOfVirtualHostedRequests(t *testing.T) {
 // terminal as anything but text.
 func TestOneLinePerEvent(t *testing.T) {
 	hostile := &event.S3Event{
-		Comm: "a\nb", ClientType: "x\x1b[2J", Method: "GET", Operation: http.OpListPrefix,
+		Comm: "a\nb", ClientType: "x\x1b[2J", Method: "GET\n", Operation: http.OpListPrefix,
 		Bucket: "b\r\nc", Endpoint: "h\x07", Range: "bytes=0-1\n",
 		Path: "/b\r\nc?prefix=train%0Apart%1B%5B2J%FF",
 	}

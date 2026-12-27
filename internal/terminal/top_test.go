@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/s3slower/s3slower/internal/event"
 	"github.com/s3slower/s3slower/internal/http"
@@ -168,7 +169,7 @@ func TestTopViewLateSpike(t *testing.T) {
 		assert.Equal(t, "20500.0", row[1], "every request of both seconds is counted")
 	}
 	assert.Equal(t, []string{"7.00", "7.00", "7.00"}, fieldsOf(t, screen, "PUT_OBJECT")[5:8], "others are not affected")
-	assert.Contains(t, screen, "more than 20000 requests in a second, too many for percentiles")
+	assert.Contains(t, screen, "more than 20000 requests from one redraw to the next, too many for percentiles")
 
 	// Five completed seconds later both are out of the window.
 	for range topWindow {
@@ -309,4 +310,31 @@ func (s *safeBuffer) String() string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.buf.String()
+}
+
+// A terminal that takes nothing, such as one stopped with Ctrl-S, does not
+// keep s3slower from ending.
+func TestStopGivesUpOnAStuckTerminal(t *testing.T) {
+	out := &blockedOnce{entered: make(chan struct{}), release: make(chan struct{})}
+	w := NewWriter(out, OutputModeTop, 0)
+	w.stopWait = 10 * time.Millisecond
+	clock := newFakeClock(w)
+	w.Start()
+	clock.tick(time.Second)
+	<-out.entered
+	w.Stop()
+	w.Stop()
+	close(out.release)
+}
+
+// More than fits in the samples of one redraw, but not of one second.
+func TestTopViewNoteAfterADelay(t *testing.T) {
+	v := newTopView()
+	for range maxSamplesPerSlot + 1000 {
+		require.NoError(t, v.add(topEvent(http.OpGetObject, "s3go", 1, 0, 0, false)))
+	}
+	v.closeSlot(30 * time.Second)
+	screen := v.render(time.Now())
+	assert.Contains(t, screen, "- : more than 20000 requests from one redraw to the next")
+	assert.NotContains(t, screen, "in a second")
 }

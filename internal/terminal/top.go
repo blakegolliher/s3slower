@@ -118,12 +118,8 @@ func (t *topView) add(e *event.S3Event) error {
 	defer t.mu.Unlock()
 	s := t.slots[t.cur]
 	op := string(e.Operation)
-	client := e.ClientType
-	if client == "" {
-		client = e.Comm
-	}
 	addTo(s.ops, op, e)
-	addTo(s.clients, client, e)
+	addTo(s.clients, e.ClientName(), e)
 	t.totals[op]++
 	return t.outErr
 }
@@ -208,7 +204,7 @@ func (t *topView) render(now time.Time) string {
 	b.WriteString("\n")
 	writeTable(&b, "CLIENT", sortRows(clients), secs, nil)
 	if !allComplete(ops) || !allComplete(clients) {
-		fmt.Fprintf(&b, "\n- : more than %d requests in a second, too many for percentiles. Everything else is exact.\n",
+		fmt.Fprintf(&b, "\n- : more than %d requests from one redraw to the next, too many for percentiles. Everything else is exact.\n",
 			maxSamplesPerSlot)
 	}
 	b.WriteString("\nGET latency = time to first byte; PUT/part latency includes the upload.  Ctrl-C to quit.\n")

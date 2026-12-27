@@ -14,6 +14,8 @@ import (
 	"github.com/cilium/ebpf/link"
 	"github.com/cilium/ebpf/perf"
 	"github.com/cilium/ebpf/rlimit"
+
+	"github.com/s3slower/s3slower/internal/event"
 )
 
 // BPF config map keys
@@ -421,7 +423,7 @@ func (t *BPFTracer) Start(callback EventCallback) error {
 	// the tracepoint is unavailable; the LRU maps still bound the state).
 	if prog, ok := t.collection.Programs["tracepoint_exit"]; ok {
 		if tp, err := link.Tracepoint("sched", "sched_process_exit", prog, nil); err != nil {
-			fmt.Fprintf(os.Stderr, "warning: thread-exit cleanup unavailable: %v\n", err)
+			event.Messagef("warning: thread-exit cleanup unavailable: %v", err)
 		} else {
 			t.links = append(t.links, tp)
 		}

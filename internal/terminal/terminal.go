@@ -54,6 +54,8 @@ type Writer struct {
 	top     *topView
 	topStop chan struct{}
 	topDone chan struct{}
+
+	stopWait time.Duration // how long Stop waits for a redraw at most
 }
 
 // NewWriter creates a new terminal writer.
@@ -68,6 +70,7 @@ func NewWriter(out io.Writer, mode OutputMode, maxURLLen int) *Writer {
 		out:       out,
 		mode:      mode,
 		maxURLLen: maxURLLen,
+		stopWait:  time.Second,
 	}
 	if mode == OutputModeTop {
 		w.top = newTopView()
@@ -93,11 +96,16 @@ func (w *Writer) Start() {
 }
 
 // Stop ends the redraws started by Start. A redraw that is under way is
-// waited for: nothing is written once Stop has returned.
+// waited for, so that nothing is written once Stop has returned, but only for
+// a moment: a terminal that takes nothing (Ctrl-S, or a pipe nobody reads)
+// must not keep s3slower from ending.
 func (w *Writer) Stop() {
 	if w.topStop != nil {
 		close(w.topStop)
-		<-w.topDone
+		select {
+		case <-w.topDone:
+		case <-time.After(w.stopWait):
+		}
 		w.topStop, w.topDone = nil, nil
 	}
 }

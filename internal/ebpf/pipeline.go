@@ -112,7 +112,7 @@ func (p *Pipeline) SetDropCallback(cb DropCallback) {
 
 func (p *Pipeline) debugf(format string, args ...interface{}) {
 	if p.debug.Load() {
-		fmt.Fprintf(os.Stderr, "[DEBUG] [pipeline] "+format+"\n", args...)
+		event.Messagef("[DEBUG] [pipeline] "+format, args...)
 	}
 }
 
@@ -233,8 +233,8 @@ func (p *Pipeline) Start() error {
 	if findGo {
 		if err := p.tracer.WatchExec(p.onExec, p.onExecLoss); err != nil {
 			scanEvery = p.goTiming.poll
-			fmt.Fprintf(os.Stderr, "warning: cannot tell when programs are started: %v. Go programs are looked for every %s, "+
-				"and those that are gone by then are not traced\n", err, scanEvery)
+			event.Messagef("warning: cannot tell when programs are started: %v. Go programs are looked for every %s, "+
+				"and those that are gone by then are not traced", err, scanEvery)
 		}
 		p.scanGoTLS()
 	}
@@ -295,7 +295,7 @@ func (p *Pipeline) attachOlderOpenSSL(newest string) {
 		}
 		p.debugf("Also tracing OpenSSL in %s", path)
 		if err := p.tracer.AttachUprobes(path, ProbeModeOpenSSL); err != nil {
-			fmt.Fprintf(os.Stderr, "warning: failed to attach %s uprobes to %s: %v\n", ProbeModeOpenSSL, path, err)
+			event.Messagef("warning: failed to attach %s uprobes to %s: %v", ProbeModeOpenSSL, path, err)
 		}
 	}
 }
@@ -349,7 +349,7 @@ func (p *Pipeline) attachProbes() error {
 		for mode, path := range libs {
 			if err := p.tracer.AttachUprobes(path, mode); err != nil {
 				// Log but don't fail - some libraries may not be available
-				fmt.Fprintf(os.Stderr, "warning: failed to attach %s uprobes to %s: %v\n", mode, path, err)
+				event.Messagef("warning: failed to attach %s uprobes to %s: %v", mode, path, err)
 			}
 		}
 		if newest, ok := libs[ProbeModeOpenSSL]; ok {
@@ -360,7 +360,7 @@ func (p *Pipeline) attachProbes() error {
 		for _, binPath := range p.libraryFinder.FindStaticBinaries() {
 			p.debugf("Found statically-linked SSL binary: %s", binPath)
 			if err := p.tracer.AttachUprobes(binPath, ProbeModeOpenSSL); err != nil {
-				fmt.Fprintf(os.Stderr, "warning: failed to attach uprobes to %s: %v\n", binPath, err)
+				event.Messagef("warning: failed to attach uprobes to %s: %v", binPath, err)
 			}
 		}
 
