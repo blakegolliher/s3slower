@@ -1,9 +1,12 @@
 package ebpf
 
 import (
+	"bytes"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
+	"strings"
 	"testing"
 
 	"github.com/cilium/ebpf/link"
@@ -221,4 +224,40 @@ func TestLibraryProbesSeeConnectionsEnd(t *testing.T) {
 		}
 		assert.Equal(t, []string{function}, found, "%v", mode)
 	}
+}
+
+// What cannot be decoded is counted, a buffer that fails is read again, and
+// neither fills the screen.
+func TestReadEventsAccountsForEverySample(t *testing.T) {
+	var valid bytes.Buffer
+	require.NoError(t, binary.Write(&valid, binary.LittleEndian, &RawEvent{PID: 7}))
+	reads := []func(*perf.Record) error{
+		func(r *perf.Record) error { *r = perf.Record{LostSamples: 5}; return nil },
+		func(*perf.Record) error { return errors.New("broken") },
+		func(*perf.Record) error { return errors.New("broken") },
+		func(r *perf.Record) error { *r = perf.Record{RawSample: make([]byte, 100)}; return nil },
+		func(r *perf.Record) error { *r = perf.Record{RawSample: nil}; return nil },
+		func(r *perf.Record) error { *r = perf.Record{RawSample: valid.Bytes()}; return nil },
+		func(*perf.Record) error { return perf.ErrClosed },
+	}
+	var pids []uint32
+	dropped := map[string]uint64{}
+	tracer := &BPFTracer{
+		stopCh:   make(chan struct{}),
+		callback: func(e *RawEvent) { pids = append(pids, e.PID) },
+		onDrop:   func(reason string, count uint64) { dropped[reason] += count },
+	}
+	tracer.wg.Add(1)
+	stderr := captureStderr(t, func() {
+		tracer.readEvents(func(r *perf.Record) error {
+			next := reads[0]
+			reads = reads[1:]
+			return next(r)
+		})
+	})
+	assert.Equal(t, []uint32{7}, pids)
+	assert.Equal(t, map[string]uint64{"perf_lost": 5, "malformed": 2}, dropped)
+	assert.Equal(t, uint64(7), tracer.Stats().EventsDropped)
+	assert.Equal(t, 1, strings.Count(stderr, "perf read error: broken"), stderr)
+	assert.Equal(t, 1, strings.Count(stderr, "a sample of 100 bytes"), stderr)
 }

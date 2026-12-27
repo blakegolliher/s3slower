@@ -43,6 +43,10 @@ const (
 	// DropReasonChannelFull — the userspace pipeline channel was full and
 	// the event was discarded rather than block the perf reader.
 	DropReasonChannelFull = "channel_full"
+
+	// DropReasonMalformed is for a sample that is not what the BPF programs
+	// send. There is no way for that to happen short of a defect.
+	DropReasonMalformed = "malformed"
 )
 
 // LatencyBucketsMs are the request-duration histogram bounds. They start

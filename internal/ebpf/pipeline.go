@@ -1,4 +1,15 @@
-// Package ebpf provides eBPF program loading and management for S3 traffic tracing.
+// Package ebpf attaches probes to system calls, TLS libraries and Go programs,
+// and turns what they capture of requests and responses into S3 events.
+//
+// The BPF programs (bpf/s3slower.c) pair each request with its response and
+// measure the time between them. Userspace works out the operation, the status
+// and the sizes from the first bytes of both, some of which are estimates.
+//
+// Pipeline is what the rest of s3slower uses. It finds what to probe, has a
+// Tracer attach the programs and read their samples, and passes events on. The
+// Tracer is a BPFTracer, or in tests a MockTracer.
+//
+// The package is for Linux on x86-64.
 package ebpf
 
 import (
@@ -490,7 +501,8 @@ func (p *Pipeline) Stop() {
 	})
 }
 
-// Events returns the channel of processed events.
+// Events returns the channel of processed events. It is closed by Stop, once
+// nothing sends to it any more.
 func (p *Pipeline) Events() <-chan *event.S3Event {
 	return p.processor.Events()
 }

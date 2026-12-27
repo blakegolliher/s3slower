@@ -1,4 +1,3 @@
-// Package ebpf provides eBPF program loading and management for S3 traffic tracing.
 package ebpf
 
 import (

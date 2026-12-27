@@ -1,4 +1,3 @@
-// Package ebpf provides eBPF program loading and management for S3 traffic tracing.
 package ebpf
 
 import (
@@ -435,29 +434,53 @@ func (t *BPFTracer) Start(callback EventCallback) error {
 
 	// Start reading events in a goroutine
 	t.wg.Add(1)
-	go t.readEvents(reader)
+	go t.readEvents(reader.ReadInto)
 
 	return nil
 }
 
-// readEvents reads events from the perf buffer until the reader is closed.
-// reader.Read blocks; closing it during Stop() is what unblocks the call
-// and returns perf.ErrClosed, so shutdown exits cleanly. Any other error
-// logs once and backs off briefly so a wedged ring can't busy-spin a CPU.
-// The reader is passed in because Stop() sets t.reader to nil.
-func (t *BPFTracer) readEvents(reader *perf.Reader) {
+// sparingly prints about something that may go wrong many times a second, at
+// most once a minute.
+type sparingly struct{ last time.Time }
+
+func (s *sparingly) printf(format string, args ...any) {
+	if now := time.Now(); s.last.IsZero() || now.Sub(s.last) >= time.Minute {
+		s.last = now
+		fmt.Fprintf(os.Stderr, format, args...)
+	}
+}
+
+// readEvents reads samples from the perf buffer until that is closed, which is
+// what ends a read that is waiting when Stop is called. After any other error
+// it waits a moment, so that a buffer that keeps failing does not take a CPU,
+// and goes on. What it could not make out is counted as dropped.
+//
+// read is the ReadInto of a perf.Reader. It is passed in because Stop sets
+// t.reader to nil.
+func (t *BPFTracer) readEvents(read func(*perf.Record) error) {
 	defer t.wg.Done()
 	const readErrBackoff = 100 * time.Millisecond
+	drop := func(reason string, count uint64) {
+		t.mu.Lock()
+		t.eventsDrop += count
+		callback := t.onDrop
+		t.mu.Unlock()
+		if callback != nil {
+			callback(reason, count)
+		}
+	}
 
-	// ReadInto reuses one sample buffer; parseRawEvent copies out of it.
+	var failed, malformed sparingly
+	// One sample buffer is used again and again; parseRawEvent copies out
+	// of it.
 	var record perf.Record
 	for {
-		err := reader.ReadInto(&record)
+		err := read(&record)
 		if err != nil {
 			if errors.Is(err, perf.ErrClosed) {
 				return
 			}
-			fmt.Fprintf(os.Stderr, "perf read error: %v\n", err)
+			failed.printf("perf read error: %v\n", err)
 			select {
 			case <-t.stopCh:
 				return
@@ -467,18 +490,14 @@ func (t *BPFTracer) readEvents(reader *perf.Reader) {
 		}
 
 		if record.LostSamples > 0 {
-			t.mu.Lock()
-			t.eventsDrop += record.LostSamples
-			cb := t.onDrop
-			t.mu.Unlock()
-			if cb != nil {
-				cb("perf_lost", record.LostSamples)
-			}
+			drop("perf_lost", record.LostSamples)
 			continue
 		}
 
 		event, err := parseRawEvent(record.RawSample)
 		if err != nil {
+			malformed.printf("warning: a request could not be read from the kernel: %v\n", err)
+			drop("malformed", 1)
 			continue
 		}
 
@@ -499,14 +518,14 @@ func (t *BPFTracer) readEvents(reader *perf.Reader) {
 // is not needed).
 var rawEventWireSize = int(unsafe.Offsetof(RawEvent{}.EarlyResp)) + len(RawEvent{}.EarlyResp)
 
-// parseRawEvent decodes a perf sample into a RawEvent. It reads fields at
-// their fixed offsets rather than via binary.Read, whose per-element
-// reflection over the 1.8 KB payload cost ~25µs per event on the
-// perf-reader goroutine and caused ring overflows at around 13k requests
-// per second.
+// parseRawEvent decodes a perf sample into a RawEvent, whose fields are at the
+// offsets the C struct has them at (TestRawEventMatchesBPFLayout). It copies
+// them one by one. binary.Read looks at every element of the arrays by
+// reflection; on the goroutine that empties the ring that was too slow, and
+// from about 13,000 requests a second on it overflowed.
 func parseRawEvent(data []byte) (*RawEvent, error) {
 	if len(data) < rawEventWireSize {
-		return nil, errors.New("event data too short")
+		return nil, fmt.Errorf("a sample of %d bytes, not %d", len(data), rawEventWireSize)
 	}
 
 	var e RawEvent
@@ -610,13 +629,14 @@ func (t *BPFTracer) WatchExec(onExec func(pid uint32), onLost func(count uint64)
 func readExecEvents(read func() (perf.Record, error), stop <-chan struct{}, onExec func(pid uint32), onLost func(count uint64)) {
 	const readErrBackoff = 100 * time.Millisecond
 
+	var failed sparingly
 	for {
 		record, err := read()
 		if err != nil {
 			if errors.Is(err, perf.ErrClosed) {
 				return
 			}
-			fmt.Fprintf(os.Stderr, "exec perf read error: %v\n", err)
+			failed.printf("exec perf read error: %v\n", err)
 			select {
 			case <-stop:
 				return

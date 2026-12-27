@@ -7,7 +7,7 @@ S3Slower is an eBPF-based tracer that measures the latency of every S3 request l
 ## Why S3Slower
 
 - **Zero client instrumentation.** No SDK wrappers, no proxies, no code changes. Attach it to a host and it starts measuring.
-- **Works with most S3 clients as they are.** It hooks the host's OpenSSL, GnuTLS and NSS, the AWS Common Runtime's s2n-tls and Go's native `crypto/tls`, which covers the AWS CLI, Boto3, curl, `s3cmd` and the Go tools. Java and Node.js do their own TLS and are seen over plain HTTP only: see [which clients are traced](#which-clients-are-traced).
+- **Works with most S3 clients as they are.** It hooks the host's OpenSSL, GnuTLS and NSS, the AWS Common Runtime's s2n-tls and Go's native `crypto/tls`, which covers the AWS CLI, Boto3, curl, `s3cmd` and the Go tools. Java does its own TLS and is seen over plain HTTP only; for Node.js it depends on whose build it is: see [which clients are traced](#which-clients-are-traced).
 - **Real request latency, not synthetic probes.** You see what your actual workload experiences, bucket by bucket, operation by operation.
 - **Low-cardinality Prometheus metrics by default.** Ships production-safe labels out of the box, with opt-in bucket/endpoint dimensions when you want them.
 - **Runs as a systemd service.** Install the RPM, start the service, scrape the metrics endpoint. That's the whole deployment.
@@ -126,7 +126,7 @@ Versions up to 2.2.0 wrote the whole query string to a log every local user coul
 | `s3slower_request_bytes_total` | Counter | Upload payload bytes (request bodies) |
 | `s3slower_response_bytes_total` | Counter | Download payload bytes (response bodies) |
 | `s3slower_response_status_total` | Counter | Responses by HTTP status code and `s3_operation` |
-| `s3slower_events_dropped_total` | Counter | Events dropped before export (`reason=perf_lost` for kernel-ring overflow, `channel_full` for userspace back-pressure) |
+| `s3slower_events_dropped_total` | Counter | Events dropped before export (`reason=perf_lost` for kernel-ring overflow, `channel_full` for userspace back-pressure, `malformed` for a sample that could not be read, which should never happen) |
 
 **Labels.** The always-on core is `comm` and `s3_operation`. `comm` is the client: `awscli`, `boto3`, `elbencho`, `warp`, `mc` or `s3cmd` for recognized tools, otherwise the process name (`java`, `s5cmd`, ...). The scrape-injected `instance` label identifies the host. Two more labels are opt-in because they can explode cardinality on multi-tenant workloads:
 

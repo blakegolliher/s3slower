@@ -1,4 +1,3 @@
-// Package metrics provides Prometheus metrics tests.
 package metrics
 
 import (
