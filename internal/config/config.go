@@ -2,6 +2,7 @@
 package config
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"sort"
@@ -57,6 +58,10 @@ type targetsFileYAML struct {
 	Targets []targetConfigYAML `yaml:"targets"`
 }
 
+// errEmptyFile is returned for a file without any YAML content: nothing, or
+// nothing but blank lines, comments and document markers.
+var errEmptyFile = errors.New("the file is empty")
+
 // LoadTargets loads target configurations from a YAML file.
 func LoadTargets(path string) ([]TargetConfig, error) {
 	if path == "" {
@@ -67,7 +72,10 @@ func LoadTargets(path string) ([]TargetConfig, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to read config file: %w", err)
 	}
+	return parseTargets(data)
+}
 
+func parseTargets(data []byte) ([]TargetConfig, error) {
 	var file targetsFileYAML
 	if err := yaml.Unmarshal(data, &file); err != nil {
 		return nil, fmt.Errorf("failed to parse YAML: %w", err)
@@ -239,12 +247,33 @@ func LoadAppConfig(path string) (*AppConfig, error) {
 		return nil, fmt.Errorf("failed to read config file: %w", err)
 	}
 
+	return parseAppConfig(data)
+}
+
+func parseAppConfig(data []byte) (*AppConfig, error) {
 	config := DefaultConfig()
 	if err := yaml.Unmarshal(data, config); err != nil {
 		return nil, fmt.Errorf("failed to parse YAML: %w", err)
 	}
-
 	return config, nil
+}
+
+// readForReload reads a file that has changed. An empty one is an error: it
+// is what a file looks like while it is being saved, and taking it for one
+// that sets nothing would reset every setting for a moment.
+func readForReload(path string) ([]byte, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var document yaml.Node
+	if err := yaml.Unmarshal(data, &document); err != nil {
+		return nil, fmt.Errorf("failed to parse YAML: %w", err)
+	}
+	if document.IsZero() || len(document.Content) == 1 && document.Content[0].Tag == "!!null" {
+		return nil, errEmptyFile
+	}
+	return data, nil
 }
 
 // DefaultConfig returns the default application configuration.

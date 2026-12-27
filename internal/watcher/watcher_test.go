@@ -3,7 +3,6 @@ package watcher
 
 import (
 	"os"
-	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -138,6 +137,7 @@ func TestTargetWatcher(t *testing.T) {
 
 	t.Run("start_idempotent", func(t *testing.T) {
 		watcher := NewTargetWatcher(sampleTargets, nil)
+		t.Cleanup(watcher.Stop)
 
 		err := watcher.Start()
 		require.NoError(t, err)
@@ -210,19 +210,4 @@ func TestTargetWatcher(t *testing.T) {
 		assert.True(t, attached[12345])
 		assert.True(t, attached[67890])
 	})
-}
-
-// TestMockProcDir tests process reading with mock /proc.
-func TestMockProcDir(t *testing.T) {
-	// Create mock /proc structure
-	tmpDir := t.TempDir()
-	procDir := filepath.Join(tmpDir, "proc", "12345")
-	require.NoError(t, os.MkdirAll(procDir, 0755))
-
-	// Create mock cmdline
-	cmdline := []byte("python3\x00-c\x00import boto3\x00")
-	require.NoError(t, os.WriteFile(filepath.Join(procDir, "cmdline"), cmdline, 0644))
-
-	// Note: We can't easily test ReadExeBasename with mocks since it uses os.Readlink
-	// which requires an actual symlink. The real tests use the current process.
 }

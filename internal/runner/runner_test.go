@@ -383,7 +383,7 @@ func TestDebugMode(t *testing.T) {
 	require.NoError(t, err)
 	defer r.Close()
 
-	assert.True(t, r.config.Debug)
+	assert.True(t, r.debug.Load())
 }
 
 // BenchmarkHandleEvent benchmarks event handling.

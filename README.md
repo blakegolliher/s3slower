@@ -41,7 +41,7 @@ That's it. S3Slower is now tracing every S3 request on the host and exposing met
 
 ## Configure
 
-Edit `/etc/s3slower/s3slower.yaml`. `min_latency_ms` and `debug` are hot-reloaded on save; everything else needs `sudo systemctl restart s3slower`.
+Edit `/etc/s3slower/s3slower.yaml`. `min_latency_ms` and `debug` are hot-reloaded on save; everything else needs `sudo systemctl restart s3slower`. A file that is empty or does not parse is reported and leaves the running settings as they were; to go back to the defaults, write `{}` in it.
 
 ```yaml
 min_latency_ms: 0             # Only capture requests slower than this
@@ -234,7 +234,7 @@ Output formats: `--output table` (default), `top`, `simple`, `json`.
 | Flag | Description | Default |
 |------|-------------|---------|
 | `-C, --config` | Config file path | - |
-| `-T, --targets` | Targets file (hot-reloaded) | - |
+| `-T, --targets` | Targets file (hot-reloaded; `targets: []` removes all of them) | - |
 | `--prometheus` | Enable Prometheus exporter | false |
 | `-p, --port` | Prometheus port | 9000 |
 | `--host` | Address(es) to serve Prometheus metrics on, separated by commas | `::` (every interface) |

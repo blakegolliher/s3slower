@@ -10,9 +10,11 @@ import (
 	"os/signal"
 	"reflect"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -93,9 +95,13 @@ func DefaultConfig() Config {
 }
 
 // Runner manages the s3slower execution.
+//
+// config and what New sets up from it do not change afterwards. What a reload
+// of a config file can change is debug, which is atomic, and the fields under
+// mu. mu is never held while the target watcher or the pipeline is called:
+// both wait for goroutines that call back into the Runner.
 type Runner struct {
-	config   Config
-	pipeline *ebpf.Pipeline
+	config Config
 	// newPipeline builds the tracing pipeline in Run. Tests replace it to
 	// run without the kernel.
 	newPipeline   func(ebpf.PipelineConfig) (*ebpf.Pipeline, error)
@@ -109,14 +115,25 @@ type Runner struct {
 	terminalHealth outputHealth
 	logHealth      outputHealth
 
+	// targetWatcher finds the processes that targets are about. New creates
+	// it if there can be any, Run starts it and Close stops it; a reload
+	// only gives it other targets. It is nil if there is no targets file and
+	// no --watch.
 	targetWatcher *watcher.TargetWatcher
+
+	// watchTargets are the targets made from --watch. They stay whatever
+	// the targets file says.
+	watchTargets []config.TargetConfig
 
 	// s3Endpoints is Config.S3Endpoints, cleaned up.
 	s3Endpoints httputil.Endpoints
 
-	// Mutex for config updates
+	// debug is whether debug messages are printed.
+	debug atomic.Bool
+
 	mu           sync.RWMutex
-	targets      []config.TargetConfig
+	pipeline     *ebpf.Pipeline        // set once it has started
+	targets      []config.TargetConfig // from the file, then watchTargets
 	minLatencyMs uint64
 
 	// targetLabels maps PIDs to their target's Prometheus labels
@@ -130,6 +147,10 @@ type Runner struct {
 	// lastAppCfg is the most recently applied app config, kept so reloads
 	// can warn about changes to settings that only take effect at startup.
 	lastAppCfg *config.AppConfig
+
+	// newLabelsWarned holds the prom_labels keys that a reload brought and
+	// that were reported as needing a restart. Used by reloads only.
+	newLabelsWarned map[string]bool
 
 	// lostWarning makes the hint about a full perf buffer appear once.
 	lostWarning sync.Once
@@ -153,6 +174,11 @@ type Runner struct {
 	// reverse-DNS names, so slow resolvers don't stall startup.
 	localAddrsMu sync.RWMutex
 	localAddrs   map[string]bool
+
+	// background is what New started that Close has to wait for, after
+	// stopBackground has told it to finish.
+	background     sync.WaitGroup
+	stopBackground context.CancelFunc
 }
 
 // New creates a new runner. It opens the request log and watches the config
@@ -173,12 +199,19 @@ func New(cfg Config) (_ *Runner, err error) {
 		minLatencyMs: cfg.MinLatencyMs,
 		localAddrs:   collectLocalAddrsFast(hn),
 	}
+	r.debug.Store(cfg.Debug)
 	defer func() {
 		if err != nil {
 			err = errors.Join(err, r.Close())
 		}
 	}()
-	go r.resolveLocalAddrsBackground()
+	background, cancel := context.WithCancel(context.Background())
+	r.stopBackground = cancel
+	r.background.Add(1)
+	go func() {
+		defer r.background.Done()
+		r.resolveLocalAddrs(background)
+	}()
 
 	var rejected []string
 	r.s3Endpoints, rejected = httputil.NewEndpoints(cfg.S3Endpoints)
@@ -240,10 +273,9 @@ func New(cfg Config) (_ *Runner, err error) {
 			cw.OnAppConfigChange(r.handleAppConfigChange)
 			cw.OnTargetsChange(r.handleTargetsChange)
 			r.lastAppCfg = cw.AppConfig()
-
-			// Load initial targets
-			if targets := cw.Targets(); targets != nil {
-				r.targets = targets
+			r.targets = cw.Targets()
+			if err := cw.WatchError(); err != nil {
+				fmt.Fprintf(os.Stderr, "warning: changes to the config files may go unnoticed until s3slower is restarted: %v\n", err)
 			}
 		}
 	}
@@ -257,12 +289,13 @@ func New(cfg Config) (_ *Runner, err error) {
 				continue
 			}
 			r.watch[truncateComm(proc)] = true
-			r.targets = append(r.targets, config.TargetConfig{
+			r.watchTargets = append(r.watchTargets, config.TargetConfig{
 				ID:         "watch-" + proc,
 				MatchType:  config.MatchTypeComm,
 				MatchValue: proc,
 			})
 		}
+		r.targets = slices.Concat(r.targets, r.watchTargets)
 	}
 
 	// Set up Prometheus metrics (after targets are loaded for label collection).
@@ -281,8 +314,10 @@ func New(cfg Config) (_ *Runner, err error) {
 		r.metrics = r.exporter.Metrics()
 	}
 
-	// Set up target watcher for process monitoring
-	if len(r.targets) > 0 {
+	// Set up target watcher for process monitoring. A targets file without
+	// any gets one too, for the targets a reload may bring; it does nothing
+	// until then.
+	if len(r.targets) > 0 || (r.configWatcher != nil && cfg.TargetsPath != "") {
 		r.targetWatcher = watcher.NewTargetWatcher(r.targets, r.onProcessAttach)
 		r.targetWatcher.SetDetachCallback(r.onProcessDetach)
 	}
@@ -290,7 +325,8 @@ func New(cfg Config) (_ *Runner, err error) {
 	return r, nil
 }
 
-// onProcessAttach is called when a matching process is found by the target watcher.
+// onProcessAttach is called when a matching process is found by the target
+// watcher, and again when a reload gives the process another target.
 // Probes are attached globally (not per-process). The watcher provides process
 // identification for Prometheus label enrichment and PID-based filtering.
 func (r *Runner) onProcessAttach(pid int, comm string, target *config.TargetConfig) {
@@ -300,20 +336,23 @@ func (r *Runner) onProcessAttach(pid int, comm string, target *config.TargetConf
 	fmt.Fprintf(os.Stderr, "Detected S3 client: %s (PID %d, target: %s)\n",
 		comm, pid, target.ID)
 
-	// Store the target association for label enrichment
-	if len(target.PromLabels) > 0 {
-		r.mu.Lock()
-		if r.targetLabels == nil {
-			r.targetLabels = make(map[uint32]map[string]string)
-		}
-		r.targetLabels[uint32(pid)] = target.PromLabels
-		r.mu.Unlock()
+	// Store the target association for label enrichment. The process may
+	// have labels of the target it had before.
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(target.PromLabels) == 0 {
+		delete(r.targetLabels, uint32(pid))
+		return
 	}
+	if r.targetLabels == nil {
+		r.targetLabels = make(map[uint32]map[string]string)
+	}
+	r.targetLabels[uint32(pid)] = target.PromLabels
 }
 
-// onProcessDetach is invoked by the target watcher's CleanupExited path when
-// a PID is no longer present in /proc. It releases any per-PID label entry so
-// the map does not grow unbounded and recycled PIDs do not inherit stale
+// onProcessDetach is called by the target watcher when a process is gone or
+// no longer matches any target. It releases any per-PID label entry so the
+// map does not grow unbounded and recycled PIDs do not inherit stale
 // Prometheus labels from a prior process.
 func (r *Runner) onProcessDetach(pid int) {
 	r.mu.Lock()
@@ -326,34 +365,43 @@ func (r *Runner) onProcessDetach(pid int) {
 // Only min_latency_ms and debug take effect at runtime; everything else
 // (prometheus, file, screen, pid) is wired up once at startup, so changes
 // there get an explicit "restart required" warning instead of silence.
+//
+// It reacts to an edit of a setting in the file, not to a difference between
+// the file and the running value: --min-latency and --debug on the command
+// line have to survive a reload that changed some other setting.
+//
+// Reloads come one at a time, from the config watcher.
 func (r *Runner) handleAppConfigChange(cfg *config.AppConfig) {
 	r.mu.Lock()
-	defer r.mu.Unlock()
+	prev, pipeline := r.lastAppCfg, r.pipeline
+	r.lastAppCfg = cfg
+	oldLatency := r.minLatencyMs
+	newLatency := oldLatency
+	// Zero is a valid new value and clears the filter.
+	if prev == nil || prev.MinLatencyMs != cfg.MinLatencyMs {
+		newLatency = uint64(max(cfg.MinLatencyMs, 0))
+	}
+	r.minLatencyMs = newLatency
+	r.mu.Unlock()
 
-	// React to an edit of min_latency_ms in the file, not to a difference
-	// between the file and the running value: --min-latency on the command
-	// line has to survive a reload that changed some other setting. Zero is
-	// a valid new value and clears the filter.
-	if prev := r.lastAppCfg; prev == nil || prev.MinLatencyMs != cfg.MinLatencyMs {
-		newLatency := uint64(max(cfg.MinLatencyMs, 0))
-		if newLatency != r.minLatencyMs {
-			r.minLatencyMs = newLatency
-			// The filter runs in the kernel, so the running tracer has to
-			// be told; remembering the number here is not enough.
-			if r.pipeline != nil {
-				r.pipeline.SetMinLatency(newLatency)
-			}
-			fmt.Fprintf(os.Stderr, "Updated min latency to %dms\n", newLatency)
+	if newLatency != oldLatency {
+		// The filter runs in the kernel, so the running tracer has to be
+		// told; remembering the number here is not enough.
+		if pipeline != nil {
+			pipeline.SetMinLatency(newLatency)
 		}
+		fmt.Fprintf(os.Stderr, "Updated min latency to %dms\n", newLatency)
 	}
 
-	if cfg.Debug != r.config.Debug {
-		r.config.Debug = cfg.Debug
+	if (prev == nil || prev.Debug != cfg.Debug) && r.debug.Swap(cfg.Debug) != cfg.Debug {
+		if pipeline != nil {
+			pipeline.SetDebug(cfg.Debug)
+		}
 		fmt.Fprintf(os.Stderr, "Debug mode: %v\n", cfg.Debug)
 	}
 
 	// Warn about changes that cannot be hot-reloaded.
-	if prev := r.lastAppCfg; prev != nil {
+	if prev != nil {
 		warnStatic := func(section string) {
 			fmt.Fprintf(os.Stderr, "warning: %s settings changed in config file; restart s3slower to apply\n", section)
 		}
@@ -373,14 +421,14 @@ func (r *Runner) handleAppConfigChange(cfg *config.AppConfig) {
 			warnStatic("pid")
 		}
 	}
-	r.lastAppCfg = cfg
 }
 
-// handleTargetsChange is called when the targets config file changes.
+// handleTargetsChange is called when the targets config file changes. The
+// targets made from --watch stay.
 func (r *Runner) handleTargetsChange(targets []config.TargetConfig) {
+	all := slices.Concat(targets, r.watchTargets)
 	r.mu.Lock()
-	r.targets = targets
-	tw := r.targetWatcher
+	r.targets = all
 	r.mu.Unlock()
 
 	fmt.Fprintf(os.Stderr, "Updated targets: %d configured\n", len(targets))
@@ -391,20 +439,37 @@ func (r *Runner) handleTargetsChange(targets []config.TargetConfig) {
 			t.ID, t.MatchType, t.MatchValue)
 	}
 
-	// Update the target watcher with new targets
-	if tw != nil {
-		tw.UpdateTargets(targets)
-	} else if len(targets) > 0 {
-		// Create a new target watcher if we didn't have one
-		r.mu.Lock()
-		r.targetWatcher = watcher.NewTargetWatcher(targets, r.onProcessAttach)
-		r.targetWatcher.SetDetachCallback(r.onProcessDetach)
-		r.targetWatcher.Start()
-		r.mu.Unlock()
+	r.warnNewLabels(targets)
+
+	if r.targetWatcher != nil {
+		r.targetWatcher.UpdateTargets(all)
 	}
 }
 
-// Targets returns the current target configurations.
+// warnNewLabels reports, once each, the prom_labels keys that the metrics were
+// not registered with at start and therefore cannot have now.
+func (r *Runner) warnNewLabels(targets []config.TargetConfig) {
+	if r.metrics == nil {
+		return
+	}
+	for _, key := range config.CollectExtraLabelKeys(targets) {
+		if slices.Contains(r.extraLabelKeys, key) || r.newLabelsWarned[key] {
+			continue
+		}
+		if r.newLabelsWarned == nil {
+			r.newLabelsWarned = make(map[string]bool)
+		}
+		r.newLabelsWarned[key] = true
+		if metrics.IsReservedLabel(key) {
+			fmt.Fprintf(os.Stderr, "warning: targets prom_labels: ignoring reserved label %q\n", key)
+			continue
+		}
+		fmt.Fprintf(os.Stderr, "warning: targets prom_labels: label %q is new; restart s3slower to have it in the metrics\n", key)
+	}
+}
+
+// Targets returns the current target configurations: those of the targets
+// file, then those made from --watch.
 func (r *Runner) Targets() []config.TargetConfig {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
@@ -454,11 +519,11 @@ func (r *Runner) Run(ctx context.Context) error {
 	// Start target watcher for process detection
 	if r.targetWatcher != nil {
 		if err := r.targetWatcher.Start(); err != nil {
-			fmt.Fprintf(os.Stderr, "warning: failed to start target watcher: %v\n", err)
-		} else {
-			defer r.targetWatcher.Stop()
-			fmt.Fprintf(os.Stderr, "Watching for %d target processes\n", len(r.targets))
+			fmt.Fprintf(os.Stderr, "warning: failed to look for target processes: %v\n", err)
+		} else if n := len(r.Targets()); n > 0 {
+			fmt.Fprintf(os.Stderr, "Watching for %d target processes\n", n)
 		}
+		defer r.targetWatcher.Stop()
 	}
 
 	// Convert mode string to ProbeMode
@@ -474,7 +539,7 @@ func (r *Runner) Run(ctx context.Context) error {
 		MinLatencyMs: r.config.MinLatencyMs,
 		LibraryPath:  r.config.LibraryPath,
 		BufferSize:   1000,
-		Debug:        r.config.Debug,
+		Debug:        r.debug.Load(),
 		PerfBufferKB: r.config.PerfBufferKB,
 		S3Endpoints:  r.s3Endpoints,
 	}
@@ -498,6 +563,9 @@ func (r *Runner) Run(ctx context.Context) error {
 		return tracerUnavailable(err)
 	}
 	defer pipeline.Stop()
+	if ctx.Err() != nil {
+		return nil // attaching takes a while; nothing has been said yet
+	}
 	r.mu.Lock()
 	r.pipeline = pipeline
 	r.mu.Unlock()
@@ -537,10 +605,10 @@ func (r *Runner) Run(ctx context.Context) error {
 		go r.startPrometheusServer()
 	}
 
-	if r.config.Debug {
+	if r.debug.Load() {
 		stats := pipeline.Stats()
 		r.debugf("Active probes: %d", stats.TracerStats.ActiveProbes)
-		r.debugf("Target watcher: %v (%d targets)", r.targetWatcher != nil, len(r.targets))
+		r.debugf("Target watcher: %v (%d targets)", r.targetWatcher != nil, len(r.Targets()))
 		r.debugf("Terminal: %v, Logger: %v, Prometheus: %v",
 			r.terminal != nil, r.logger != nil, r.exporter != nil)
 	}
@@ -566,12 +634,9 @@ func (r *Runner) Run(ctx context.Context) error {
 			return nil
 
 		case <-cleanupTicker.C:
-			r.mu.RLock()
-			tw := r.targetWatcher
-			r.mu.RUnlock()
-			if tw != nil {
-				tw.CleanupExited()
-				r.debugf("Cleanup: %d attached PIDs", len(tw.GetAttached()))
+			if r.targetWatcher != nil {
+				r.targetWatcher.CleanupExited()
+				r.debugf("Cleanup: %d attached PIDs", len(r.targetWatcher.GetAttached()))
 			}
 
 		case evt, ok := <-pipeline.Events():
@@ -779,7 +844,7 @@ func validateOptionalLabels(requested []string) []string {
 // collectLocalAddrsFast returns the set of self-identifying addresses that
 // can be gathered without hitting DNS: loopback, the resolved hostname, and
 // every interface IP. Reverse-DNS names are added later by
-// resolveLocalAddrsBackground so a slow resolver never delays startup.
+// resolveLocalAddrs so a slow resolver never delays startup.
 func collectLocalAddrsFast(hostname string) map[string]bool {
 	addrs := map[string]bool{
 		"127.0.0.1": true,
@@ -799,10 +864,10 @@ func collectLocalAddrsFast(hostname string) map[string]bool {
 	return addrs
 }
 
-// resolveLocalAddrsBackground augments r.localAddrs with reverse-DNS names
-// for every local IP (e.g. 192.0.2.10 -> host1.example.com).
+// resolveLocalAddrs augments r.localAddrs with reverse-DNS names for every
+// local IP (e.g. 192.0.2.10 -> host1.example.com), until ctx is canceled.
 // Called once from New in its own goroutine; safe to skip failures.
-func (r *Runner) resolveLocalAddrsBackground() {
+func (r *Runner) resolveLocalAddrs(ctx context.Context) {
 	r.localAddrsMu.RLock()
 	ips := make([]string, 0, len(r.localAddrs))
 	for a := range r.localAddrs {
@@ -811,7 +876,10 @@ func (r *Runner) resolveLocalAddrsBackground() {
 	r.localAddrsMu.RUnlock()
 
 	for _, ip := range ips {
-		names, err := net.LookupAddr(ip)
+		names, err := net.DefaultResolver.LookupAddr(ctx, ip)
+		if ctx.Err() != nil {
+			return
+		}
 		if err != nil {
 			continue
 		}
@@ -841,25 +909,29 @@ func (r *Runner) isLocalEndpoint(endpoint string) bool {
 
 // debugf prints a debug message if debug mode is enabled.
 func (r *Runner) debugf(format string, args ...interface{}) {
-	if r.config.Debug {
+	if r.debug.Load() {
 		fmt.Fprintf(os.Stderr, "[DEBUG] "+format+"\n", args...)
 	}
 }
 
-// Close releases everything New acquired. Calling it again does nothing. The
-// error is that of the request log, whose last lines may not be on disk.
+// Close releases everything New acquired and waits for what it started. It
+// must not be called before Run, if that was called, has returned. Calling it
+// again does nothing. The error is that of the request log, whose last lines
+// may not be on disk.
 func (r *Runner) Close() error {
+	if r.stopBackground != nil {
+		r.stopBackground()
+	}
+	r.background.Wait()
 	if r.exporter != nil {
 		r.exporter.Stop()
 	}
-	if r.targetWatcher != nil {
-		r.targetWatcher.Stop()
-	}
+	// The config watcher first: it hands targets to the other.
 	if r.configWatcher != nil {
 		r.configWatcher.Stop()
 	}
-	if r.pipeline != nil {
-		r.pipeline.Stop()
+	if r.targetWatcher != nil {
+		r.targetWatcher.Stop()
 	}
 	if r.logger != nil {
 		if err := errors.Join(r.logger.Sync(), r.logger.Close()); err != nil {
