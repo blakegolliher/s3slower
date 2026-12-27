@@ -261,3 +261,18 @@ func TestReadEventsAccountsForEverySample(t *testing.T) {
 	assert.Equal(t, 1, strings.Count(stderr, "perf read error: broken"), stderr)
 	assert.Equal(t, 1, strings.Count(stderr, "a sample of 100 bytes"), stderr)
 }
+
+// Close has a probe if the program has the function; the linker leaves it out
+// of one that does not call it.
+func TestGoProbes(t *testing.T) {
+	points := &GoTLSProbePoints{Write: 0x100, Read: 0x200, ReadReturns: []uint64{0x20, 0x40}}
+	want := []goProbe{
+		{"uprobe_go_tls_write", goTLSWrite, 0x100, 0},
+		{"uprobe_go_tls_read", goTLSRead, 0x200, 0},
+		{"uretprobe_go_tls_read", goTLSRead, 0x200, 0x20},
+		{"uretprobe_go_tls_read", goTLSRead, 0x200, 0x40},
+	}
+	assert.Equal(t, want, goProbes(points))
+	points.Close = 0x300
+	assert.Equal(t, append(want, goProbe{"uprobe_go_tls_close", goTLSClose, 0x300, 0}), goProbes(points))
+}

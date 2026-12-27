@@ -180,7 +180,7 @@ static const struct call {
 };
 
 static void run_call(const struct call *c, unsigned long conn, const char *arg) {
-    enum { MAX = 12 };
+    enum { MAX = 16 };
     struct bytes data[MAX] = {{0}};
     long result = 0;
     int n = 0;
@@ -250,6 +250,9 @@ int main(void) {
             for (struct entry *e = entries; e; e = e->next)
                 n += e->map == (void *)&req_map;
             printf("pending %d\n", n);
+        } else if (!strcmp(op, "sendfile")) {
+            struct pt_regs ctx = {.di = conn, .cx = strtoul(arg, NULL, 10)};
+            kprobe_sys_sendfile(&ctx);
         } else if (!strcmp(op, "go_write")) {
             struct bytes data;
             parse_hex(arg, &data, 1);

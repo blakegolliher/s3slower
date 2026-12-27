@@ -451,3 +451,18 @@ func TestMessagesShowProgramNamesAsText(t *testing.T) {
 	assert.NotContains(t, stderr, "\x1b")
 	assert.Equal(t, 2, strings.Count(stderr, "\n"), stderr)
 }
+
+// A program that cannot be read now may be read later. A directory stands for
+// it here: reading that is an error of the system's, not of what is in it.
+func TestUnreadableProgramIsTriedAgain(t *testing.T) {
+	p, tracer := newProcPipeline(t)
+	p.goTiming.retry = time.Hour
+	dir, err := os.Open(t.TempDir())
+	require.NoError(t, err)
+	defer dir.Close()
+	stderr := captureStderr(t, func() { p.traceFile(dir, "/bin/program") })
+	assert.Contains(t, stderr, "HTTPS requests from /bin/program are not traced for now")
+	assert.Len(t, p.goFailed, 1)
+	assert.Empty(t, p.goSkipped)
+	assert.Zero(t, tracer.attached())
+}

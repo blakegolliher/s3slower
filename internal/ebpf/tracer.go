@@ -338,9 +338,8 @@ func (p goProbe) String() string {
 	return fmt.Sprintf("%s at %s+%#x", p.program, p.symbol, p.offset)
 }
 
-// attachGoTLS places the Go crypto/tls probes in ex and returns them. The
-// caller holds t.mu.
-func (t *BPFTracer) attachGoTLS(ex *link.Executable, points *GoTLSProbePoints) ([]io.Closer, error) {
+// goProbes returns the probes for a Go program that has crypto/tls.
+func goProbes(points *GoTLSProbePoints) []goProbe {
 	probes := []goProbe{
 		{"uprobe_go_tls_write", goTLSWrite, points.Write, 0},
 		{"uprobe_go_tls_read", goTLSRead, points.Read, 0},
@@ -351,7 +350,13 @@ func (t *BPFTracer) attachGoTLS(ex *link.Executable, points *GoTLSProbePoints) (
 	if points.Close != 0 {
 		probes = append(probes, goProbe{"uprobe_go_tls_close", goTLSClose, points.Close, 0})
 	}
-	attached, err := attachAll(probes, func(p goProbe) (io.Closer, error) {
+	return probes
+}
+
+// attachGoTLS places the Go crypto/tls probes in ex and returns them. The
+// caller holds t.mu.
+func (t *BPFTracer) attachGoTLS(ex *link.Executable, points *GoTLSProbePoints) ([]io.Closer, error) {
+	attached, err := attachAll(goProbes(points), func(p goProbe) (io.Closer, error) {
 		prog, err := t.program(p.program)
 		if err != nil {
 			return nil, err

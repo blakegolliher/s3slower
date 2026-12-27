@@ -122,6 +122,7 @@ type bpfProgramSpecs struct {
 	KprobeSysReadv       *ebpf.ProgramSpec `ebpf:"kprobe_sys_readv"`
 	KprobeSysRecvfrom    *ebpf.ProgramSpec `ebpf:"kprobe_sys_recvfrom"`
 	KprobeSysRecvmsg     *ebpf.ProgramSpec `ebpf:"kprobe_sys_recvmsg"`
+	KprobeSysSendfile    *ebpf.ProgramSpec `ebpf:"kprobe_sys_sendfile"`
 	KprobeSysSendmsg     *ebpf.ProgramSpec `ebpf:"kprobe_sys_sendmsg"`
 	KprobeSysSendto      *ebpf.ProgramSpec `ebpf:"kprobe_sys_sendto"`
 	KprobeSysWrite       *ebpf.ProgramSpec `ebpf:"kprobe_sys_write"`
@@ -228,6 +229,7 @@ type bpfPrograms struct {
 	KprobeSysReadv       *ebpf.Program `ebpf:"kprobe_sys_readv"`
 	KprobeSysRecvfrom    *ebpf.Program `ebpf:"kprobe_sys_recvfrom"`
 	KprobeSysRecvmsg     *ebpf.Program `ebpf:"kprobe_sys_recvmsg"`
+	KprobeSysSendfile    *ebpf.Program `ebpf:"kprobe_sys_sendfile"`
 	KprobeSysSendmsg     *ebpf.Program `ebpf:"kprobe_sys_sendmsg"`
 	KprobeSysSendto      *ebpf.Program `ebpf:"kprobe_sys_sendto"`
 	KprobeSysWrite       *ebpf.Program `ebpf:"kprobe_sys_write"`
@@ -263,6 +265,7 @@ func (p *bpfPrograms) Close() error {
 		p.KprobeSysReadv,
 		p.KprobeSysRecvfrom,
 		p.KprobeSysRecvmsg,
+		p.KprobeSysSendfile,
 		p.KprobeSysSendmsg,
 		p.KprobeSysSendto,
 		p.KprobeSysWrite,

@@ -189,6 +189,14 @@ func summaries(events []*event.S3Event) []summary {
 	return out
 }
 
+func statuses(events []*event.S3Event) []int {
+	var out []int
+	for _, e := range events {
+		out = append(out, e.StatusCode)
+	}
+	return out
+}
+
 const (
 	putHead    = "PUT /b/k HTTP/1.1\r\nHost: 10.0.0.1:9000\r\nx-amz-date: 20260101T000000Z\r\nContent-Length: 40\r\nExpect: 100-continue\r\n\r\n"
 	getHead    = "GET /b/other HTTP/1.1\r\nHost: 10.0.0.1:9000\r\nx-amz-date: 20260101T000000Z\r\n\r\n"
@@ -328,8 +336,13 @@ func TestResponseWithoutItsStart(t *testing.T) {
 		assert.Equal(t, uint8(1), c.raw[len(c.raw)-1].IsPartial)
 
 		c.write(putHead)
-		assert.Empty(t, c.read(interim[:10]+strings.Repeat("x", 9000))) // no end within what is searched
+		assert.Empty(t, c.read(interim[:10]+strings.Repeat("x", 30_000))) // no end within what is searched
 		require.Len(t, c.read(strings.Repeat("y", 100)), 1)
+		assert.Equal(t, uint8(1), c.raw[len(c.raw)-1].IsPartial)
+
+		c.write(putHead)
+		assert.Empty(t, c.read("a few bytes"))
+		assert.Equal(t, []int{0}, statuses(c.read("and more from the middle of a body")))
 		assert.Equal(t, uint8(1), c.raw[len(c.raw)-1].IsPartial)
 		followedByAGet(t, c)
 		assert.Equal(t, uint8(0), c.raw[len(c.raw)-1].IsPartial)
@@ -425,7 +438,83 @@ func TestVectorWithTheBody(t *testing.T) {
 		c.write("GET /the/rest/of/the/body HTTP")
 		c.at(2000)
 		assert.Equal(t, []summary{{"PUT_OBJECT", 200, time.Millisecond, 7}}, summaries(c.read(final)))
+
+		// The body in a vector of its own, all of whose buffers count.
+		c.at(1000)
+		c.write(putHead)
+		c.write(uploadBody[:10], uploadBody[10:20], uploadBody[20:])
+		followedByAGet(t, c)
+
+		// More buffers than are looked at.
+		c.at(1000)
+		c.write(append([]string{putHead}, strings.Split(uploadBody[:10], "")...)...)
+		followedByAGet(t, c)
 	}
+}
+
+// Part of a body can be sent by sendfile, which is given no bytes to look at.
+func TestBodySentByTheKernel(t *testing.T) {
+	h := newHost(t)
+	c := conn{h, transports[0], 5}
+	sendfile := func(count int) { c.do("sendfile %d 1 %d %d", testPID, c.id, count) }
+	sendfile(1000) // not for a request
+	assert.Empty(t, c.pending())
+
+	c.at(1000)
+	c.write(putHead)
+	sendfile(40)
+	followedByAGet(t, c) // the response to the upload was missed
+
+	c.at(1000)
+	c.write(putHead)
+	sendfile(10)
+	c.write("GET /the/rest/of/the/body HTTP")
+	c.at(2000)
+	assert.Equal(t, []summary{{"PUT_OBJECT", 200, time.Millisecond, 7}}, summaries(c.read(final)))
+}
+
+// A client that has not read for a while finds all that came in one read.
+func TestManyInterimResponses(t *testing.T) {
+	eachTransport(t, func(t *testing.T, c conn) {
+		for _, n := range []int{1, 2, 3, 7, 8, 9, 20, 31} {
+			c.at(1000)
+			c.write(putHead + uploadBody)
+			c.at(2000)
+			assert.Equal(t, []summary{{"PUT_OBJECT", 200, time.Millisecond, 7}}, summaries(c.read(strings.Repeat(interim, n)+final)), "%d", n)
+			followedByAGet(t, c)
+		}
+	})
+}
+
+// The rest of an interim response was missed. The next read has a response
+// from its start.
+func TestResponseAfterAGap(t *testing.T) {
+	eachTransport(t, func(t *testing.T, c conn) {
+		c.at(1000)
+		c.write(putHead)
+		assert.Empty(t, c.read(interim[:20]))
+		c.at(3000)
+		assert.Equal(t, []summary{{"PUT_OBJECT", 200, 2 * time.Millisecond, 7}}, summaries(c.read(final)))
+		followedByAGet(t, c)
+	})
+}
+
+// Lines may end in LF alone.
+func TestLinesWithoutCR(t *testing.T) {
+	eachTransport(t, func(t *testing.T, c conn) {
+		lf := func(s string) string { return strings.ReplaceAll(s, "\r\n", "\n") }
+		c.at(1000)
+		c.write(lf(putHead))
+		c.write("GET /this HTTP/1.1\nis: the body\n\n.......")
+		assert.Empty(t, c.read(lf(interim)))
+		c.at(2000)
+		assert.Equal(t, []summary{{"PUT_OBJECT", 200, time.Millisecond, 7}}, summaries(c.read(lf(interim+final))))
+
+		c.at(1000)
+		c.write(lf(putHead))
+		c.write(uploadBody)
+		followedByAGet(t, c)
+	})
 }
 
 // Connections and processes do not get into each other's way.

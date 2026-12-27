@@ -28,7 +28,7 @@ char LICENSE[] SEC("license") = "Dual BSD/GPL";
 #define STATUS_AT 9
 // Steps taken through one read in search of the final response. Each is an
 // interim response or MAX_RESP_SIZE bytes of one.
-#define MAX_INTERIM_STEPS 8
+#define MAX_INTERIM_STEPS 32
 
 // Client type constants
 #define CLIENT_UNKNOWN  0
@@ -139,7 +139,7 @@ struct {
     __type(value, __u64);
 } config_map SEC(".maps");
 
-// Request tracking map (key: pid<<32 | fd, TLS connection id or Go conn id).
+// The request that is pending on each connection.
 // LRU so entries that are never completed (a process exits with a request
 // in flight, a missed response) are evicted instead of filling the map,
 // which would stop all tracking.
@@ -491,7 +491,12 @@ __noinline __u32 scan_request_head(__u64 conn, __u32 pid, __u32 kind) {
 // which can hold anything.
 //
 // sent can be too high, since a write is counted when it begins and the system
-// may take less of it, and too low for a body sent by sendfile.
+// may take less of it. What looks like a request is then taken for one. It is
+// too low if the client gave up the upload and still uses the connection, as
+// after a rejection in answer to Expect: 100-continue, or if part of the body
+// was sent in a way that is not seen (splice, io_uring). That matters only if
+// the response was missed as well. The next request is then taken for the rest
+// of the upload, and its response for the upload's.
 static __always_inline int request_is_sent(struct req_info_t *req, const struct conn_key_t *key) {
     if (req->data[0] != 'P')
         return 1;  // only PUT and POST have a body
@@ -599,7 +604,8 @@ static __always_inline int complete_request(void *ctx, struct req_info_t *req, c
     // As for requests: copy only the bytes this read returned.
     __u32 n = resp_bytes < MAX_RESP_SIZE ? resp_bytes : MAX_RESP_SIZE;
     bpf_probe_read_user(event->resp_data, n, (const char *)buf_ptr);
-    event->is_partial = req->early_len == 0 && !(resp_bytes >= MIN_RESP_SIZE && is_response_start(event->resp_data));
+    int seen_before = req->early_len > 0 && req->early[0] == 'H';
+    event->is_partial = !seen_before && !(resp_bytes >= MIN_RESP_SIZE && is_response_start(event->resp_data));
 
     bpf_perf_event_output(ctx, &events, BPF_F_CURRENT_CPU, event, sizeof(*event));
     bpf_map_delete_elem(&req_map, req_key);
@@ -671,13 +677,18 @@ static __always_inline int first_iovec(__u64 vec, __u64 vlen, struct user_iovec_
     return first->len == 0 ? -1 : 0;
 }
 
-// Adds up the sizes of the buffers of a vector, or of the first of them.
+// Adds up the sizes of the buffers of a vector. One of more buffers than are
+// looked at counts as more than any upload has: what comes next may then be
+// taken for a request, but no request for part of an upload.
 #define MAX_IOVECS 8
+#define SIZE_UNKNOWN (1ULL << 48)
 static __always_inline __u64 iovec_size(__u64 vec, __u64 vlen) {
+    if (vlen > MAX_IOVECS)
+        return SIZE_UNKNOWN;
     struct user_iovec_t v[MAX_IOVECS] = {};
-    __u32 n = vlen < MAX_IOVECS ? vlen : MAX_IOVECS;
+    __u32 n = vlen;
     if (bpf_probe_read_user(v, n * sizeof(v[0]), (const void *)vec) < 0)
-        return 0;
+        return SIZE_UNKNOWN;
     __u64 size = 0;
     for (int i = 0; i < MAX_IOVECS; i++)
         size += v[i].len;
@@ -725,6 +736,23 @@ int kprobe_sys_sendmsg(struct pt_regs *ctx) {
 
     return track_request(file_conn(pid, fd), (const char *)first.base, first.len,
                          iovec_size(msg.iov, msg.iovlen));
+}
+
+// do_sendfile(int out_fd, int in_fd, loff_t *ppos, size_t count, loff_t max)
+//
+// Go's HTTP client sends the body of an upload this way if it comes from a file.
+SEC("kprobe/sys_sendfile")
+int kprobe_sys_sendfile(struct pt_regs *ctx) {
+    __u32 pid = bpf_get_current_pid_tgid() >> 32;
+
+    if (should_filter_pid(pid))
+        return 0;
+
+    struct conn_key_t key = file_conn(pid, PT_REGS_PARM1(ctx));
+    struct req_info_t *pending = bpf_map_lookup_elem(&req_map, &key);
+    if (pending)
+        pending->sent += PT_REGS_PARM4(ctx);
+    return 0;
 }
 
 // connect(int fd, struct sockaddr *addr, int len)

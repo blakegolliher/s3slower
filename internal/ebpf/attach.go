@@ -59,6 +59,8 @@ var syscallProbes = []probeGroup{
 	// sendmsg/recvmsg.
 	{optional: true, probes: []probe{{program: "kprobe_sys_writev", symbols: []string{"do_writev", "sys_writev"}}}},
 	{optional: true, probes: []probe{{program: "kprobe_sys_sendmsg", symbols: []string{"__sys_sendmsg", "sys_sendmsg"}}}},
+	// Only counts how much of an upload has been sent.
+	{optional: true, probes: []probe{{program: "kprobe_sys_sendfile", symbols: []string{"do_sendfile"}}}},
 	// Tells a request on a new connection from the rest of one that was given
 	// up on the connection that had its file descriptor before.
 	{optional: true, probes: []probe{{program: "kprobe_sys_connect", symbols: []string{"__sys_connect", "sys_connect"}}}},
