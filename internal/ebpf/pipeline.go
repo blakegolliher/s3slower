@@ -33,7 +33,7 @@ type Pipeline struct {
 
 	mu           sync.RWMutex
 	running      bool
-	stopped      bool
+	used         bool // Start or Stop was called
 	onDrop       DropCallback
 	targetPID    uint32 // the tracer's filters, once started
 	minLatencyMs uint64
@@ -173,8 +173,8 @@ func newPipeline(tracer Tracer, finder LibraryFinder, config PipelineConfig) *Pi
 	return p
 }
 
-// Start initializes and starts the pipeline. It fails if the pipeline is
-// running or has been stopped.
+// Start initializes and starts the pipeline. A pipeline can be started once:
+// it cannot if it is running or was stopped, nor if an earlier Start failed.
 func (p *Pipeline) Start() error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -182,9 +182,10 @@ func (p *Pipeline) Start() error {
 	if p.running {
 		return fmt.Errorf("pipeline already running")
 	}
-	if p.stopped {
-		return fmt.Errorf("pipeline was stopped and cannot be started again")
+	if p.used {
+		return fmt.Errorf("pipeline cannot be started again")
 	}
+	p.used = true
 
 	// Load the BPF program
 	if err := p.tracer.Load(); err != nil {
@@ -456,7 +457,7 @@ func (p *Pipeline) Stop() {
 		p.mu.Lock()
 		wasRunning := p.running
 		p.running = false
-		p.stopped = true
+		p.used = true
 		p.mu.Unlock()
 		if !wasRunning {
 			return

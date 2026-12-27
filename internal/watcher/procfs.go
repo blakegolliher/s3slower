@@ -49,7 +49,9 @@ func (p procFS) exeBasename(pid int) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return filepath.Base(target), nil
+	// The kernel adds this once the file has been removed or replaced, which
+	// is what an upgrade of a running program does.
+	return strings.TrimSuffix(filepath.Base(target), " (deleted)"), nil
 }
 
 func (p procFS) cmdline(pid int) (string, error) {
@@ -61,22 +63,33 @@ func (p procFS) cmdline(pid int) (string, error) {
 	return string(bytes.ReplaceAll(data, []byte{0}, []byte{' '})), nil
 }
 
-// startTime returns when a process was started, in clock ticks since boot.
-// With the PID it identifies a process: a PID is given out again, but not
-// within the same tick. An exec changes neither.
-func (p procFS) startTime(pid int) (uint64, error) {
+// procStat is part of the stat file of a process.
+type procStat struct {
+	// startTime is when the process was started, in clock ticks since boot.
+	// With the PID it identifies a process: a PID is given out again, but
+	// not within the same tick. An exec changes neither.
+	startTime uint64
+
+	// zombie is set if the main thread has exited. Its parent has yet to
+	// take note, or other threads go on. The name of the process can still
+	// be read, its program file and arguments cannot.
+	zombie bool
+}
+
+func (p procFS) stat(pid int) (procStat, error) {
 	data, err := os.ReadFile(p.path(pid, "stat"))
 	if err != nil {
-		return 0, err
+		return procStat{}, err
 	}
 	// Field 2 is the name in parentheses, which can hold anything, so the
-	// fields are counted from the last one. This is field 22.
-	const afterName = 22 - 3
+	// fields are counted from the last one.
+	const state, startTime = 3 - 3, 22 - 3
 	fields := bytes.Fields(data[bytes.LastIndexByte(data, ')')+1:])
-	if len(fields) <= afterName {
-		return 0, fmt.Errorf("%s: too few fields", p.path(pid, "stat"))
+	if len(fields) <= startTime {
+		return procStat{}, fmt.Errorf("%s: too few fields", p.path(pid, "stat"))
 	}
-	return strconv.ParseUint(string(fields[afterName]), 10, 64)
+	start, err := strconv.ParseUint(string(fields[startTime]), 10, 64)
+	return procStat{startTime: start, zombie: string(fields[state]) == "Z"}, err
 }
 
 // classify returns the first target a process matches, or nil.

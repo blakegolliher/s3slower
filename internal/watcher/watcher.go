@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"reflect"
+	"slices"
 	"sync"
 	"time"
 
@@ -96,18 +97,18 @@ func (w *TargetWatcher) Start() error {
 }
 
 // Stop ends the watching and waits for a scan that is under way: no callback
-// is made after it returns.
+// is made after it returns, also if another Stop was first.
 func (w *TargetWatcher) Stop() {
 	w.mu.Lock()
-	if !w.running {
-		w.mu.Unlock()
-		return
+	if w.running {
+		w.running = false
+		close(w.stopCh)
 	}
-	w.running = false
-	close(w.stopCh)
 	done := w.doneCh
 	w.mu.Unlock()
-	<-done
+	if done != nil {
+		<-done
+	}
 }
 
 func (w *TargetWatcher) run(stop <-chan struct{}, done chan<- struct{}) {
@@ -195,11 +196,11 @@ func (w *TargetWatcher) CleanupExited() {
 	w.work.Lock()
 	defer w.work.Unlock()
 	w.detachIf(func(pid int, a attachment) bool {
-		start, err := w.proc.startTime(pid)
+		stat, err := w.proc.stat(pid)
 		if err != nil {
 			return errors.Is(err, os.ErrNotExist)
 		}
-		return start != a.startTime
+		return stat.startTime != a.startTime
 	})
 }
 
@@ -216,9 +217,14 @@ func (w *TargetWatcher) check(pid int, comm string) {
 	if target == nil && !attached {
 		return
 	}
-	start, _ := w.proc.startTime(pid)
+	stat, _ := w.proc.stat(pid)
+	start := stat.startTime
 	if attached && start == 0 && old.startTime != 0 {
 		return // it has exited since it was listed
+	}
+	if attached && start == old.startTime && stat.zombie && hasTarget(targets, old.target) {
+		// Most of what the rules go by is gone. It was this target's.
+		target = &old.target
 	}
 
 	// A PID that now belongs to another process is detached first, so that
@@ -238,6 +244,10 @@ func (w *TargetWatcher) check(pid int, comm string) {
 	if callback != nil && !(attached && reflect.DeepEqual(old.target, *target)) {
 		callback(pid, comm, target)
 	}
+}
+
+func hasTarget(targets []config.TargetConfig, target config.TargetConfig) bool {
+	return slices.ContainsFunc(targets, func(t config.TargetConfig) bool { return reflect.DeepEqual(t, target) })
 }
 
 // detachIf detaches the processes that match a condition. The caller holds

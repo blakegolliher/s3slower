@@ -49,6 +49,16 @@ func (p fakeProc) run(pid int, start uint64, exe string, args string) {
 	require.NoError(p.t, os.Symlink(exe, filepath.Join(dir, "exe")))
 }
 
+// die makes a process one that has ended and is still listed.
+func (p fakeProc) die(pid int, start uint64) {
+	p.t.Helper()
+	dir := filepath.Join(p.root, fmt.Sprint(pid))
+	require.NoError(p.t, os.Remove(filepath.Join(dir, "exe")))
+	require.NoError(p.t, os.WriteFile(filepath.Join(dir, "cmdline"), nil, 0o600))
+	require.NoError(p.t, os.WriteFile(filepath.Join(dir, "stat"),
+		fmt.Appendf(nil, "%d (a) R 1) Z 1 1 1 0 -1 4194560 1 0 0 0 0 0 0 0 20 0 1 0 %d 0 0", pid, start), 0o600))
+}
+
 func (p fakeProc) exit(pid int) {
 	p.t.Helper()
 	require.NoError(p.t, os.RemoveAll(filepath.Join(p.root, fmt.Sprint(pid))))
@@ -160,6 +170,49 @@ func TestExitedProcesses(t *testing.T) {
 	w.UpdateTargets([]config.TargetConfig{rule(config.MatchTypeComm, "aws", "b")})
 	require.NoError(t, w.scan())
 	assert.Empty(t, r.teams)
+}
+
+// An upgrade puts a new file in the place of a running program's.
+func TestReplacedProgramFile(t *testing.T) {
+	proc := newFakeProc(t)
+	proc.run(100, 1, "/opt/tools/a-very-long-program-name", "")
+	w, r := newTestWatcher(proc, rule(config.MatchTypeExeBasename, "a-very-long-program-name", "a"))
+	require.NoError(t, w.scan())
+	proc.run(100, 1, "/opt/tools/a-very-long-program-name (deleted)", "")
+	require.NoError(t, w.scan())
+	assert.Equal(t, []string{"+100 a"}, r.take())
+}
+
+// Of a process whose main thread has ended the arguments and the program file
+// cannot be read any more. It keeps its target until it is cleaned up, unless
+// the target is gone.
+func TestZombieKeepsItsTarget(t *testing.T) {
+	proc := newFakeProc(t)
+	proc.run(100, 1, "/opt/tools/a-very-long-program-name", "")
+	proc.run(101, 1, "/usr/bin/python3", "-c import boto3")
+	rules := []config.TargetConfig{
+		rule(config.MatchTypeExeBasename, "a-very-long-program-name", "a"),
+		rule(config.MatchTypeCmdlineSubstring, "import boto3", "b"),
+		rule(config.MatchTypeComm, "python3", "later"),
+	}
+	w, r := newTestWatcher(proc, rules...)
+	require.NoError(t, w.scan())
+	r.take()
+
+	proc.die(100, 1)
+	proc.die(101, 1)
+	require.NoError(t, w.scan())
+	w.CleanupExited()
+	w.UpdateTargets(rules[:]) // read again without a change
+	require.NoError(t, w.scan())
+	assert.Empty(t, r.take())
+
+	w.UpdateTargets(rules[1:])
+	require.NoError(t, w.scan())
+	assert.Equal(t, []string{"-100"}, r.take())
+	proc.exit(101)
+	w.CleanupExited()
+	assert.Equal(t, []string{"-101"}, r.take())
 }
 
 // A PID is given out again once its process is gone. The new process is not
@@ -282,17 +335,21 @@ func TestStopWaitsForTheScan(t *testing.T) {
 	<-entered
 
 	stopped := make(chan struct{})
-	go func() { w.Stop(); w.Stop(); close(stopped) }()
+	for range 2 {
+		go func() { w.Stop(); w.Stop(); stopped <- struct{}{} }()
+	}
 	select {
 	case <-stopped:
 		t.Fatal("Stop returned during a callback")
 	case <-time.After(20 * time.Millisecond):
 	}
 	close(release)
-	select {
-	case <-stopped:
-	case <-time.After(5 * time.Second):
-		t.Fatal("Stop did not return")
+	for range 2 {
+		select {
+		case <-stopped:
+		case <-time.After(5 * time.Second):
+			t.Fatal("Stop did not return")
+		}
 	}
 }
 

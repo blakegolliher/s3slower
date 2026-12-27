@@ -1,6 +1,7 @@
 package ebpf
 
 import (
+	"errors"
 	"sync"
 	"testing"
 	"time"
@@ -30,6 +31,14 @@ func TestPipelineIsUsedOnce(t *testing.T) {
 	require.NoError(t, err)
 	never.Stop()
 	assert.Error(t, never.Start(), "stopped before it was started")
+
+	// What it had attached would be taken for attached the second time.
+	failed, err := NewPipelineWithMock(PipelineConfig{Mode: ProbeModeOpenSSL, LibraryPath: "/nonexistent/libssl.so.3"})
+	require.NoError(t, err)
+	failed.tracer.(*MockTracer).SetFilterError(errors.New("no map"))
+	require.ErrorContains(t, failed.Start(), "no map")
+	failed.tracer.(*MockTracer).SetFilterError(nil)
+	require.ErrorContains(t, failed.Start(), "cannot be started again")
 }
 
 // Stop waits for the event that is being delivered, for each of its callers,
