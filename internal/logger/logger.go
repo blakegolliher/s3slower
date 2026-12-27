@@ -2,10 +2,10 @@
 package logger
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -32,14 +32,33 @@ type RotatingLogger struct {
 	maxBackups  int   // number of old logs to keep
 	currentFile *os.File
 	currentSize int64
+
+	warn func(error) // told about maintenance that failed
+
+	// rotateErr is why the last rotation failed, and rotateAt when to try
+	// again. Until then lines go to the current file, however large.
+	rotateErr error
+	rotateAt  time.Time
+
+	// Replaced by tests.
+	now  func() time.Time
+	open func(name string, flag int, perm os.FileMode) (*os.File, error)
 }
+
+// rotateRetryInterval keeps a directory that has become unwritable from
+// costing a failed open for every request logged.
+const rotateRetryInterval = 10 * time.Second
 
 // Config holds logger configuration.
 type Config struct {
 	Dir        string // Log directory
 	Prefix     string // Log file basename prefix
 	MaxSizeMB  int    // Max size in MB before rotation
-	MaxBackups int    // Number of old logs to keep
+	MaxBackups int    // Number of old (closed) logs to keep
+
+	// Warn is told about old logs that could not be tightened or removed.
+	// It is called with the logger locked. Nil prints to stderr.
+	Warn func(error)
 }
 
 // NewRotatingLogger creates a new rotating logger.
@@ -63,146 +82,102 @@ func NewRotatingLogger(cfg Config) (*RotatingLogger, error) {
 		return nil, fmt.Errorf("failed to create log directory: %w", err)
 	}
 
+	if cfg.Warn == nil {
+		cfg.Warn = func(err error) { fmt.Fprintf(os.Stderr, "warning: request log: %v\n", err) }
+	}
+
 	l := &RotatingLogger{
 		dir:        cfg.Dir,
 		prefix:     cfg.Prefix,
 		maxSize:    int64(cfg.MaxSizeMB) * 1024 * 1024,
 		maxBackups: cfg.MaxBackups,
+		warn:       cfg.Warn,
+		now:        time.Now,
+		open:       os.OpenFile,
 	}
 	l.restrictOldLogs()
 
-	// Open initial log file
-	if err := l.openNewFile(); err != nil {
+	f, size, err := l.openNewFile()
+	if err != nil {
 		return nil, err
 	}
+	l.currentFile, l.currentSize = f, size
+	// Every start makes a file, so restarts leave backups as rotations do.
+	l.pruneBackups()
 
 	return l, nil
 }
 
-// openNewFile opens a new log file with a timestamp-based name. If a
-// same-second restart collides with an existing file that would already
-// exceed maxSize, a numeric suffix is appended so writes never resume
-// in an already-oversized file.
-func (l *RotatingLogger) openNewFile() error {
-	timestamp := time.Now().Format("2006-01-02_15-04-05")
-	basename := fmt.Sprintf("%s_%s", l.prefix, timestamp)
-
-	for suffix := 0; suffix < 1000; suffix++ {
-		name := basename + ".log"
-		if suffix > 0 {
-			name = fmt.Sprintf("%s.%d.log", basename, suffix)
-		}
-		path := filepath.Join(l.dir, name)
-
-		f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, fileMode)
+// openNewFile opens a log file named for the current second. A file of that
+// name that is already full, or that another instance is writing, is passed
+// over for one with a numeric suffix.
+func (l *RotatingLogger) openNewFile() (*os.File, int64, error) {
+	base := l.prefix + "_" + l.now().Format(timestampLayout)
+	for suffix := 0; suffix <= maxSuffix; suffix++ {
+		path := filepath.Join(l.dir, fileName(base, suffix))
+		f, err := l.open(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, fileMode)
 		if err != nil {
-			return fmt.Errorf("failed to open log file: %w", err)
+			return nil, 0, fmt.Errorf("failed to open log file: %w", err)
+		}
+		if !claim(f) {
+			f.Close()
+			continue
 		}
 		info, err := f.Stat()
 		if err != nil {
 			f.Close()
-			return fmt.Errorf("failed to stat log file: %w", err)
+			return nil, 0, fmt.Errorf("failed to stat log file: %w", err)
 		}
-
 		if info.Size() >= l.maxSize {
 			f.Close()
 			continue
 		}
-
-		l.currentFile = f
-		l.currentSize = info.Size()
-		return nil
+		return f, info.Size(), nil
 	}
-	return fmt.Errorf("failed to open log file: exhausted suffixes for %s", basename)
+	return nil, 0, fmt.Errorf("failed to open log file: exhausted suffixes for %s", base)
 }
 
-// restrictOldLogs takes the logs an earlier version left in the directory
-// away from everyone but their owner and group. Those are the files that
-// may hold presigned URLs. Only permissions are removed, never added, and
-// only from this logger's own files.
-func (l *RotatingLogger) restrictOldLogs() {
-	matches, err := filepath.Glob(filepath.Join(l.dir, l.prefix+"_*.log"))
-	if err != nil {
-		return
-	}
-	for _, path := range matches {
-		info, err := os.Lstat(path)
-		if err != nil || !info.Mode().IsRegular() {
-			continue
-		}
-		if mode := info.Mode().Perm(); mode&^fileMode != 0 {
-			os.Chmod(path, mode&fileMode)
-		}
-	}
-}
-
-// rotate rotates the log file if needed.
+// rotate moves on to a new file once the current one is full. If none can be
+// opened the current one stays in use, and the reason is returned for every
+// line until a later attempt succeeds.
 func (l *RotatingLogger) rotate() error {
 	if l.currentSize < l.maxSize {
 		return nil
 	}
-
-	// Close current file
-	if l.currentFile != nil {
-		l.currentFile.Close()
+	if l.rotateErr != nil && l.now().Before(l.rotateAt) {
+		return l.rotateErr
 	}
 
-	// Clean up old backups
-	l.cleanupOldLogs()
-
-	// Open new file
-	return l.openNewFile()
-}
-
-// cleanupOldLogs removes old log files beyond maxBackups.
-func (l *RotatingLogger) cleanupOldLogs() {
-	pattern := filepath.Join(l.dir, l.prefix+"_*.log")
-	matches, err := filepath.Glob(pattern)
+	f, size, err := l.openNewFile()
 	if err != nil {
-		return
+		l.rotateErr = fmt.Errorf("cannot rotate the log, still writing to %s: %w", l.currentFile.Name(), err)
+		l.rotateAt = l.now().Add(rotateRetryInterval)
+		return l.rotateErr
 	}
-
-	if len(matches) <= l.maxBackups {
-		return
+	old := l.currentFile
+	l.currentFile, l.currentSize, l.rotateErr = f, size, nil
+	if err := old.Close(); err != nil {
+		l.warn(err)
 	}
-
-	// Sort by modification time (oldest first)
-	sort.Slice(matches, func(i, j int) bool {
-		infoI, _ := os.Stat(matches[i])
-		infoJ, _ := os.Stat(matches[j])
-		if infoI == nil || infoJ == nil {
-			return false
-		}
-		return infoI.ModTime().Before(infoJ.ModTime())
-	})
-
-	// Remove oldest files
-	toRemove := len(matches) - l.maxBackups
-	for i := 0; i < toRemove; i++ {
-		os.Remove(matches[i])
-	}
+	// Only now, with the new file open: a rotation that failed must not
+	// have cost a backup.
+	l.pruneBackups()
+	return nil
 }
 
-// WriteEvent writes an event to the log file.
+// WriteEvent writes an event to the log file. An error means that the line
+// was not written, or that it was but the log could not be rotated.
 func (l *RotatingLogger) WriteEvent(e *event.S3Event) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
-	// Check for rotation
-	if err := l.rotate(); err != nil {
-		return err
+	if l.currentFile == nil {
+		return os.ErrClosed
 	}
-
-	// Format log line with full details
-	line := l.formatEvent(e)
-
-	n, err := l.currentFile.WriteString(line)
-	if err != nil {
-		return err
-	}
-
+	rotateErr := l.rotate()
+	n, err := l.currentFile.WriteString(l.formatEvent(e))
 	l.currentSize += int64(n)
-	return nil
+	return errors.Join(err, rotateErr)
 }
 
 // logLineFormat is shared by the header and event lines so they align.
@@ -265,6 +240,9 @@ func (l *RotatingLogger) WriteHeader() error {
 	)
 	separator := fmt.Sprintf("%s\n", strings.Repeat("-", 170))
 
+	if l.currentFile == nil {
+		return os.ErrClosed
+	}
 	n, err := l.currentFile.WriteString(header + separator)
 	l.currentSize += int64(n)
 	return err

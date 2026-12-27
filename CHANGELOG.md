@@ -12,6 +12,9 @@
 
 ### Fixed
 
+- **Rotating the request log could delete another program's files.** Every file named `s3slower_*.log` in the log directory counted as an old log, so an `s3slower_notes.log` there had its permissions changed at start and was removed once enough logs had been written. Only files whose whole name is one S3Slower gives (`<prefix>_<date>_<time>.log`, with or without a number) are touched now, and links and directories never are. A file that another running S3Slower is writing is left alone as well.
+- **A log that could not be rotated lost requests and backups.** The oldest log was deleted before the new one was opened, and if that failed the lines went nowhere. The new file is opened first now; until that works, lines go to the current one.
+- `max_backups` is kept to at start as well as when a log is rotated. Each start makes a new file, so a host where S3Slower was restarted often kept one per start.
 - **Over plain HTTP, clients that send a request with `writev` or `sendmsg` were not seen at all.** Requests were read from `write` and `sendto` only. The AWS SDK for Rust sends each request as a vector, headers then body, so none of its requests were reported: 0 of 12 in the new runtime test, 12 of 12 now. `writev` and `sendmsg` are read as well, and responses from `readv` and `recvmsg`. Of a vector the first buffer is read, which is where a client puts the request's head. Over HTTPS nothing changes.
 - **On a host with two versions of OpenSSL, only one was traced.** S3Slower looked for `libssl.so.3` first and probed the first version it found. Fedora 45 builds curl, Python and wget against OpenSSL 4 and Node.js against OpenSSL 3, so there boto3 and curl went unseen over HTTPS (0 of 12 and 0 of 3 in the runtime test) while Node.js was traced. Every installed version is probed now, `libssl.so.4` included; `--library` still names one library and no other.
 - Stopping S3Slower printed `Prometheus server error: http: Server closed`.

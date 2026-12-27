@@ -1,0 +1,272 @@
+package logger
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/s3slower/s3slower/internal/event"
+)
+
+// writeFile puts a file with the given mode and age in dir.
+func writeFile(t *testing.T, dir, name string, mode os.FileMode, modTime time.Time) string {
+	t.Helper()
+	path := filepath.Join(dir, name)
+	require.NoError(t, os.WriteFile(path, []byte("keep"), 0o600))
+	require.NoError(t, os.Chmod(path, mode))
+	require.NoError(t, os.Chtimes(path, modTime, modTime))
+	return path
+}
+
+// newTestLogger returns a logger in dir that reports its maintenance
+// problems to the returned slice.
+func newTestLogger(t *testing.T, dir, prefix string, backups int) (*RotatingLogger, *[]error) {
+	t.Helper()
+	problems := &[]error{}
+	l, err := NewRotatingLogger(Config{
+		Dir: dir, Prefix: prefix, MaxBackups: backups,
+		Warn: func(err error) { *problems = append(*problems, err) },
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { l.Close() })
+	return l, problems
+}
+
+// rotateTimes makes the logger rotate n times.
+func rotateTimes(t *testing.T, l *RotatingLogger, n int) {
+	t.Helper()
+	l.maxSize = 1
+	require.NoError(t, l.WriteEvent(event.NewS3Event()))
+	for range n {
+		require.NoError(t, l.WriteEvent(event.NewS3Event()))
+	}
+}
+
+func names(t *testing.T, dir string) []string {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	var out []string
+	for _, e := range entries {
+		out = append(out, e.Name())
+	}
+	return out
+}
+
+func TestOwnsName(t *testing.T) {
+	for _, tc := range []struct {
+		prefix, name string
+		want         bool
+	}{
+		{"test", "test_2026-01-02_03-04-05.log", true},
+		{"test", "test_2026-01-02_03-04-05.1.log", true},
+		{"test", "test_2026-01-02_03-04-05.999.log", true},
+		{"te[s]t*", "te[s]t*_2026-01-02_03-04-05.log", true},
+		{"a_b", "a_b_2026-01-02_03-04-05.log", true},
+
+		{"test", "test_notes.log", false},
+		{"test", "test_.log", false},
+		{"test", "test.log", false},
+		{"test", "test_2026-01-02_03-04-05", false},
+		{"test", "test_2026-01-02_03-04-05.txt", false},
+		{"test", "test_2026-01-02_03-04-05.log.gz", false},
+		{"test", "test_2026-01-02.log", false},
+		{"test", "test_2026-13-02_03-04-05.log", false},
+		{"test", "test_2026-01-02_3-04-05.log", false},
+		{"test", "test_2026-01-02_03-04-05.0.log", false},
+		{"test", "test_2026-01-02_03-04-05.01.log", false},
+		{"test", "test_2026-01-02_03-04-05.1000.log", false},
+		{"test", "test_2026-01-02_03-04-05.-1.log", false},
+		{"test", "test_2026-01-02_03-04-05..log", false},
+		{"test", "test_2026-01-02_03-04-05.old.log", false},
+		// Another program's prefix that starts with this one.
+		{"test", "test_app_2026-01-02_03-04-05.log", false},
+		{"te[s]t", "test_2026-01-02_03-04-05.log", false},
+	} {
+		assert.Equal(t, tc.want, ownsName(tc.prefix, tc.name), "prefix %q, name %q", tc.prefix, tc.name)
+	}
+}
+
+// A log directory may be shared. Whatever is in it that this logger did not
+// write keeps its mode and its place.
+func TestRetentionLeavesOtherFilesAlone(t *testing.T) {
+	dir, outside := t.TempDir(), t.TempDir()
+	old := time.Unix(100, 0)
+	others := []string{
+		writeFile(t, dir, "test_notes.log", 0o644, old),
+		writeFile(t, dir, "test_app_2026-01-02_03-04-05.log", 0o644, old),
+		writeFile(t, dir, "test_2026-01-02_03-04-05.old.log", 0o644, old),
+	}
+	target := writeFile(t, outside, "target", 0o644, old)
+	link := filepath.Join(dir, "test_2026-01-02_03-04-05.log")
+	require.NoError(t, os.Symlink(target, link))
+	subdir := filepath.Join(dir, "test_2026-01-02_03-04-06.log")
+	require.NoError(t, os.Mkdir(subdir, 0o755))
+
+	l, problems := newTestLogger(t, dir, "test", 1)
+	rotateTimes(t, l, 3)
+
+	for _, path := range append(others, target) {
+		info, err := os.Stat(path)
+		require.NoError(t, err)
+		assert.Equal(t, os.FileMode(0o644), info.Mode().Perm(), path)
+	}
+	assert.FileExists(t, link)
+	assert.DirExists(t, subdir)
+	assert.Empty(t, *problems)
+}
+
+// The characters of a glob pattern mean themselves in a directory or prefix.
+func TestRetentionTakesNamesLiterally(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "logs[1]*")
+	require.NoError(t, os.Mkdir(dir, 0o755))
+	old := time.Unix(100, 0)
+	other := writeFile(t, dir, "test_2026-01-02_03-04-05.log", 0o644, old)
+	own := writeFile(t, dir, "te[s]t_2026-01-02_03-04-05.log", 0o644, old)
+
+	l, _ := newTestLogger(t, dir, "te[s]t", 1)
+	info, err := os.Stat(own)
+	require.NoError(t, err)
+	assert.Equal(t, os.FileMode(0o640), info.Mode().Perm(), "a log of this prefix is tightened")
+
+	rotateTimes(t, l, 2)
+	assert.NoFileExists(t, own)
+	info, err = os.Stat(other)
+	require.NoError(t, err)
+	assert.Equal(t, os.FileMode(0o644), info.Mode().Perm())
+}
+
+// MaxBackups counts closed files, whether a rotation or a restart closed
+// them, and the oldest go first.
+func TestRetentionCountsClosedFiles(t *testing.T) {
+	dir := t.TempDir()
+	for i := range 5 {
+		writeFile(t, dir, fmt.Sprintf("test_2026-01-0%d_00-00-00.log", i+1), 0o640, time.Unix(int64(100+i), 0))
+	}
+
+	l, problems := newTestLogger(t, dir, "test", 2)
+	active := filepath.Base(l.currentFile.Name())
+	assert.ElementsMatch(t, []string{
+		"test_2026-01-04_00-00-00.log", "test_2026-01-05_00-00-00.log", active,
+	}, names(t, dir), "after a restart")
+
+	rotateTimes(t, l, 1)
+	assert.ElementsMatch(t, []string{
+		"test_2026-01-05_00-00-00.log", active, filepath.Base(l.currentFile.Name()),
+	}, names(t, dir), "after a rotation")
+	assert.Empty(t, *problems)
+}
+
+// Files of one second share a timestamp, and a coarse filesystem clock can
+// give several the same modification time: the name decides between those.
+func TestRetentionOrdersTiesByName(t *testing.T) {
+	dir := t.TempDir()
+	tied := time.Unix(100, 0)
+	for _, name := range []string{
+		"test_2026-01-01_00-00-00.10.log",
+		"test_2026-01-01_00-00-00.2.log",
+		"test_2026-01-01_00-00-00.log",
+		"test_2026-01-01_00-00-01.log",
+	} {
+		writeFile(t, dir, name, 0o640, tied)
+	}
+
+	l, _ := newTestLogger(t, dir, "test", 2)
+	assert.ElementsMatch(t, []string{
+		"test_2026-01-01_00-00-00.10.log", "test_2026-01-01_00-00-01.log",
+		filepath.Base(l.currentFile.Name()),
+	}, names(t, dir))
+}
+
+// Two instances can log to one directory, the service and an attach say. The
+// file the other one is writing is not a backup, however old it looks.
+func TestRetentionKeepsAnotherInstancesActiveFile(t *testing.T) {
+	dir := t.TempDir()
+	first, _ := newTestLogger(t, dir, "test", 1)
+	require.NoError(t, first.WriteEvent(event.NewS3Event()))
+	active := first.currentFile.Name()
+	old := time.Unix(100, 0)
+	require.NoError(t, os.Chtimes(active, old, old))
+
+	second, _ := newTestLogger(t, dir, "test", 1)
+	// A second per rotation, so that no name is given out again.
+	clock := time.Now()
+	second.now = func() time.Time { clock = clock.Add(time.Second); return clock }
+	assert.NotEqual(t, active, second.currentFile.Name(), "two instances do not share a file")
+	rotateTimes(t, second, 3)
+	assert.FileExists(t, active)
+
+	require.NoError(t, first.Close())
+	rotateTimes(t, second, 1)
+	assert.NoFileExists(t, active, "once closed it is a backup like any other")
+}
+
+// If no new file can be opened, nothing is deleted to make room for it and
+// the lines go on being written to the old one.
+func TestFailedRotationKeepsLogging(t *testing.T) {
+	dir := t.TempDir()
+	backup := writeFile(t, dir, "test_2026-01-01_00-00-00.log", 0o640, time.Unix(100, 0))
+	l, _ := newTestLogger(t, dir, "test", 1)
+	active := l.currentFile.Name()
+	require.NoError(t, l.WriteEvent(event.NewS3Event()))
+	l.maxSize = 1
+
+	now := time.Now()
+	l.now = func() time.Time { return now }
+	fail := fmt.Errorf("no space left on device")
+	realOpen := l.open
+	opens := 0
+	l.open = func(string, int, os.FileMode) (*os.File, error) { opens++; return nil, fail }
+
+	for range 3 {
+		require.ErrorIs(t, l.WriteEvent(event.NewS3Event()), fail)
+	}
+	assert.Equal(t, 1, opens, "the open is not retried for every event")
+	content, err := os.ReadFile(active)
+	require.NoError(t, err)
+	assert.Equal(t, 4, countLines(content), "no line is lost")
+	assert.FileExists(t, backup)
+
+	l.open = realOpen
+	now = now.Add(rotateRetryInterval)
+	require.NoError(t, l.WriteEvent(event.NewS3Event()))
+	assert.NotEqual(t, active, l.currentFile.Name())
+	assert.NoFileExists(t, backup)
+}
+
+// A file that cannot be tightened or removed is named, and does not keep
+// the logger from starting.
+func TestMaintenanceProblemsAreReported(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root may remove files from any directory")
+	}
+	dir := t.TempDir()
+	stuck := writeFile(t, dir, "test_2026-01-01_00-00-00.log", 0o640, time.Unix(100, 0))
+	writeFile(t, dir, "test_2026-01-02_00-00-00.log", 0o640, time.Unix(200, 0))
+	l, problems := newTestLogger(t, dir, "test", 5)
+	l.maxBackups = 1
+
+	require.NoError(t, os.Chmod(dir, 0o500))
+	t.Cleanup(func() { os.Chmod(dir, 0o700) })
+	l.pruneBackups()
+
+	require.Len(t, *problems, 1)
+	assert.ErrorContains(t, (*problems)[0], "remove")
+	assert.ErrorContains(t, (*problems)[0], stuck)
+	assert.ErrorIs(t, (*problems)[0], os.ErrPermission)
+}
+
+func countLines(b []byte) int {
+	n := 0
+	for _, c := range b {
+		if c == '\n' {
+			n++
+		}
+	}
+	return n
+}
