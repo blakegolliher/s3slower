@@ -341,3 +341,23 @@ func TestNewRefusesUnknownNames(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, r.Close())
 }
+
+// A reload says of each setting that it cannot apply.
+func TestReloadNamesSettingsThatNeedARestart(t *testing.T) {
+	for section, change := range map[string]func(*config.AppConfig){
+		"prometheus":     func(c *config.AppConfig) { c.Prometheus.Port = 9001 },
+		"file":           func(c *config.AppConfig) { c.File.MaxBackups++ },
+		"screen":         func(c *config.AppConfig) { c.Screen.MaxURLLength++ },
+		"perf_buffer_kb": func(c *config.AppConfig) { c.PerfBufferKB = 1024 },
+		"pid":            func(c *config.AppConfig) { c.PID = 7 },
+		"metrics":        func(c *config.AppConfig) { c.Metrics.Labels = []string{"bucket"} },
+		"s3_endpoints":   func(c *config.AppConfig) { c.S3Endpoints = []string{"s3.example.com"} },
+	} {
+		r := &Runner{lastAppCfg: &config.AppConfig{}}
+		edited := config.AppConfig{}
+		change(&edited)
+		stderr := captureStderr(t, func() { r.handleAppConfigChange(&edited) })
+		assert.Equal(t, "warning: "+section+" settings changed in config file; restart s3slower to apply\n", stderr)
+		assert.Empty(t, captureStderr(t, func() { r.handleAppConfigChange(&edited) }), "the same file again")
+	}
+}

@@ -1,4 +1,3 @@
-// Package runner provides tests for the s3slower runner.
 package runner
 
 import (

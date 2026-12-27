@@ -1,5 +1,3 @@
-// Package runner — tests for the three correctness fixes in commit 3:
-// IPv6-safe isLocalEndpoint, label-union pre-fill, and detach callback wiring.
 package runner
 
 import (
@@ -78,13 +76,9 @@ func TestOnProcessDetachRemovesLabels(t *testing.T) {
 	assert.True(t, has200, "pid 200 should remain in targetLabels")
 }
 
-// TestHandleEventPrefillsExtraLabels covers bug #4. Metrics are registered
-// with a non-empty extra-label union; an event arrives from a PID that is
-// not in r.targetLabels (startup race, non-target traffic that passes the
-// S3 filter, or a target without its own prom_labels). Before the fix this
-// called CounterVec.With with fewer label values than the descriptor and
-// panicked with "inconsistent label cardinality". After the fix, missing
-// keys are filled with "".
+// Every metric has the labels of all targets. A request of a process that is
+// no target, or of one whose target sets only some of them, has the others
+// empty: leaving any out makes CounterVec.With panic.
 func TestHandleEventPrefillsExtraLabels(t *testing.T) {
 	optional := []string{"bucket", "endpoint"}
 	extra := []string{"client", "env"}

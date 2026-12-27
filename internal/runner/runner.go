@@ -420,6 +420,12 @@ func (r *Runner) handleAppConfigChange(cfg *config.AppConfig) {
 		if prev.PID != cfg.PID {
 			warnStatic("pid")
 		}
+		if !reflect.DeepEqual(prev.Metrics, cfg.Metrics) {
+			warnStatic("metrics")
+		}
+		if !slices.Equal(prev.S3Endpoints, cfg.S3Endpoints) {
+			warnStatic("s3_endpoints")
+		}
 	}
 
 	r.mu.Lock()
@@ -635,7 +641,8 @@ func (r *Runner) Run(ctx context.Context) error {
 			r.terminal != nil, r.logger != nil, r.exporter != nil)
 	}
 
-	// Start periodic cleanup of stale PIDs and in-flight requests
+	// Forget processes that have ended. Requests that were never answered need
+	// no such care: the kernel map they are in drops the oldest when it is full.
 	cleanupTicker := time.NewTicker(30 * time.Second)
 	defer cleanupTicker.Stop()
 
@@ -687,7 +694,7 @@ func (r *Runner) handleEvent(evt *event.S3Event) error {
 		return nil
 	}
 
-	// Skip clearly non-HTTP traffic (no method, no bucket, no S3 markers)
+	// Something other than HTTP, or not a request for S3 in any respect.
 	if evt.Bucket == "" && evt.Operation == "UNKNOWN" && !evt.IsS3Traffic {
 		return nil
 	}
@@ -698,8 +705,8 @@ func (r *Runner) handleEvent(evt *event.S3Event) error {
 		return nil
 	}
 
-	// Filter non-S3 traffic. The BPF captures ALL HTTP traffic system-wide
-	// including Prometheus scrapes, Grafana queries, OTel pushes, dnf, health checks.
+	// The BPF programs report every HTTP request there is, also those of
+	// Prometheus, Grafana, OpenTelemetry, dnf and health checks.
 	if !r.isLikelyS3Event(evt) {
 		return nil
 	}
@@ -762,32 +769,32 @@ func (r *Runner) startPrometheusServer() <-chan error {
 	return failed
 }
 
-// isLikelyS3Event determines if an event is real S3 traffic vs internal HTTP noise.
-// With a 512-byte BPF capture buffer, x-amz-* headers are visible for all known
-// S3 clients. Traffic without these markers is almost certainly non-S3 HTTP.
+// isLikelyS3Event tells requests for S3 from other HTTP.
+//
+// The first 2048 bytes of a request are captured. If those have the host of an
+// S3 endpoint, or the headers S3 clients send, the event says so already
+// (event.S3Event.IsS3Traffic); requests to other AWS services, which are signed
+// the same way, were told by their host. What is left has neither: unsigned
+// reads of a public bucket on a host that is not known to be S3, a request
+// whose headers go beyond the capture, and everything that is not S3. Of these,
+// one that has the form of an S3 operation is taken for one if it goes to
+// another machine by IP address, as requests to S3 storage of one's own often
+// do and those to package mirrors and web services hardly ever.
 func (r *Runner) isLikelyS3Event(evt *event.S3Event) bool {
-	// x-amz-* or AWS4-HMAC-SHA256 headers found = definitely S3
 	if evt.IsS3Traffic {
 		return true
 	}
-	// UNKNOWN operation = parser couldn't map to any S3 op (e.g., OTel POST /v1/metrics)
+	// Not the form of an S3 operation, as in POST /v1/metrics.
 	if evt.Operation == "UNKNOWN" {
 		return false
 	}
-	// Known S3 operation but no x-amz headers in buffer.
-	// Could be S3 with extremely long headers pushing x-amz past 512 bytes,
-	// or non-S3 HTTP whose path happens to look like an S3 operation
-	// (e.g., GET /rocky/... from dnf, GET /api/... from Grafana).
 	if evt.Endpoint == "" {
 		return false
 	}
-	// Reject traffic to this machine (Prometheus, Grafana, health checks)
+	// Prometheus, Grafana and health checks on this machine.
 	if r.isLocalEndpoint(evt.Endpoint) {
 		return false
 	}
-	// Without S3 markers, only trust requests to IP-addressed endpoints.
-	// On-prem S3 endpoints use IPs (e.g., 192.0.2.10); non-S3 noise
-	// targets DNS hostnames (mirrors.rit.edu, pypi.org, etc.).
 	return httputil.IsIPAddress(evt.Endpoint)
 }
 
