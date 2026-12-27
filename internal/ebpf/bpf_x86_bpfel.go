@@ -13,6 +13,13 @@ import (
 	"github.com/cilium/ebpf"
 )
 
+type bpfConnKeyT struct {
+	_    structs.HostLayout
+	Conn uint64
+	Pid  uint32
+	Kind uint32
+}
+
 type bpfEventT struct {
 	_               structs.HostLayout
 	TimestampUs     uint64
@@ -45,9 +52,9 @@ type bpfReadArgsT struct {
 	_            structs.HostLayout
 	BufPtr       uint64
 	ReadbytesPtr uint64
-	Fd           uint32
+	Conn         uint64
 	Source       uint8
-	Pad          [3]uint8
+	Pad          [7]uint8
 	BufLen       uint64
 }
 

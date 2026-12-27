@@ -474,3 +474,39 @@ func TestReadsThatDoNotCount(t *testing.T) {
 		c.do("config %d 0", configTargetPID)
 	})
 }
+
+// The handle of a TLS connection is an address. Two of them can differ in the
+// upper half only, and one can be the number of a file descriptor.
+func TestConnectionIdentity(t *testing.T) {
+	h := newHost(t)
+	at := 0
+	pathOf := func(tr transport, id uint64) string { return fmt.Sprintf("/b/%s-%x", tr.name, id) }
+	var all []conn
+	for _, tr := range transports {
+		switch tr.name {
+		case "http", "openssl", "go":
+			all = append(all, conn{h, tr, 0x30})
+		}
+	}
+	// openssl and go share one kind of handle, so theirs differ.
+	all[2].id = 0x7000_0000_0040
+	for _, c := range append([]conn(nil), all[1:]...) {
+		for _, upper := range []uint64{0x1_0000_0000, 0x5555_0000_0000} {
+			c.id += upper
+			all = append(all, c)
+		}
+	}
+	for _, c := range all {
+		at += 100
+		c.at(at)
+		c.write(strings.Replace(getHead, "/b/other", pathOf(c.transport, c.id), 1))
+	}
+	assert.Equal(t, fmt.Sprintf("pending %d", len(all)), h.pending())
+	for i, c := range all {
+		c.at(10_000)
+		events := c.read(final)
+		require.Len(t, events, 1, pathOf(c.transport, c.id))
+		assert.Equal(t, pathOf(c.transport, c.id), events[0].Path)
+		assert.Equal(t, uint64(10_000-100*(i+1)), events[0].LatencyUs)
+	}
+}

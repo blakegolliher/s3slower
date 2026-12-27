@@ -86,13 +86,34 @@ struct req_info_t {
 #define READ_SRC_KPROBE  0
 #define READ_SRC_UPROBE  1
 
+// Identifies a connection of a process: by its file descriptor, or by the
+// address of the TLS library's handle. All of the address counts, since memory
+// is handed out from places that are more than 4 GiB apart.
+struct conn_key_t {
+    __u64 conn;
+    __u32 pid;
+    __u32 kind;
+};
+#define CONN_FILE 0
+#define CONN_TLS 1
+
+static __always_inline struct conn_key_t file_conn(__u32 pid, __s32 fd) {
+    struct conn_key_t key = {.conn = (__u32)fd, .pid = pid, .kind = CONN_FILE};
+    return key;
+}
+
+static __always_inline struct conn_key_t tls_conn(__u32 pid, __u64 handle) {
+    struct conn_key_t key = {.conn = handle, .pid = pid, .kind = CONN_TLS};
+    return key;
+}
+
 // Saves read() arguments from entry probe for use in return probe.
 struct read_args_t {
     __u64 buf_ptr;
     __u64 readbytes_ptr; // SSL_read_ex: pointer to size_t output param
-    __u32 fd;
+    __u64 conn;     // file descriptor or TLS handle, see conn_key_t
     __u8  source;   // READ_SRC_KPROBE or READ_SRC_UPROBE
-    __u8  _pad[3];
+    __u8  _pad[7];
     __u64 buf_len;  // readv, recvmsg: size of the buffer at buf_ptr; 0: no less than the read returns
 };
 
@@ -125,7 +146,7 @@ struct {
 struct {
     __uint(type, BPF_MAP_TYPE_LRU_HASH);
     __uint(max_entries, 10240);
-    __type(key, __u64);
+    __type(key, struct conn_key_t);
     __type(value, struct req_info_t);
 } req_map SEC(".maps");
 
@@ -434,10 +455,11 @@ static __always_inline int find_final_response(struct req_info_t *req, struct un
 // check that it moves to another register is no check to the verifier.
 #define HIDDEN(var) asm volatile("" : "+r"(var))
 
-// Looks through the head of the pending request at key. Returns 0 if its end was
+// Looks through the head of the pending request on a connection. Returns 0 if its end was
 // not captured, else the number of bytes up to that and, in the upper half, up
 // to the value of Content-Length (0 if there is none).
-__noinline __u32 scan_request_head(__u64 key) {
+__noinline __u32 scan_request_head(__u64 conn, __u32 pid, __u32 kind) {
+    struct conn_key_t key = {.conn = conn, .pid = pid, .kind = kind};
     struct req_info_t *req = bpf_map_lookup_elem(&req_map, &key);
     if (!req)
         return 0;
@@ -470,10 +492,10 @@ __noinline __u32 scan_request_head(__u64 key) {
 //
 // sent can be too high, since a write is counted when it begins and the system
 // may take less of it, and too low for a body sent by sendfile.
-static __always_inline int request_is_sent(struct req_info_t *req, __u64 key) {
+static __always_inline int request_is_sent(struct req_info_t *req, const struct conn_key_t *key) {
     if (req->data[0] != 'P')
         return 1;  // only PUT and POST have a body
-    __u32 found = scan_request_head(key);
+    __u32 found = scan_request_head(key->conn, key->pid, key->kind);
     __u32 head_size = found & 0xffff, length_at = found >> 16;
     if (head_size == 0 || length_at == 0)
         return 1;  // there is no telling
@@ -496,8 +518,8 @@ static __always_inline int request_is_sent(struct req_info_t *req, __u64 key) {
 
 // Records a pending request if buf (count bytes being written, of total in this
 // call) starts an HTTP request. key identifies the connection for the matching
-// read; fd is the connection identifier reported in the event.
-static __always_inline int track_request(__u64 key, __u32 fd, const char *buf, __u64 count, __u64 total) {
+// read; the event has the lower half of its number.
+static __always_inline int track_request(struct conn_key_t key, const char *buf, __u64 count, __u64 total) {
     char check[HTTP_CHECK_SIZE] = {};
     __u32 size = count < HTTP_CHECK_SIZE ? count : HTTP_CHECK_SIZE;
     if (bpf_probe_read_user(check, size, buf) < 0)
@@ -507,7 +529,7 @@ static __always_inline int track_request(__u64 key, __u32 fd, const char *buf, _
     // What is written while a request is pending is the rest of it, unless all
     // of it was sent. The time it began at stays.
     struct req_info_t *pending = bpf_map_lookup_elem(&req_map, &key);
-    if (pending && !(starts_request && request_is_sent(pending, key))) {
+    if (pending && !(starts_request && request_is_sent(pending, &key))) {
         pending->sent += total;
         return 0;
     }
@@ -522,7 +544,7 @@ static __always_inline int track_request(__u64 key, __u32 fd, const char *buf, _
 
     req->start_time = bpf_ktime_get_ns() / 1000;
     req->req_size = count;
-    req->fd = fd;
+    req->fd = key.conn;
     req->sent = total;
     next_response(req);
     bpf_get_current_comm(&req->comm, sizeof(req->comm));
@@ -540,19 +562,19 @@ static __always_inline int track_request(__u64 key, __u32 fd, const char *buf, _
 
 // Emits the event for a pending request, whose final response has started
 // arriving in buf_ptr, then forgets the request.
-static __always_inline int complete_request(void *ctx, struct req_info_t *req, __u64 req_key, __u64 buf_ptr,
-                                            __u32 resp_bytes) {
+static __always_inline int complete_request(void *ctx, struct req_info_t *req, const struct conn_key_t *req_key,
+                                            __u64 buf_ptr, __u32 resp_bytes) {
     __u64 now = bpf_ktime_get_ns() / 1000;
     __u64 latency_us = now - req->start_time;
     if (should_filter_latency(latency_us)) {
-        bpf_map_delete_elem(&req_map, &req_key);
+        bpf_map_delete_elem(&req_map, req_key);
         return 0;
     }
 
     __u32 zero = 0;
     struct event_t *event = bpf_map_lookup_elem(&event_heap, &zero);
     if (!event) {
-        bpf_map_delete_elem(&req_map, &req_key);
+        bpf_map_delete_elem(&req_map, req_key);
         return 0;
     }
 
@@ -580,15 +602,15 @@ static __always_inline int complete_request(void *ctx, struct req_info_t *req, _
     event->is_partial = req->early_len == 0 && !(resp_bytes >= MIN_RESP_SIZE && is_response_start(event->resp_data));
 
     bpf_perf_event_output(ctx, &events, BPF_F_CURRENT_CPU, event, sizeof(*event));
-    bpf_map_delete_elem(&req_map, &req_key);
+    bpf_map_delete_elem(&req_map, req_key);
 
     return 0;
 }
 
 // Takes in what a read returned: len bytes at buf_ptr. Reports the request that
 // is pending at req_key if its final response has begun.
-static __noinline int take_response(void *ctx, __u64 req_key, __u64 buf_ptr, __u64 len) {
-    struct req_info_t *req = bpf_map_lookup_elem(&req_map, &req_key);
+static __noinline int take_response(void *ctx, const struct conn_key_t *req_key, __u64 buf_ptr, __u64 len) {
+    struct req_info_t *req = bpf_map_lookup_elem(&req_map, req_key);
     if (!req)
         return 0;
     struct unread_t rest = {.ptr = buf_ptr, .len = len};
@@ -613,7 +635,7 @@ int kprobe_sys_write(struct pt_regs *ctx) {
     if (fd < 3 || count == 0)
         return 0;
 
-    return track_request(((__u64)pid << 32) | (__u32)fd, fd, buf, count, count);
+    return track_request(file_conn(pid, fd), buf, count, count);
 }
 
 // sendto(int fd, void *buff, size_t len, unsigned flags, ...) - same first 3 args as write
@@ -631,7 +653,7 @@ int kprobe_sys_sendto(struct pt_regs *ctx) {
     if (fd < 3 || count == 0)
         return 0;
 
-    return track_request(((__u64)pid << 32) | (__u32)fd, fd, buf, count, count);
+    return track_request(file_conn(pid, fd), buf, count, count);
 }
 
 // Reads the first buffer of the vector a writev, readv, sendmsg or recvmsg
@@ -679,7 +701,7 @@ int kprobe_sys_writev(struct pt_regs *ctx) {
     if (first_iovec(vec, vlen, &first) < 0)
         return 0;
 
-    return track_request(((__u64)pid << 32) | (__u32)fd, fd, (const char *)first.base, first.len, iovec_size(vec, vlen));
+    return track_request(file_conn(pid, fd), (const char *)first.base, first.len, iovec_size(vec, vlen));
 }
 
 // sendmsg(int fd, struct user_msghdr *msg, unsigned flags, ...)
@@ -701,7 +723,7 @@ int kprobe_sys_sendmsg(struct pt_regs *ctx) {
     if (first_iovec(msg.iov, msg.iovlen, &first) < 0)
         return 0;
 
-    return track_request(((__u64)pid << 32) | (__u32)fd, fd, (const char *)first.base, first.len,
+    return track_request(file_conn(pid, fd), (const char *)first.base, first.len,
                          iovec_size(msg.iov, msg.iovlen));
 }
 
@@ -712,7 +734,7 @@ int kprobe_sys_sendmsg(struct pt_regs *ctx) {
 SEC("kprobe/sys_connect")
 int kprobe_sys_connect(struct pt_regs *ctx) {
     __u32 pid = bpf_get_current_pid_tgid() >> 32;
-    __u64 key = ((__u64)pid << 32) | (__u32)PT_REGS_PARM1(ctx);
+    struct conn_key_t key = file_conn(pid, PT_REGS_PARM1(ctx));
 
     bpf_map_delete_elem(&req_map, &key);
     return 0;
@@ -723,9 +745,7 @@ int kprobe_sys_connect(struct pt_regs *ctx) {
 // which is the first argument of every write and read call. The thread
 // cannot be used: an event loop (curl in parallel mode, asyncio) drives many
 // connections from one thread, and a request written by one thread may have
-// its response read by another. As for Go, the low 32 bits of the pointer
-// identify the connection within its process.
-#define TLS_CONN_ID(ctx) ((__u32)PT_REGS_PARM1(ctx))
+// its response read by another.
 
 // SSL_free, gnutls_deinit, PR_Close, s2n_connection_free: the function that
 // ends a TLS connection, which takes the handle first. The memory of a handle
@@ -733,7 +753,7 @@ int kprobe_sys_connect(struct pt_regs *ctx) {
 SEC("uprobe/tls_free")
 int uprobe_tls_free(struct pt_regs *ctx) {
     __u32 pid = bpf_get_current_pid_tgid() >> 32;
-    __u64 key = ((__u64)pid << 32) | TLS_CONN_ID(ctx);
+    struct conn_key_t key = tls_conn(pid, PT_REGS_PARM1(ctx));
 
     bpf_map_delete_elem(&req_map, &key);
     return 0;
@@ -751,8 +771,7 @@ int uprobe_ssl_write(struct pt_regs *ctx) {
     if (num <= 0)
         return 0;
 
-    __u32 conn_id = TLS_CONN_ID(ctx);
-    return track_request(((__u64)pid << 32) | conn_id, conn_id, buf, num, num);
+    return track_request(tls_conn(pid, PT_REGS_PARM1(ctx)), buf, num, num);
 }
 
 SEC("uprobe/gnutls_record_send")
@@ -767,8 +786,7 @@ int uprobe_gnutls_send(struct pt_regs *ctx) {
     if (data_size == 0)
         return 0;
 
-    __u32 conn_id = TLS_CONN_ID(ctx);
-    return track_request(((__u64)pid << 32) | conn_id, conn_id, data, data_size, data_size);
+    return track_request(tls_conn(pid, PT_REGS_PARM1(ctx)), data, data_size, data_size);
 }
 
 SEC("uprobe/PR_Write")
@@ -783,8 +801,7 @@ int uprobe_pr_write(struct pt_regs *ctx) {
     if (amount <= 0)
         return 0;
 
-    __u32 conn_id = TLS_CONN_ID(ctx);
-    return track_request(((__u64)pid << 32) | conn_id, conn_id, buf, amount, amount);
+    return track_request(tls_conn(pid, PT_REGS_PARM1(ctx)), buf, amount, amount);
 }
 
 // ========== Read Entry Probes (save buffer pointer for return probes) ==========
@@ -793,7 +810,7 @@ int uprobe_pr_write(struct pt_regs *ctx) {
 // of interest. If none is, drops any entry a read left whose return was
 // not seen, so that this read's return cannot consume it.
 static __always_inline int read_is_awaited(__u64 pid_tgid, int fd) {
-    __u64 req_key = (pid_tgid & 0xFFFFFFFF00000000ULL) | (__u32)fd;
+    struct conn_key_t req_key = file_conn(pid_tgid >> 32, fd);
     if (bpf_map_lookup_elem(&req_map, &req_key))
         return 1;
 
@@ -808,7 +825,7 @@ static __always_inline int save_read(__u64 pid_tgid, int fd, __u64 buf, __u64 bu
     struct read_args_t args = {};
     args.buf_ptr = buf;
     args.buf_len = buf_len;
-    args.fd = (__u32)fd;
+    args.conn = (__u32)fd;
     args.source = READ_SRC_KPROBE;
     bpf_map_update_elem(&read_args_map, &pid_tgid, &args, BPF_ANY);
     return 0;
@@ -889,8 +906,7 @@ int uprobe_ssl_read(struct pt_regs *ctx) {
     if (should_filter_pid(pid))
         return 0;
 
-    __u32 conn_id = TLS_CONN_ID(ctx);
-    __u64 req_key = ((__u64)pid << 32) | conn_id;
+    struct conn_key_t req_key = tls_conn(pid, PT_REGS_PARM1(ctx));
     if (!bpf_map_lookup_elem(&req_map, &req_key))
         return 0;
 
@@ -898,7 +914,7 @@ int uprobe_ssl_read(struct pt_regs *ctx) {
 
     struct read_args_t args = {};
     args.buf_ptr = (__u64)buf;
-    args.fd = conn_id;  // carry the connection to the return probe
+    args.conn = req_key.conn;  // carry the connection to the return probe
     args.source = READ_SRC_UPROBE;
     bpf_map_update_elem(&read_args_map, &pid_tgid, &args, BPF_ANY);
     return 0;
@@ -914,8 +930,7 @@ int uprobe_ssl_read_ex(struct pt_regs *ctx) {
     if (should_filter_pid(pid))
         return 0;
 
-    __u32 conn_id = TLS_CONN_ID(ctx);
-    __u64 req_key = ((__u64)pid << 32) | conn_id;
+    struct conn_key_t req_key = tls_conn(pid, PT_REGS_PARM1(ctx));
     if (!bpf_map_lookup_elem(&req_map, &req_key))
         return 0;
 
@@ -925,7 +940,7 @@ int uprobe_ssl_read_ex(struct pt_regs *ctx) {
     struct read_args_t args = {};
     args.buf_ptr = (__u64)buf;
     args.readbytes_ptr = (__u64)readbytes;
-    args.fd = conn_id;  // carry the connection to the return probe
+    args.conn = req_key.conn;  // carry the connection to the return probe
     args.source = READ_SRC_UPROBE;
     bpf_map_update_elem(&read_args_map, &pid_tgid, &args, BPF_ANY);
     return 0;
@@ -939,8 +954,7 @@ int uprobe_gnutls_recv(struct pt_regs *ctx) {
     if (should_filter_pid(pid))
         return 0;
 
-    __u32 conn_id = TLS_CONN_ID(ctx);
-    __u64 req_key = ((__u64)pid << 32) | conn_id;
+    struct conn_key_t req_key = tls_conn(pid, PT_REGS_PARM1(ctx));
     if (!bpf_map_lookup_elem(&req_map, &req_key))
         return 0;
 
@@ -948,7 +962,7 @@ int uprobe_gnutls_recv(struct pt_regs *ctx) {
 
     struct read_args_t args = {};
     args.buf_ptr = (__u64)buf;
-    args.fd = conn_id;  // carry the connection to the return probe
+    args.conn = req_key.conn;  // carry the connection to the return probe
     args.source = READ_SRC_UPROBE;
     bpf_map_update_elem(&read_args_map, &pid_tgid, &args, BPF_ANY);
     return 0;
@@ -962,8 +976,7 @@ int uprobe_pr_read(struct pt_regs *ctx) {
     if (should_filter_pid(pid))
         return 0;
 
-    __u32 conn_id = TLS_CONN_ID(ctx);
-    __u64 req_key = ((__u64)pid << 32) | conn_id;
+    struct conn_key_t req_key = tls_conn(pid, PT_REGS_PARM1(ctx));
     if (!bpf_map_lookup_elem(&req_map, &req_key))
         return 0;
 
@@ -971,7 +984,7 @@ int uprobe_pr_read(struct pt_regs *ctx) {
 
     struct read_args_t args = {};
     args.buf_ptr = (__u64)buf;
-    args.fd = conn_id;  // carry the connection to the return probe
+    args.conn = req_key.conn;  // carry the connection to the return probe
     args.source = READ_SRC_UPROBE;
     bpf_map_update_elem(&read_args_map, &pid_tgid, &args, BPF_ANY);
     return 0;
@@ -1003,7 +1016,7 @@ static __always_inline int kret_read_common(struct pt_regs *ctx) {
 
     __u64 buf_ptr = args->buf_ptr;
     __u64 buf_len = args->buf_len;
-    __u32 fd = args->fd;
+    __s32 fd = args->conn;
     // Consume the entry even if the read failed (e.g. EAGAIN): a leftover
     // entry would be picked up by a later read on another fd.
     bpf_map_delete_elem(&read_args_map, &pid_tgid);
@@ -1022,8 +1035,8 @@ static __always_inline int kret_read_common(struct pt_regs *ctx) {
         got = buf_len;
 
     // kprobes key requests by real FD, not TID
-    __u64 req_key = ((__u64)pid << 32) | fd;
-    return take_response(ctx, req_key, buf_ptr, got);
+    struct conn_key_t req_key = file_conn(pid, fd);
+    return take_response(ctx, &req_key, buf_ptr, got);
 }
 
 SEC("kretprobe/sys_read")
@@ -1064,15 +1077,15 @@ static __always_inline int uret_read_common(struct pt_regs *ctx, __s64 resp_byte
         return 0;
 
     __u64 buf_ptr = args->buf_ptr;
-    __u32 conn_id = args->fd;  // the connection saved at entry
+    __u64 handle = args->conn;  // the connection saved at entry
     // Consume the entry even if the read failed (e.g. SSL_ERROR_WANT_READ).
     bpf_map_delete_elem(&read_args_map, &pid_tgid);
 
     if (resp_bytes <= 0)
         return 0;
 
-    __u64 req_key = ((__u64)pid << 32) | conn_id;
-    return take_response(ctx, req_key, buf_ptr, resp_bytes);
+    struct conn_key_t req_key = tls_conn(pid, handle);
+    return take_response(ctx, &req_key, buf_ptr, resp_bytes);
 }
 
 SEC("uretprobe/SSL_read")
@@ -1129,20 +1142,20 @@ int uprobe_go_tls_write(struct pt_regs *ctx) {
         return 0;
 
     // Go ABI: RAX = *Conn, RBX = buf pointer, RCX = buf length
-    __u32 conn_id = (__u32)ctx->ax;  // Lower 32 bits of Conn pointer
+    __u64 handle = ctx->ax;
     const char *buf = (const char *)ctx->bx;
     int num = (int)ctx->cx;
     if (num <= 0)
         return 0;
 
-    return track_request(((__u64)pid << 32) | conn_id, conn_id, buf, num, num);
+    return track_request(tls_conn(pid, handle), buf, num, num);
 }
 
 // func (c *Conn) Close() error
 SEC("uprobe/go_tls_close")
 int uprobe_go_tls_close(struct pt_regs *ctx) {
     __u32 pid = bpf_get_current_pid_tgid() >> 32;
-    __u64 key = ((__u64)pid << 32) | (__u32)ctx->ax;
+    struct conn_key_t key = tls_conn(pid, ctx->ax);
 
     bpf_map_delete_elem(&req_map, &key);
     return 0;
@@ -1157,7 +1170,7 @@ int uprobe_go_tls_read(struct pt_regs *ctx) {
         return 0;
 
     // Go ABI: RAX = *Conn, RBX = output buffer pointer, R14 = goroutine
-    __u32 conn_id = (__u32)ctx->ax;
+    __u64 handle = ctx->ax;
     const char *buf = (const char *)ctx->bx;
 
     // Unlike the C TLS probes, we do NOT check req_map here.
@@ -1167,7 +1180,7 @@ int uprobe_go_tls_read(struct pt_regs *ctx) {
     // return, so the return probe will find the req_map entry.
     struct read_args_t args = {};
     args.buf_ptr = (__u64)buf;
-    args.fd = conn_id;  // Carry conn_id to return probe
+    args.conn = handle;  // carry the connection to the return probe
     args.source = READ_SRC_UPROBE;
 
     struct go_read_key_t key = {};
@@ -1195,7 +1208,7 @@ int uretprobe_go_tls_read(struct pt_regs *ctx) {
         return 0;
 
     __u64 buf_ptr = args->buf_ptr;
-    __u32 conn_id = args->fd;  // Retrieve conn_id saved at Read entry
+    __u64 handle = args->conn;  // the connection saved at entry
     bpf_map_delete_elem(&go_read_args, &key);
 
     // Go ABI: RAX = bytes read (same register as C return value)
@@ -1203,8 +1216,8 @@ int uretprobe_go_tls_read(struct pt_regs *ctx) {
     if (ret <= 0)
         return 0;
 
-    __u64 req_key = ((__u64)pid << 32) | conn_id;
-    return take_response(ctx, req_key, buf_ptr, ret);
+    struct conn_key_t req_key = tls_conn(pid, handle);
+    return take_response(ctx, &req_key, buf_ptr, ret);
 }
 
 // ========== Process Exec Tracepoint for Dynamic Binary Discovery ==========
