@@ -531,7 +531,11 @@ func TestSyscallProbesAvoidSyscallWrappers(t *testing.T) {
 	require.NoError(t, err)
 
 	attached := map[string]bool{}
-	for _, p := range syscallProbes {
+	var probes []probe
+	for _, group := range syscallProbes {
+		probes = append(probes, group.probes...)
+	}
+	for _, p := range probes {
 		attached[p.program] = true
 		require.NotEmpty(t, p.symbols, p.program)
 		for _, symbol := range p.symbols {
@@ -546,5 +550,6 @@ func TestSyscallProbesAvoidSyscallWrappers(t *testing.T) {
 			assert.True(t, attached[name], "%s is in the BPF object but is never attached", name)
 		}
 	}
-	assert.True(t, syscallProbes[0].required, "the write probe is the one plain HTTP cannot work without")
+	assert.Equal(t, "kprobe_sys_write", probes[0].program)
+	assert.False(t, syscallProbes[0].optional, "the write probe is the one plain HTTP cannot work without")
 }

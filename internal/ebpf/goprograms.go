@@ -11,14 +11,42 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"syscall"
 	"time"
 )
 
-const (
-	// goSweepInterval is how often s3slower looks for probes on programs
-	// that are gone.
-	goSweepInterval = 30 * time.Second
+// goTiming is how often s3slower looks after the Go programs. Tests have less
+// time than the default.
+type goTiming struct {
+	// sweep is the time between two looks for probes on programs that are
+	// gone, and for programs that were missed: a notice that a program was
+	// started can be lost, and that it was lost is only known once there
+	// is another one.
+	sweep time.Duration
 
+	// poll is the time between two looks for new programs if there are no
+	// notices at all.
+	poll time.Duration
+
+	// spacing is the least time from one look to the next, however many
+	// reasons there are for one. Many programs started at once are what
+	// makes notices get lost, and no time to look through all processes
+	// over and over.
+	spacing time.Duration
+
+	// retry is the time until a program that could not be given its probes
+	// is tried again. It doubles with each attempt.
+	retry time.Duration
+}
+
+var defaultGoTiming = goTiming{
+	sweep:   30 * time.Second,
+	poll:    5 * time.Second,
+	spacing: time.Second,
+	retry:   time.Second,
+}
+
+const (
 	// goSweepsUnused is the number of looks in a row a program has to be
 	// found unused before its probes are removed. Two, so that a tool run
 	// every few seconds keeps its probes between runs.
@@ -27,6 +55,10 @@ const (
 	// maxGoSkipped bounds the list of files known to need no probes, which
 	// would otherwise grow with every program ever run on the host.
 	maxGoSkipped = 8192
+
+	// maxGoAttempts is how often giving a program its probes is tried, over
+	// some four minutes, before it is taken to be impossible.
+	maxGoAttempts = 9
 )
 
 // fileKey identifies a program file and its contents.
@@ -75,14 +107,43 @@ type goProgram struct {
 	unused int
 }
 
+// goFailure is a Go program that uses crypto/tls and could not be given its
+// probes, or could not be read to find out where they go.
+type goFailure struct {
+	attempts int
+	next     time.Time // not to be tried again before that
+}
+
 // onExec is called by WatchExec for every newly exec'd process, so a Go
 // program started after s3slower is traced too.
 func (p *Pipeline) onExec(pid uint32) {
 	p.traceProcess(pid)
 }
 
+// onExecLoss is called by WatchExec when programs were started that onExec
+// was not called for. No request was lost with that, so it does not count as
+// an event dropped; but one of them may be a Go program with requests to come.
+func (p *Pipeline) onExecLoss(count uint64) {
+	p.execsMissed.Add(count)
+	p.debugf("Missed the start of %d programs, looking through the processes", count)
+	p.execsMissedAt.Do(func() {
+		fmt.Fprintf(os.Stderr, "warning: more programs are being started than can be followed. Go programs among those missed "+
+			"are looked for, but not found if they ended at once; further cases are reported with --debug only\n")
+	})
+	p.requestScan()
+}
+
+// requestScan has watchGoPrograms look for programs soon. Any number of
+// requests made before it does are one.
+func (p *Pipeline) requestScan() {
+	select {
+	case p.goRescan <- struct{}{}:
+	default:
+	}
+}
+
 // scanGoTLS traces the Go programs that are installed at known paths or
-// running when s3slower starts.
+// running, except for those that are traced already.
 func (p *Pipeline) scanGoTLS() {
 	for _, path := range p.libraryFinder.FindGoTLS() {
 		p.traceGoBinary(path)
@@ -205,6 +266,9 @@ func (p *Pipeline) traceFile(f *os.File, name string) {
 	if _, ok := p.goSkipped[key]; ok {
 		return
 	}
+	if failure, ok := p.goFailed[key]; ok && time.Now().Before(failure.next) {
+		return
+	}
 
 	// The file is read and attached through the descriptor, which leads to
 	// it wherever it is. The kernel keeps hold of the file once the probes
@@ -215,9 +279,15 @@ func (p *Pipeline) traceFile(f *os.File, name string) {
 		p.skipGoFile(key)
 		return
 	}
-	// From here on the program does use crypto/tls, so not tracing it is a
-	// blind spot the operator should hear about, once.
+	// From here on the program does use crypto/tls, or may, so not tracing
+	// it is a blind spot the operator should hear about, once.
 	if err != nil {
+		var unreadable syscall.Errno
+		if errors.As(err, &unreadable) {
+			p.retryGoFile(key, name, err)
+			return
+		}
+		// What is in the file will not change with time.
 		fmt.Fprintf(os.Stderr, "warning: HTTPS requests from %s will not be traced: %v\n", name, err)
 		p.skipGoFile(key)
 		return
@@ -225,9 +295,12 @@ func (p *Pipeline) traceFile(f *os.File, name string) {
 
 	detach, err := p.tracer.AttachGoTLSUprobes(fdPath, points)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "warning: HTTPS requests from %s will not be traced: %v\n", name, err)
-		p.skipGoFile(key)
+		p.retryGoFile(key, name, err)
 		return
+	}
+	if _, ok := p.goFailed[key]; ok {
+		delete(p.goFailed, key)
+		fmt.Fprintf(os.Stderr, "HTTPS requests from %s are traced now\n", name)
 	}
 
 	// The same file with other contents was rewritten in place, and the
@@ -253,6 +326,35 @@ func (p *Pipeline) traceFile(f *os.File, name string) {
 	p.debugf("Tracing Go crypto/tls in %s", name)
 }
 
+// retryGoFile has a program tried again that could not be read or given its
+// probes, for a reason that may pass: the kernel was short of memory, say, or
+// s3slower of file descriptors. The caller holds goMu.
+func (p *Pipeline) retryGoFile(key fileKey, name string, err error) {
+	failure, ok := p.goFailed[key]
+	if !ok {
+		if p.goFailed == nil || len(p.goFailed) >= maxGoSkipped {
+			p.goFailed = make(map[fileKey]*goFailure)
+		}
+		failure = &goFailure{}
+		p.goFailed[key] = failure
+	}
+	failure.attempts++
+	if failure.attempts >= maxGoAttempts {
+		fmt.Fprintf(os.Stderr, "warning: HTTPS requests from %s will not be traced: %v\n", name, err)
+		delete(p.goFailed, key)
+		p.skipGoFile(key)
+		return
+	}
+	if failure.attempts == 1 {
+		fmt.Fprintf(os.Stderr, "warning: HTTPS requests from %s are not traced for now: %v. Trying again\n", name, err)
+	} else {
+		p.debugf("Attempt %d to trace %s: %v", failure.attempts, name, err)
+	}
+	wait := p.goTiming.retry << (failure.attempts - 1)
+	failure.next = time.Now().Add(wait)
+	time.AfterFunc(wait, p.requestScan)
+}
+
 // skipGoFile remembers that a file needs no probes. The caller holds goMu.
 func (p *Pipeline) skipGoFile(key fileKey) {
 	// Starting over when the list is full costs one more look at each
@@ -263,17 +365,29 @@ func (p *Pipeline) skipGoFile(key fileKey) {
 	p.goSkipped[key] = struct{}{}
 }
 
-// watchGoPrograms removes the probes of Go programs that are gone, until
-// stop is closed.
-func (p *Pipeline) watchGoPrograms(stop <-chan struct{}) {
-	ticker := time.NewTicker(goSweepInterval)
-	defer ticker.Stop()
+// watchGoPrograms finds the Go programs that onExec was not called for or
+// that could not be traced at first, and removes the probes of those that are
+// gone, until stop is closed.
+func (p *Pipeline) watchGoPrograms(stop <-chan struct{}, scanEvery time.Duration) {
+	scan := time.NewTicker(scanEvery)
+	defer scan.Stop()
+	sweep := time.NewTicker(p.goTiming.sweep)
+	defer sweep.Stop()
 	for {
 		select {
 		case <-stop:
 			return
-		case <-ticker.C:
+		case <-sweep.C:
 			p.releaseUnusedGoPrograms()
+			continue
+		case <-scan.C:
+		case <-p.goRescan:
+		}
+		p.scanGoTLS()
+		select {
+		case <-stop:
+			return
+		case <-time.After(p.goTiming.spacing):
 		}
 	}
 }

@@ -179,7 +179,7 @@ type execOnStopTracer struct {
 	onExec func(pid uint32)
 }
 
-func (m *execOnStopTracer) WatchExec(cb func(pid uint32)) error {
+func (m *execOnStopTracer) WatchExec(cb func(pid uint32), _ func(uint64)) error {
 	m.onExec = cb
 	return nil
 }

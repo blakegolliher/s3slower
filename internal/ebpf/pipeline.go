@@ -39,8 +39,8 @@ type Pipeline struct {
 	minLatencyMs uint64
 
 	// stopCh ends what the pipeline runs in the background, which Stop then
-	// waits for: the sweep for programs that are gone and the removal
-	// of probes from ones that were rewritten.
+	// waits for: the look for programs that were missed or are gone, and
+	// the removal of probes from ones that were rewritten.
 	stopCh   chan struct{}
 	stopOnce sync.Once
 	work     sync.WaitGroup
@@ -56,15 +56,22 @@ type Pipeline struct {
 	// of what is running on the machine it is tested on.
 	procRoot string
 
-	// goTraced holds the Go programs with crypto/tls probes on them and
-	// goSkipped the files found to need none, so that each file is
-	// analysed, attached and reported once. See goprograms.go. They have
-	// their own lock because they are used under mu (the scan in Start),
-	// from the exec watcher's goroutine and from the sweep.
+	// goTraced holds the Go programs with crypto/tls probes on them,
+	// goSkipped the files found to need none, and goFailed the programs
+	// that could not be given theirs and are to be tried again. So each
+	// file is analysed, attached and reported once. See goprograms.go.
+	// They have their own lock because they are used under mu (the scan in
+	// Start), from the exec watcher's goroutine and from the sweep.
 	goMu           sync.Mutex
 	goTraced       map[fileKey]*goProgram
 	goSkipped      map[fileKey]struct{}
+	goFailed       map[fileKey]*goFailure
 	unreadableOnce sync.Once
+
+	goTiming      goTiming
+	goRescan      chan struct{} // holds a request to look through the processes
+	execsMissed   atomic.Uint64
+	execsMissedAt sync.Once // the first time, which is reported
 
 	// procNames caches PID -> process name for client labels.
 	procMu    sync.Mutex
@@ -168,6 +175,8 @@ func newPipeline(tracer Tracer, finder LibraryFinder, config PipelineConfig) *Pi
 		libraryFinder: finder,
 		s3Endpoints:   config.S3Endpoints,
 		stopCh:        make(chan struct{}),
+		goTiming:      defaultGoTiming,
+		goRescan:      make(chan struct{}, 1),
 	}
 	p.debug.Store(config.Debug)
 	return p
@@ -205,28 +214,38 @@ func (p *Pipeline) Start() error {
 		return fmt.Errorf("failed to attach probes: %w", err)
 	}
 
+	// In auto or gotls mode (without an explicit path), find the Go programs
+	// too. Being told of every start comes first: a program that is started
+	// while the others are gone through is then found one way or the other.
+	findGo := p.mode == ProbeModeAuto || (p.mode == ProbeModeGoTLS && p.libraryPath == "")
+	scanEvery := p.goTiming.sweep
+	if findGo {
+		if err := p.tracer.WatchExec(p.onExec, p.onExecLoss); err != nil {
+			scanEvery = p.goTiming.poll
+			fmt.Fprintf(os.Stderr, "warning: cannot tell when programs are started: %v. Go programs are looked for every %s, "+
+				"and those that are gone by then are not traced\n", err, scanEvery)
+		}
+		p.scanGoTLS()
+	}
+
 	// Start event reading
 	if err := p.tracer.Start(p.handleEvent); err != nil {
+		// Its callbacks do not need p.mu before they are given events.
+		p.tracer.Stop()
+		p.work.Wait()
 		p.tracer.DetachAll()
 		p.tracer.Close()
 		return fmt.Errorf("failed to start tracer: %w", err)
 	}
-
 	p.running = true
 
-	// In auto or gotls mode (without an explicit path), watch for new
-	// process starts so Go TLS binaries are discovered instantly.
-	if p.mode == ProbeModeAuto || (p.mode == ProbeModeGoTLS && p.libraryPath == "") {
-		if err := p.tracer.WatchExec(p.onExec); err != nil {
-			fmt.Fprintf(os.Stderr, "warning: exec watcher unavailable, Go TLS auto-discovery disabled: %v\n", err)
-		}
+	if findGo {
 		p.work.Add(1)
 		go func() {
 			defer p.work.Done()
-			p.watchGoPrograms(p.stopCh)
+			p.watchGoPrograms(p.stopCh, scanEvery)
 		}()
 	}
-
 	return nil
 }
 
@@ -271,7 +290,8 @@ func (p *Pipeline) attachOlderOpenSSL(newest string) {
 	}
 }
 
-// attachProbes attaches the appropriate probes based on mode.
+// attachProbes attaches the appropriate probes based on mode, except for those
+// of Go programs that have to be found first.
 func (p *Pipeline) attachProbes() error {
 	p.debugf("Attaching probes in mode: %s", p.mode)
 	switch p.mode {
@@ -305,10 +325,7 @@ func (p *Pipeline) attachProbes() error {
 		if p.libraryPath != "" {
 			return p.tracer.AttachUprobes(p.libraryPath, ProbeModeGoTLS)
 		}
-		// What is installed or running now; the exec watcher (started in
-		// Start()) picks up programs that are started later.
-		p.scanGoTLS()
-		return nil
+		return nil // Start finds the programs
 
 	case ProbeModeAuto:
 		// Try to attach all available probes
@@ -337,11 +354,7 @@ func (p *Pipeline) attachProbes() error {
 			}
 		}
 
-		// Go programs with crypto/tls that are installed or running now;
-		// the exec watcher (started in Start()) picks up those started
-		// later.
-		p.scanGoTLS()
-		return nil
+		return nil // Start finds the Go programs with crypto/tls
 
 	default:
 		return fmt.Errorf("unsupported probe mode: %s", p.mode)
@@ -491,6 +504,7 @@ func (p *Pipeline) Stats() PipelineStats {
 		Mode:         p.mode,
 		TargetPID:    p.targetPID,
 		MinLatencyUs: p.minLatencyMs * 1000,
+		ExecsMissed:  p.execsMissed.Load(),
 		Running:      p.running,
 	}
 }
@@ -502,6 +516,10 @@ type PipelineStats struct {
 	TargetPID    uint32
 	MinLatencyUs uint64
 	Running      bool
+
+	// ExecsMissed counts the program starts that went unreported. They are
+	// not requests, so they are no part of TracerStats.EventsDropped.
+	ExecsMissed uint64
 }
 
 // SetTargetPID updates the target PID filter of a running pipeline. If it

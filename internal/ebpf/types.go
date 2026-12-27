@@ -103,14 +103,18 @@ type Tracer interface {
 	DetachAll() error
 
 	// WatchExec attaches a tracepoint on process execution and calls
-	// the callback with the PID of each newly started process. Used
-	// for dynamic Go TLS binary discovery.
-	WatchExec(callback func(pid uint32)) error
+	// onExec with the PID of each newly started process. Used for dynamic
+	// Go TLS binary discovery. onLost is called with the number of starts
+	// that went unreported, if the kernel had no room for them. It can be
+	// called before Start; the callbacks come from one goroutine, until
+	// Stop returns.
+	WatchExec(onExec func(pid uint32), onLost func(count uint64)) error
 
 	// Start begins reading events from the perf buffer.
 	Start(callback EventCallback) error
 
-	// Stop stops reading events.
+	// Stop stops reading events and waits for the callbacks under way. It
+	// can be called whether or not Start was.
 	Stop()
 
 	// Stats returns current probe statistics.
