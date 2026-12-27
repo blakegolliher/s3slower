@@ -183,3 +183,30 @@ func closeAll(links []io.Closer) {
 		l.Close()
 	}
 }
+
+// goProbe is a BPF program at a place in a Go program.
+type goProbe struct {
+	program string
+	symbol  string // names the probe; the address is what places it
+	address uint64
+	offset  uint64
+}
+
+func (p goProbe) String() string {
+	return fmt.Sprintf("%s at %s+%#x", p.program, p.symbol, p.offset)
+}
+
+// goProbes returns the probes for a Go program that has crypto/tls.
+func goProbes(points *GoTLSProbePoints) []goProbe {
+	probes := []goProbe{
+		{"uprobe_go_tls_write", goTLSWrite, points.Write, 0},
+		{"uprobe_go_tls_read", goTLSRead, points.Read, 0},
+	}
+	for _, offset := range points.ReadReturns {
+		probes = append(probes, goProbe{"uretprobe_go_tls_read", goTLSRead, points.Read, offset})
+	}
+	if points.Close != 0 {
+		probes = append(probes, goProbe{"uprobe_go_tls_close", goTLSClose, points.Close, 0})
+	}
+	return probes
+}

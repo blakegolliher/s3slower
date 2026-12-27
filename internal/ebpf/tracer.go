@@ -8,7 +8,6 @@ import (
 	"os"
 	"sync"
 	"time"
-	"unsafe"
 
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/link"
@@ -326,33 +325,6 @@ func (t *BPFTracer) detachGoTLS(key uint64) {
 	closeAll(links)
 }
 
-// goProbe is a BPF program at a place in a Go program.
-type goProbe struct {
-	program string
-	symbol  string // names the probe; the address is what places it
-	address uint64
-	offset  uint64
-}
-
-func (p goProbe) String() string {
-	return fmt.Sprintf("%s at %s+%#x", p.program, p.symbol, p.offset)
-}
-
-// goProbes returns the probes for a Go program that has crypto/tls.
-func goProbes(points *GoTLSProbePoints) []goProbe {
-	probes := []goProbe{
-		{"uprobe_go_tls_write", goTLSWrite, points.Write, 0},
-		{"uprobe_go_tls_read", goTLSRead, points.Read, 0},
-	}
-	for _, offset := range points.ReadReturns {
-		probes = append(probes, goProbe{"uretprobe_go_tls_read", goTLSRead, points.Read, offset})
-	}
-	if points.Close != 0 {
-		probes = append(probes, goProbe{"uprobe_go_tls_close", goTLSClose, points.Close, 0})
-	}
-	return probes
-}
-
 // attachGoTLS places the Go crypto/tls probes in ex and returns them. The
 // caller holds t.mu.
 func (t *BPFTracer) attachGoTLS(ex *link.Executable, points *GoTLSProbePoints) ([]io.Closer, error) {
@@ -520,41 +492,6 @@ func (t *BPFTracer) readEvents(read func(*perf.Record) error) {
 	}
 }
 
-// rawEventWireSize is the number of meaningful bytes in a perf sample:
-// struct event_t up to the end of early_resp (the C struct's tail padding
-// is not needed).
-var rawEventWireSize = int(unsafe.Offsetof(RawEvent{}.EarlyResp)) + len(RawEvent{}.EarlyResp)
-
-// parseRawEvent decodes a perf sample into a RawEvent, whose fields are at the
-// offsets the C struct has them at (TestRawEventMatchesBPFLayout). It copies
-// them one by one. binary.Read looks at every element of the arrays by
-// reflection; on the goroutine that empties the ring that was too slow, and
-// from about 13,000 requests a second on it overflowed.
-func parseRawEvent(data []byte) (*RawEvent, error) {
-	if len(data) < rawEventWireSize {
-		return nil, fmt.Errorf("a sample of %d bytes, not %d", len(data), rawEventWireSize)
-	}
-
-	var e RawEvent
-	le := binary.LittleEndian
-	e.TimestampUs = le.Uint64(data[unsafe.Offsetof(e.TimestampUs):])
-	e.LatencyUs = le.Uint64(data[unsafe.Offsetof(e.LatencyUs):])
-	e.PID = le.Uint32(data[unsafe.Offsetof(e.PID):])
-	e.TID = le.Uint32(data[unsafe.Offsetof(e.TID):])
-	e.FD = le.Uint32(data[unsafe.Offsetof(e.FD):])
-	copy(e.Comm[:], data[unsafe.Offsetof(e.Comm):])
-	e.ReqSize = le.Uint32(data[unsafe.Offsetof(e.ReqSize):])
-	e.RespSize = le.Uint32(data[unsafe.Offsetof(e.RespSize):])
-	e.ActualRespBytes = le.Uint32(data[unsafe.Offsetof(e.ActualRespBytes):])
-	e.IsPartial = data[unsafe.Offsetof(e.IsPartial)]
-	e.ClientType = data[unsafe.Offsetof(e.ClientType)]
-	e.EarlyLen = data[unsafe.Offsetof(e.EarlyLen)]
-	copy(e.Data[:], data[unsafe.Offsetof(e.Data):])
-	copy(e.RespData[:], data[unsafe.Offsetof(e.RespData):])
-	copy(e.EarlyResp[:], data[unsafe.Offsetof(e.EarlyResp):])
-	return &e, nil
-}
-
 // Stop stops reading events, of requests and of programs being started, and
 // waits for the callbacks that are under way. The tracer cannot be started
 // again after that.
@@ -720,14 +657,4 @@ func (t *BPFTracer) setConfig(key uint32, value uint64) error {
 // This uses the generated code from bpf2go.
 func loadBPFSpec() (*ebpf.CollectionSpec, error) {
 	return loadBpf()
-}
-
-// commToString converts a null-terminated comm buffer to a string.
-func commToString(comm []byte) string {
-	for i, b := range comm {
-		if b == 0 {
-			return string(comm[:i])
-		}
-	}
-	return string(comm)
 }
