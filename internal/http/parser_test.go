@@ -1,4 +1,3 @@
-// Package http provides HTTP request/response parsing tests.
 package http
 
 import (

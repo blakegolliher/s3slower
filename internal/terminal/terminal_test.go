@@ -1,4 +1,3 @@
-// Package terminal provides terminal output tests.
 package terminal
 
 import (

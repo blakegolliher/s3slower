@@ -230,15 +230,6 @@ func (l *RotatingLogger) formatEvent(e *event.S3Event) string {
 	if e.StatusCode > 0 {
 		status = fmt.Sprintf("%d", e.StatusCode)
 	}
-	proc := e.ClientType
-	if proc == "" {
-		proc = e.Comm
-	}
-	// Uploads report the request body; everything else the response body.
-	bytes := e.ResponseSize
-	if (e.Method == "PUT" || e.Method == "POST") && e.RequestSize > 0 {
-		bytes = e.RequestSize
-	}
 	// The full path, bucket included. Of the query string it has only S3's
 	// own parameters: see event.S3Event.Path.
 	key := e.Path
@@ -247,13 +238,13 @@ func (l *RotatingLogger) formatEvent(e *event.S3Event) string {
 	}
 	return fmt.Sprintf(logLineFormat,
 		e.Timestamp.Format("2006-01-02 15:04:05.000"),
-		event.Printable(proc),
+		event.Printable(e.ClientName()),
 		string(e.Operation),
 		status,
 		event.Printable(e.Method),
 		event.Printable(e.Bucket),
 		event.Printable(e.Endpoint),
-		bytes,
+		e.DisplayBytes(),
 		fmt.Sprintf("%.2f", e.LatencyMs),
 		event.Printable(key),
 	)

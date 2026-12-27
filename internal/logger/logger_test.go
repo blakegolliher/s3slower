@@ -1,4 +1,3 @@
-// Package logger provides rotating file logging tests.
 package logger
 
 import (

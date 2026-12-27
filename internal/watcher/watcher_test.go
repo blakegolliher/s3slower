@@ -1,4 +1,3 @@
-// Package watcher provides process watching and target matching tests.
 package watcher
 
 import (

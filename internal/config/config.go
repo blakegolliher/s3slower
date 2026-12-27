@@ -4,6 +4,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"net/netip"
 	"os"
@@ -22,16 +23,13 @@ const (
 	MatchTypeCmdlineSubstring MatchType = "cmdline_substring"
 )
 
-// ValidMatchTypes is the set of valid match types.
-var ValidMatchTypes = map[MatchType]bool{
-	MatchTypeComm:             true,
-	MatchTypeExeBasename:      true,
-	MatchTypeCmdlineSubstring: true,
-}
-
 // ValidateMatchType checks if a match type is valid.
 func ValidateMatchType(mt string) bool {
-	return ValidMatchTypes[MatchType(mt)]
+	switch MatchType(mt) {
+	case MatchTypeComm, MatchTypeExeBasename, MatchTypeCmdlineSubstring:
+		return true
+	}
+	return false
 }
 
 // TargetConfig represents a single target configuration. Probes attach
@@ -118,11 +116,8 @@ func parseTargets(data []byte) ([]TargetConfig, error) {
 			return nil, fmt.Errorf("target %s: invalid match type '%s'", t.ID, t.Match.Type)
 		}
 
-		// Convert label values to strings
-		promLabels := make(map[string]string)
-		for k, v := range t.PromLabels {
-			promLabels[k] = fmt.Sprintf("%v", v)
-		}
+		promLabels := make(map[string]string, len(t.PromLabels)) // not nil, also without labels
+		maps.Copy(promLabels, t.PromLabels)
 
 		targets = append(targets, TargetConfig{
 			ID:         t.ID,

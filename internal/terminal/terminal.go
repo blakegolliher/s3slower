@@ -12,6 +12,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/s3slower/s3slower/internal/event"
+	"github.com/s3slower/s3slower/internal/http"
 )
 
 // OutputMode represents the output display mode.
@@ -173,24 +174,12 @@ func (w *Writer) writeTableEvent(e *event.S3Event) error {
 		status = fmt.Sprintf("%d", e.StatusCode)
 	}
 
-	proc := e.ClientType
-	if proc == "" {
-		proc = e.Comm
-	}
-
-	// For uploads (PUT/POST with a body), show the request size (object
-	// being uploaded). Otherwise show the response payload size.
-	displayBytes := e.ResponseSize
-	if (e.Method == "PUT" || e.Method == "POST") && e.RequestSize > 0 {
-		displayBytes = e.RequestSize
-	}
-
 	return w.write(fmt.Sprintf("%-12s %-*s %-8s %4s %10d %9.2f %-*s %-*s %s\n",
 		timeStr,
-		procWidth, truncateRight(event.Printable(proc), procWidth),
+		procWidth, truncateRight(event.Printable(e.ClientName()), procWidth),
 		operation,
 		status,
-		displayBytes,
+		e.DisplayBytes(),
 		e.LatencyMs,
 		bucketWidth, truncateRight(event.Printable(e.Bucket), bucketWidth),
 		endpointWidth, truncateRight(event.Printable(e.Endpoint), endpointWidth),
@@ -207,7 +196,7 @@ func displayKey(e *event.S3Event) string {
 	if e.Bucket != "" && (key == e.Bucket || strings.HasPrefix(key, e.Bucket+"/")) {
 		key = strings.TrimPrefix(key[len(e.Bucket):], "/")
 	}
-	if e.Operation == "LIST_PREFIX" || e.Operation == "LIST_OBJECTS" {
+	if e.Operation == http.OpListPrefix || e.Operation == http.OpListObjects {
 		if v, err := url.ParseQuery(query); err == nil {
 			return v.Get("prefix") + "*"
 		}

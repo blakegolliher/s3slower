@@ -1,4 +1,3 @@
-// Package event provides S3 event processing tests.
 package event
 
 import (
@@ -649,4 +648,17 @@ func TestStatusLineCutBetweenReads(t *testing.T) {
 		assert.Equal(t, 403, e.StatusCode, "cut at %d", cut)
 		assert.Equal(t, uint64(243), e.ResponseSize, "cut at %d", cut)
 	}
+}
+
+func TestDisplayBytes(t *testing.T) {
+	for method, want := range map[string]uint64{"PUT": 7, "POST": 7, "GET": 9, "HEAD": 9, "DELETE": 9} {
+		assert.Equal(t, want, (&S3Event{Method: method, RequestSize: 7, ResponseSize: 9}).DisplayBytes(), method)
+	}
+	copied := S3Event{Method: "PUT", ResponseSize: 9}
+	assert.Equal(t, uint64(9), copied.DisplayBytes(), "an upload without a body, such as a copy")
+}
+
+func TestClientName(t *testing.T) {
+	assert.Equal(t, "boto3", (&S3Event{ClientType: "boto3", Comm: "python3"}).ClientName())
+	assert.Equal(t, "python3", (&S3Event{Comm: "python3"}).ClientName())
 }

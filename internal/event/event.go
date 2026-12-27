@@ -1,4 +1,9 @@
-// Package event provides S3 event processing and correlation.
+// Package event turns a captured request and the start of its response into
+// the event that s3slower reports, and queues events between the goroutine
+// that reads them from the kernel and the one that writes them out.
+//
+// Which response belongs to which request was settled before that, by the BPF
+// programs.
 package event
 
 import (
@@ -8,12 +13,19 @@ import (
 	"github.com/s3slower/s3slower/internal/http"
 )
 
-// S3Event represents a captured S3 operation event.
+// S3Event is one request and its response.
+//
+// The pipeline sets the process fields, the latency and, as a first estimate,
+// the sizes, from what the BPF programs sent. ParseFromRaw then fills in the
+// request's side and ParseStatusCode the response's, each of which corrects its
+// size.
 type S3Event struct {
-	// Timing
+	// Timestamp is when userspace received the sample. The latency is
+	// measured by the probes, so time that a sample spent waiting in the
+	// perf ring moves the first and not the second.
 	Timestamp time.Time
 	LatencyUs uint64
-	LatencyMs float64
+	LatencyMs float64 // the same, set with it by SetLatency
 
 	// Process info
 	PID        uint32
@@ -49,7 +61,25 @@ type S3Event struct {
 	IsS3Traffic bool
 }
 
-// NewS3Event creates a new S3Event from raw BPF event data.
+// ClientName returns what to show as the client: ClientType, or the name of
+// the thread if that was not set.
+func (e *S3Event) ClientName() string {
+	if e.ClientType == "" {
+		return e.Comm
+	}
+	return e.ClientType
+}
+
+// DisplayBytes returns the one size to show for a request where there is room
+// for one: that of the body sent, for an upload, or else that received.
+func (e *S3Event) DisplayBytes() uint64 {
+	if (e.Method == "PUT" || e.Method == "POST") && e.RequestSize > 0 {
+		return e.RequestSize
+	}
+	return e.ResponseSize
+}
+
+// NewS3Event returns an event received now, with nothing else set.
 func NewS3Event() *S3Event {
 	return &S3Event{
 		Timestamp: time.Now(),
