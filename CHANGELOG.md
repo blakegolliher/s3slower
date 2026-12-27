@@ -8,6 +8,14 @@
 
 ### Changed
 
+- **A config file without a `prometheus` section no longer turns the metrics endpoint on.** Any config file did, one with nothing but `debug: true` in it too, and served the metrics on port 9000 of every interface. *If you run `s3slower run --config FILE` without `--prometheus`, scrape its metrics, and FILE has no `prometheus` section, add `--prometheus` or this section:*
+
+  ```yaml
+  prometheus:
+    prom_exporter_port: 9000
+  ```
+
+  Nothing changes for the packaged service, which is started with `--prometheus` and whose config file has the section, nor for `prom_exporter_port: 0`, which keeps the endpoint off unless there is `--prometheus`.
 - **S3Slower does not start if it cannot serve the metrics it was asked for.** When the port was taken (9000 is also MinIO's default) it printed one line and went on tracing with no metrics endpoint, which looks the same from outside as a host with no S3 traffic. It now stops at start, before any probe is attached, with the address and the settings to change. Under the packaged unit systemd retries every 10 seconds.
 
 ### Fixed

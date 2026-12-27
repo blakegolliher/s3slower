@@ -107,7 +107,7 @@ func applyFile(cfg *runner.Config, file *config.AppConfig) {
 
 	if file.Prometheus.Port > 0 {
 		cfg.PrometheusPort = file.Prometheus.Port
-		cfg.EnablePrometheus = true
+		cfg.EnablePrometheus = file.Prometheus.Configured
 	}
 	if len(file.Prometheus.Host) > 0 {
 		cfg.PrometheusHosts = file.Prometheus.Host

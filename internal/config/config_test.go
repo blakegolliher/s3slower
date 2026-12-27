@@ -430,6 +430,22 @@ func TestPrometheusHosts(t *testing.T) {
 	assert.Nil(t, SplitHosts(""))
 }
 
+// A file asks for the exporter by having something in the section for it.
+func TestPrometheusSectionIsNoticed(t *testing.T) {
+	for content, want := range map[string]PrometheusConfig{
+		"debug: true\n":                                   {Host: Hosts{"::"}, Port: 9000},
+		"prometheus:\n":                                   {Host: Hosts{"::"}, Port: 9000},
+		"prometheus: {}":                                  {Host: Hosts{"::"}, Port: 9000, Configured: true},
+		"prometheus: {prom_exporter_port: 9100}":          {Host: Hosts{"::"}, Port: 9100, Configured: true},
+		"prometheus: {prom_exporter_host: 127.0.0.1}":     {Host: Hosts{"127.0.0.1"}, Port: 9000, Configured: true},
+		"prometheus: {prom_exporter_host: [10.0.0.5, a]}": {Host: Hosts{"10.0.0.5", "a"}, Port: 9000, Configured: true},
+	} {
+		got, err := parseAppConfig([]byte(content))
+		require.NoError(t, err, content)
+		assert.Equal(t, want, got.Prometheus, content)
+	}
+}
+
 // A value that cannot be meant is refused, at start and in a reload, where it
 // used to be ignored or taken for another.
 func TestImpossibleValuesAreRefused(t *testing.T) {

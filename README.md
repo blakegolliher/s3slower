@@ -235,7 +235,7 @@ Output formats: `--output table` (default), `top`, `simple`, `json`.
 |------|-------------|---------|
 | `-C, --config` | Config file path | - |
 | `-T, --targets` | Targets file (hot-reloaded; `targets: []` removes all of them) | - |
-| `--prometheus` | Enable Prometheus exporter | false |
+| `--prometheus` | Enable Prometheus exporter; a `prometheus` section in the config file does as well, unless this is `--prometheus=false` | false |
 | `-p, --port` | Prometheus port | 9000 |
 | `--host` | Address(es) to serve Prometheus metrics on, separated by commas | `::` (every interface) |
 | `--min-latency` | Min latency (ms) to report | 0 |

@@ -175,6 +175,23 @@ type AppConfig struct {
 type PrometheusConfig struct {
 	Host Hosts `yaml:"prom_exporter_host"`
 	Port int   `yaml:"prom_exporter_port"`
+
+	// Configured is set if the file has a prometheus section with
+	// something in it. Host and Port have their defaults either way, and
+	// do not tell a file that asks for the exporter from one that does not
+	// mention it.
+	Configured bool `yaml:"-"`
+}
+
+// UnmarshalYAML is called only if the section is there. What it leaves out
+// keeps the value it had.
+func (p *PrometheusConfig) UnmarshalYAML(value *yaml.Node) error {
+	type plain PrometheusConfig // without this method
+	if err := value.Decode((*plain)(p)); err != nil {
+		return err
+	}
+	p.Configured = true
+	return nil
 }
 
 // Hosts are the addresses the Prometheus exporter listens on. In the

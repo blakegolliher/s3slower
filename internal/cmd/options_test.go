@@ -45,9 +45,7 @@ func execute(t *testing.T, yaml string, args ...string) (runner.Config, error) {
 func TestSettingsFromFileAndFlags(t *testing.T) {
 	fromFile := func(change func(*runner.Config)) func(*runner.Config) {
 		return func(c *runner.Config) {
-			// What any config file does, whatever is in it.
-			c.LogPrefix = "s3slower"
-			c.EnablePrometheus = true
+			c.LogPrefix = "s3slower" // from the default samples_path
 			if change != nil {
 				change(c)
 			}
@@ -93,7 +91,7 @@ screen: {table_format: false, max_url_length: 80}
 `,
 			want: fromFile(func(c *runner.Config) {
 				c.MinLatencyMs, c.TargetPID, c.Debug, c.PerfBufferKB = 5, 42, true, 64
-				c.S3Endpoints = []string{"a.example"}
+				c.S3Endpoints, c.EnablePrometheus = []string{"a.example"}, true
 				c.PrometheusHosts, c.PrometheusPort = []string{"127.0.0.1", "::1"}, 9100
 				c.MetricsOptionalLabels = []string{"bucket", "endpoint"}
 				c.LogDir, c.LogPrefix, c.LogMaxBackups, c.LogMaxSizeMB = "/data/s3", "requests", 2, 3
@@ -102,22 +100,29 @@ screen: {table_format: false, max_url_length: 80}
 		{name: "part_of_a_section", yaml: "file: {max_size_mb: 3}",
 			want: fromFile(func(c *runner.Config) { c.LogMaxSizeMB = 3 })},
 		{name: "port_0_serves_nothing", yaml: "prometheus: {prom_exporter_port: 0}",
-			want: fromFile(func(c *runner.Config) { c.EnablePrometheus = false })},
+			want: fromFile(nil)},
+		{name: "empty_prometheus_section", yaml: "prometheus:\n", want: fromFile(nil)},
+		{name: "prometheus_address_only", yaml: "prometheus: {prom_exporter_host: 127.0.0.1}",
+			want: fromFile(func(c *runner.Config) { c.EnablePrometheus, c.PrometheusHosts = true, []string{"127.0.0.1"} })},
+		{name: "prometheus_port_only", yaml: "prometheus: {prom_exporter_port: 9100}",
+			want: fromFile(func(c *runner.Config) { c.EnablePrometheus, c.PrometheusPort = true, 9100 })},
+		{name: "flag_enables_what_the_file_leaves_out", yaml: "debug: true", args: []string{"--prometheus"},
+			want: fromFile(func(c *runner.Config) { c.Debug, c.EnablePrometheus = true, true })},
 		{name: "zeros_in_the_file", yaml: "{min_latency_ms: 0, pid: 0, file: {samples_path: '', max_backups: 0, max_size_mb: 0}}",
 			want: fromFile(func(c *runner.Config) { c.LogPrefix = "" })},
 
 		{name: "flags_go_over_the_file",
-			yaml: "{min_latency_ms: 100, debug: true, perf_buffer_kb: 64, s3_endpoints: [a.example], file: {samples_path: /data/x.log, max_size_mb: 3}}",
+			yaml: "{min_latency_ms: 100, debug: true, perf_buffer_kb: 64, s3_endpoints: [a.example], prometheus: {prom_exporter_port: 9000}, file: {samples_path: /data/x.log, max_size_mb: 3}}",
 			args: []string{"--min-latency", "0", "--debug=false", "--prometheus=false", "--perf-buffer-kb", "128",
 				"--s3-endpoints", "b.example", "--log-dir", "/l", "--log-max-size", "9"},
 			want: fromFile(func(c *runner.Config) {
-				c.EnablePrometheus, c.PerfBufferKB, c.S3Endpoints = false, 128, []string{"b.example"}
+				c.PerfBufferKB, c.S3Endpoints = 128, []string{"b.example"}
 				c.LogDir, c.LogPrefix, c.LogMaxSizeMB = "/l", "x", 9
 			})},
 		{name: "output_goes_over_table_format", yaml: "screen: {table_format: false}", args: []string{"--output", "table"},
 			want: fromFile(func(c *runner.Config) { c.MaxURLLength = 50 })},
 		{name: "prometheus_without_a_port_in_the_file", yaml: "prometheus: {prom_exporter_port: 0}", args: []string{"--prometheus"},
-			want: fromFile(nil)},
+			want: fromFile(func(c *runner.Config) { c.EnablePrometheus = true })},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got, err := execute(t, tc.yaml, append([]string{"run"}, tc.args...)...)
