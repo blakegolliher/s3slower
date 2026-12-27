@@ -426,3 +426,24 @@ func TestMessagesShowNamesAsText(t *testing.T) {
 	assert.NotContains(t, stderr, "\x1b")
 	assert.Equal(t, 3, strings.Count(stderr, "\n"), stderr)
 }
+
+// The file is being saved when it is read for the second time, and is empty at
+// that moment. The settings that were read first stay.
+func TestConfigFileEmptyWhenReadAgain(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "s3slower.yaml")
+	require.NoError(t, os.WriteFile(path, nil, 0o644))
+	cfg := DefaultConfig()
+	cfg.EnableLogging = false
+	cfg.ConfigPath, cfg.FileSettings, cfg.MinLatencyMs = path, &config.AppConfig{MinLatencyMs: 100}, 100
+	stderr := captureStderr(t, func() {
+		r, err := New(cfg)
+		require.NoError(t, err)
+		defer r.Close()
+		tracer, _, stop := startRunner(t, r)
+		assert.Equal(t, uint64(100_000), tracer.MinLatency())
+		require.NoError(t, os.WriteFile(path, []byte("min_latency_ms: 7\n"), 0o644))
+		require.Eventually(t, func() bool { return tracer.MinLatency() == 7000 }, 5*time.Second, 10*time.Millisecond)
+		require.NoError(t, stop())
+	})
+	assert.NotContains(t, stderr, "Updated min latency to 0ms")
+}

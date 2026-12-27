@@ -12,9 +12,9 @@ import (
 )
 
 // handleAppConfigChange is called when the app config file changes.
-// Only min_latency_ms and debug take effect at runtime; everything else
-// (prometheus, file, screen, pid) is wired up once at startup, so changes
-// there get an explicit "restart required" warning instead of silence.
+// Only min_latency_ms and debug take effect at runtime; everything else is
+// wired up once at startup, so a change of it gets an explicit "restart
+// required" warning instead of silence. A new setting needs one, too.
 //
 // It reacts to an edit of a setting in the file, not to a difference between
 // the file and the running value: --min-latency and --debug on the command

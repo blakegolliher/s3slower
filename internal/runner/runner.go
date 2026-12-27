@@ -527,11 +527,11 @@ func (r *Runner) Run(ctx context.Context) error {
 	for {
 		select {
 		case <-ctx.Done():
-			fmt.Fprintln(os.Stderr, "\nShutting down...")
+			lastWords("\nShutting down...")
 			return nil
 
 		case <-sigCh:
-			fmt.Fprintln(os.Stderr, "\nReceived interrupt, shutting down...")
+			lastWords("\nReceived interrupt, shutting down...")
 			return nil
 
 		case err := <-metricsServer:
@@ -553,6 +553,20 @@ func (r *Runner) Run(ctx context.Context) error {
 				return err
 			}
 		}
+	}
+}
+
+// lastWords prints a message at the end, for which it takes a second at most.
+// If the terminal takes nothing any more, s3slower has to end without it.
+func lastWords(message string) {
+	printed := make(chan struct{})
+	go func() {
+		defer close(printed)
+		fmt.Fprintln(os.Stderr, message)
+	}()
+	select {
+	case <-printed:
+	case <-time.After(time.Second):
 	}
 }
 

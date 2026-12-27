@@ -2,6 +2,7 @@ package runner
 
 import (
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -237,4 +238,42 @@ func TestTopViewMissesNoRequests(t *testing.T) {
 	r.terminal = terminal.NewWriter(&syncBuffer{}, terminal.OutputModeJSON, 0)
 	r.writeHeaders()
 	assert.False(t, r.terminalHealth.redrawn)
+}
+
+// Standard output and standard error are one terminal as a rule, and it may
+// take nothing more. s3slower ends all the same.
+func TestRunEndsOnAStuckTerminal(t *testing.T) {
+	read, write, err := os.Pipe()
+	require.NoError(t, err)
+	defer read.Close()
+	saved := os.Stderr
+	os.Stderr = write
+	defer func() { os.Stderr = saved }()
+
+	cfg := DefaultConfig()
+	cfg.EnableLogging = false
+	r, err := New(cfg)
+	require.NoError(t, err)
+	_, done, cancel := startRunnerTo(t, r, write, terminal.OutputModeTop)
+	time.Sleep(100 * time.Millisecond) // for the messages at start
+	for size := 4096; size > 0; size /= 8 {
+		for err = nil; err == nil; { // until there is no room for this many
+			require.NoError(t, write.SetWriteDeadline(time.Now().Add(20*time.Millisecond)))
+			_, err = write.Write(make([]byte, size))
+		}
+	}
+	require.NoError(t, write.SetWriteDeadline(time.Time{}))
+	cancel()
+	select {
+	case err := <-done:
+		assert.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Error("Run has not ended")
+		go func() { _, _ = io.Copy(io.Discard, read) }()
+		<-done
+	}
+	// Nothing may still be writing to it when it is closed.
+	go func() { _, _ = io.Copy(io.Discard, read) }()
+	time.Sleep(50 * time.Millisecond)
+	write.Close()
 }

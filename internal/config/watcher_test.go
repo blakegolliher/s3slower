@@ -464,3 +464,18 @@ func TestConfigWatcherStopIsIdempotent(t *testing.T) {
 		stopTwice(t, newWatcher(t))
 	})
 }
+
+// A file that is empty at the start is no error. It says nothing about the
+// settings, which the caller may have read before it was emptied.
+func TestNewConfigWatcher_EmptyFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "s3slower.yaml")
+	writeFile(t, path, "# nothing yet\n")
+	cw, err := NewConfigWatcher(path, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cw.Stop()
+	if got := cw.AppConfig(); got != nil {
+		t.Errorf("got %+v", got)
+	}
+}
