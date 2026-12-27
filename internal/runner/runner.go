@@ -535,7 +535,8 @@ func (r *Runner) Run(ctx context.Context) error {
 			return fmt.Errorf("prometheus exporter: %w (set prometheus.prom_exporter_host and "+
 				"prom_exporter_port in the config file, or --host and --port)", err)
 		}
-		defer r.exporter.Stop()
+		// That an address could not be let go of makes no difference any more.
+		defer func() { _ = r.exporter.Stop() }()
 	}
 
 	// Start target watcher for process detection
@@ -953,7 +954,7 @@ func (r *Runner) Close() error {
 	}
 	r.background.Wait()
 	if r.exporter != nil {
-		r.exporter.Stop()
+		_ = r.exporter.Stop()
 	}
 	// The config watcher first: it hands targets to the other.
 	if r.configWatcher != nil {

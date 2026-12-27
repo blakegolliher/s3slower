@@ -233,7 +233,6 @@ func (p *Pipeline) Start() error {
 		// Its callbacks do not need p.mu before they are given events.
 		p.tracer.Stop()
 		p.work.Wait()
-		p.tracer.DetachAll()
 		p.tracer.Close()
 		return fmt.Errorf("failed to start tracer: %w", err)
 	}
@@ -486,8 +485,7 @@ func (p *Pipeline) Stop() {
 		close(p.stopCh)
 		p.tracer.Stop()
 		p.work.Wait()
-		p.tracer.DetachAll()
-		p.tracer.Close()
+		p.tracer.Close() // takes the probes off as well
 		p.processor.Close()
 	})
 }

@@ -1,0 +1,8 @@
+# For the version of golangci-lint that the Makefile installs (make lint).
+issues:
+  max-issues-per-linter: 0
+  max-same-issues: 0
+  exclude-rules:
+    # A test that ignores an error is told by what it goes on to check.
+    - path: _test\.go
+      linters: [errcheck]

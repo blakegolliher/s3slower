@@ -60,6 +60,7 @@
 - Two TLS connections of a process whose handles were 4 GiB apart in memory, or a multiple of that, were taken for one, and so were a TLS connection and a file with the same number.
 - **On a host with two versions of OpenSSL, only one was traced.** S3Slower looked for `libssl.so.3` first and probed the first version it found. Fedora 45 builds curl, Python and wget against OpenSSL 4 and Node.js against OpenSSL 3, so there boto3 and curl went unseen over HTTPS (0 of 12 and 0 of 3 in the runtime test) while Node.js was traced. Every installed version is probed now, `libssl.so.4` included; `--library` still names one library and no other.
 - Stopping S3Slower printed `Prometheus server error: http: Server closed`.
+- **`make install` installed a service that could not start.** The unit ran `/usr/bin/s3slower`, the program was put in `/usr/local/bin`, and the unit's working directory was not made. The unit now names the place the program is in (`PREFIX`, `/usr/local` unless set), and `DESTDIR` is there for a staged install. Installing again no longer replaces `/etc/s3slower/s3slower.yaml`, and `make uninstall` leaves it and the logs. The packages were not affected.
 
 ### Documentation
 

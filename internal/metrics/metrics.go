@@ -4,6 +4,7 @@ package metrics
 import (
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"net"
 	"net/http"
@@ -361,9 +362,8 @@ func (e *Exporter) Addrs() []string {
 func (e *Exporter) Serve() error {
 	mux := http.NewServeMux()
 	mux.Handle("/metrics", promhttp.HandlerFor(e.registry, promhttp.HandlerOpts{}))
-	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-		w.Write([]byte("OK"))
+	mux.HandleFunc("/health", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, "OK") // who asked may be gone
 	})
 
 	e.mu.Lock()
@@ -405,7 +405,7 @@ func (e *Exporter) Serve() error {
 			// One address failing takes the others down with it: an
 			// exporter that answers on half of what was asked for is
 			// harder to notice than one that does not answer.
-			e.Stop()
+			_ = e.Stop() // first is the reason
 		}
 	}
 	return first

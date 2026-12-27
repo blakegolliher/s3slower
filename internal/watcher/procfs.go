@@ -83,7 +83,7 @@ func (p procFS) stat(pid int) (procStat, error) {
 	}
 	// Field 2 is the name in parentheses, which can hold anything, so the
 	// fields are counted from the last one.
-	const state, startTime = 3 - 3, 22 - 3
+	const state, startTime = 0, 19 // fields 3 and 22
 	fields := bytes.Fields(data[bytes.LastIndexByte(data, ')')+1:])
 	if len(fields) <= startTime {
 		return procStat{}, fmt.Errorf("%s: too few fields", p.path(pid, "stat"))

@@ -5,13 +5,13 @@
 #   make test        - Run all tests
 #   make rpm         - Build RPM package
 #   make deb         - Build DEB package
-#   make install     - Install to system
+#   make install     - Install to PREFIX (default /usr/local)
 #   make clean       - Clean build artifacts
 #
 # Requirements:
-#   - Go 1.21+
+#   - Go 1.24+ (see go.mod)
 #   - For packaging: nfpm (auto-installed if missing)
-#   - For BPF generation: clang, bpftool
+#   - For BPF generation: clang, llvm-strip, libbpf headers (see generate)
 
 BINARY_NAME := s3slower
 VERSION := $(shell cat version.txt 2>/dev/null || echo "0.1.0")
@@ -25,30 +25,37 @@ NFPM := $(GOBIN)/nfpm
 LDFLAGS := -ldflags "-X main.version=$(VERSION) -X main.commit=$(COMMIT) -X main.buildDate=$(BUILD_DATE) -s -w"
 GOFLAGS := -trimpath
 
+# The linter's version is part of what it finds, so it is fixed here and the
+# program is kept apart from any other that is installed.
+LINT_VERSION := v1.64.8
+LINT := build/tools/$(LINT_VERSION)/golangci-lint
+
+# Where install puts things. DESTDIR goes before all of it, for a staged
+# install; the paths written into the unit do not have it.
+PREFIX ?= /usr/local
+SYSCONFDIR ?= /etc
+UNITDIR ?= /usr/lib/systemd/system
+STATEDIR ?= /var/lib/s3slower
+LOGDIR ?= /var/log/s3slower
+
 # Directories
 BUILD_DIR := build
 DIST_DIR := dist
 
-.PHONY: all build test test-race test-cover test-validate test-stress lint fmt tidy deps \
+.PHONY: all build test test-race test-cover test-clients test-install test-privileged \
+        test-validate test-stress lint fmt fmt-check vet tidy deps \
         rpm deb packages install uninstall clean generate version dev ci help \
         monitoring-up monitoring-down monitoring-logs dashboard demo-boto3 demo-awscli
 
 # Default target
 all: build
 
-# BPF source and generated output
-BPF_SRC := internal/ebpf/bpf/s3slower.c
-BPF_OBJ := internal/ebpf/bpf_x86_bpfel.o
-
-# Build the binary
-build: $(BUILD_DIR)/$(BINARY_NAME)
-
-$(BPF_OBJ): $(BPF_SRC)
-	$(MAKE) generate
-
-$(BUILD_DIR)/$(BINARY_NAME): $(BPF_OBJ) $(shell find . -name '*.go' -not -path './.git/*')
+# Build the binary. What has changed is for go build to find out. It uses the
+# BPF object that is checked in; after a change to the source of that, run make
+# generate (TestObjectIsOfThisSource fails until then).
+build:
 	@mkdir -p $(BUILD_DIR)
-	CGO_ENABLED=0 go build $(GOFLAGS) $(LDFLAGS) -o $@ ./cmd/s3slower
+	CGO_ENABLED=0 go build $(GOFLAGS) $(LDFLAGS) -o $(BUILD_DIR)/$(BINARY_NAME) ./cmd/s3slower
 
 # Run tests
 test:
@@ -57,6 +64,20 @@ test:
 # Run tests with race detection
 test-race:
 	go test -race -v ./...
+
+# Test the Go client of the runtime tests, which is a module of its own
+test-clients:
+	cd validation_test/runtimes/clients/go && go vet . && go test -race .
+
+# Install to a temporary directory, twice, and uninstall again
+test-install: build
+	packaging/test_install.sh
+
+# Ask this machine's kernel whether it takes the BPF programs, and watch real
+# clients with them. Requires root, and Python for some of the clients: the
+# output lists what ran and what was skipped.
+test-privileged:
+	go test -count=1 -exec sudo -run 'TestKernelAcceptsPrograms|TestLive$$' -v ./internal/ebpf
 
 # Run E2E validation tests (requires root, S3 endpoint, AWS credentials)
 test-validate: build
@@ -100,15 +121,23 @@ test-cover:
 	@echo "Coverage report: $(BUILD_DIR)/coverage.html"
 	@go tool cover -func=$(BUILD_DIR)/coverage.out | tail -1
 
+$(LINT):
+	GOBIN=$(abspath $(dir $(LINT))) go install github.com/golangci/golangci-lint/cmd/golangci-lint@$(LINT_VERSION)
+
 # Run linter
-lint:
-	@which golangci-lint > /dev/null || go install github.com/golangci/golangci-lint/cmd/golangci-lint@latest
-	golangci-lint run ./...
+lint: $(LINT)
+	$(LINT) run ./...
+
+vet:
+	go vet ./...
 
 # Format code
 fmt:
-	go fmt ./...
 	gofmt -s -w .
+
+# Fail if there is code to format, and leave it as it is
+fmt-check:
+	@unformatted=$$(gofmt -s -l .); [ -z "$$unformatted" ] || { echo "not formatted (make fmt):"; echo "$$unformatted"; exit 1; }
 
 # Tidy dependencies
 tidy:
@@ -139,6 +168,8 @@ generate:
 	@[ -f internal/ebpf/bpf/vmlinux.h ] || bpftool btf dump file /sys/kernel/btf/vmlinux format c > internal/ebpf/bpf/vmlinux.h
 	@echo "Using libbpf headers from: $(KERNEL_SRC)"
 	cd internal/ebpf && GOPACKAGE=ebpf go run github.com/cilium/ebpf/cmd/bpf2go -cc clang -strip $(BPF_STRIP) -cflags "-O2 -g -Wall -Werror -D__TARGET_ARCH_x86" -target amd64 bpf bpf/s3slower.c -- $(LIBBPF_INCLUDE) -Ibpf
+	cd internal/ebpf && { echo "# What bpf_x86_bpfel.o was made of, by make generate with:"; echo "# $$(clang --version | head -1)"; \
+		sha256sum bpf/s3slower.c bpf/vmlinux.h bpf_x86_bpfel.o; } > bpf_x86_bpfel.sha256
 
 # Build RPM package (timestamped to the second)
 rpm: build $(NFPM)
@@ -154,17 +185,26 @@ $(NFPM):
 # Build all packages
 packages: rpm deb
 
-# Install binary
+# Install binary, unit and configuration. A configuration that is there stays.
 install: build
-	install -Dm755 $(BUILD_DIR)/$(BINARY_NAME) /usr/local/bin/$(BINARY_NAME)
-	install -Dm644 systemd/s3slower.service /usr/lib/systemd/system/s3slower.service
-	install -Dm644 s3slower.yaml /etc/s3slower/s3slower.yaml
+	install -Dm755 $(BUILD_DIR)/$(BINARY_NAME) "$(DESTDIR)$(PREFIX)/bin/$(BINARY_NAME)"
+	install -d "$(DESTDIR)$(UNITDIR)" "$(DESTDIR)$(STATEDIR)"
+	install -d -m 750 "$(DESTDIR)$(LOGDIR)"
+	sed -e 's|/usr/bin/$(BINARY_NAME)|$(PREFIX)/bin/$(BINARY_NAME)|' -e 's|/etc/s3slower/|$(SYSCONFDIR)/s3slower/|' \
+		-e 's|/var/lib/s3slower|$(STATEDIR)|' systemd/s3slower.service > "$(DESTDIR)$(UNITDIR)/s3slower.service"
+	chmod 644 "$(DESTDIR)$(UNITDIR)/s3slower.service"
+	@if [ -e "$(DESTDIR)$(SYSCONFDIR)/s3slower/s3slower.yaml" ]; then \
+		echo "kept $(DESTDIR)$(SYSCONFDIR)/s3slower/s3slower.yaml; the default is s3slower.yaml here"; \
+	else \
+		install -Dm644 s3slower.yaml "$(DESTDIR)$(SYSCONFDIR)/s3slower/s3slower.yaml"; \
+	fi
+	@[ -n "$(DESTDIR)" ] || echo "To start it: systemctl daemon-reload && systemctl enable --now s3slower"
 
-# Uninstall binary
+# Uninstall what install put there, except the configuration and the logs
 uninstall:
-	rm -f /usr/local/bin/$(BINARY_NAME)
-	rm -f /usr/lib/systemd/system/s3slower.service
-	rm -rf /etc/s3slower
+	rm -f "$(DESTDIR)$(PREFIX)/bin/$(BINARY_NAME)"
+	rm -f "$(DESTDIR)$(UNITDIR)/s3slower.service"
+	@echo "left in place: $(DESTDIR)$(SYSCONFDIR)/s3slower $(DESTDIR)$(STATEDIR) $(DESTDIR)$(LOGDIR)"
 
 # Clean build artifacts
 clean:
@@ -182,8 +222,8 @@ version:
 # Development workflow
 dev: deps fmt lint test build
 
-# CI pipeline
-ci: deps fmt lint test-race test-cover build
+# CI pipeline. It changes no file that is checked in.
+ci: deps fmt-check vet lint test-race test-cover test-clients build test-install
 
 # Help
 help:
@@ -199,6 +239,9 @@ help:
 	@echo "  test          Run all tests"
 	@echo "  test-race     Run tests with race detection"
 	@echo "  test-cover    Run tests with coverage report"
+	@echo "  test-clients  Test the Go client of the runtime tests"
+	@echo "  test-install  Test make install in a temporary directory"
+	@echo "  test-privileged Test the BPF programs on this kernel (requires root)"
 	@echo "  test-validate Run E2E validation (requires root + S3)"
 	@echo "  test-stress   Run long-running stress test (requires root + S3)"
 	@echo ""
@@ -208,9 +251,8 @@ help:
 	@echo "  packages     Build all packages (RPM and DEB)"
 	@echo ""
 	@echo "Install:"
-	@echo "  install      Install to /usr/local/bin"
-	@echo "  uninstall    Uninstall from system"
-	@echo ""
+	@echo "  install      Install to PREFIX (/usr/local), with a unit that runs it from there"
+	@echo "  uninstall    Remove the binary and the unit, not the configuration"
 	@echo ""
 	@echo "Monitoring:"
 	@echo "  monitoring-up   Start Prometheus + Grafana"
@@ -222,12 +264,13 @@ help:
 	@echo ""
 	@echo "Development:"
 	@echo "  fmt          Format code"
+	@echo "  fmt-check    Fail if there is code to format"
 	@echo "  lint         Run linter"
 	@echo "  deps         Download dependencies"
 	@echo "  tidy         Tidy go.mod"
-	@echo "  generate     Generate BPF program (requires clang, bpftool)"
+	@echo "  generate     Generate BPF program (requires clang, llvm-strip, libbpf headers)"
 	@echo "  dev          Development workflow (deps, fmt, lint, test, build)"
-	@echo "  ci           CI pipeline (deps, fmt, lint, test-race, test-cover, build)"
+	@echo "  ci           CI pipeline (all checks that need no root)"
 	@echo ""
 	@echo "Info:"
 	@echo "  version      Show version info"
