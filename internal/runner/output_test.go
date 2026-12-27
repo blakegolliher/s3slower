@@ -187,6 +187,56 @@ func TestCloseReportsTheLogsError(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, r.Close())
 	require.NoError(t, r.Close(), "closing again is not an error")
+
+	// A log nothing was written to is removed, which fails if something
+	// else has taken its place.
+	cfg.LogDir = t.TempDir()
+	r, err = New(cfg)
+	require.NoError(t, err)
+	logs, err := filepath.Glob(filepath.Join(cfg.LogDir, "*.log"))
+	require.NoError(t, err)
+	require.Len(t, logs, 1)
+	require.NoError(t, os.Remove(logs[0]))
+	require.NoError(t, os.MkdirAll(filepath.Join(logs[0], "x"), 0o750))
+	assert.ErrorContains(t, r.Close(), logs[0])
+}
+
+// The heading is the first thing that cannot be written.
+func TestHeadingThatCannotBeWrittenIsReported(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.LogDir = t.TempDir()
+	r, err := New(cfg)
+	require.NoError(t, err)
+	defer r.Close()
+	r.terminal = terminal.NewWriter(failingWriter{}, terminal.OutputModeTable, 0)
+	require.NoError(t, r.logger.Close())
+	stderr := captureStderr(t, r.writeHeaders)
+	assert.Contains(t, stderr, "cannot write to the terminal output")
+	assert.Contains(t, stderr, "cannot write to the request log")
+	assert.True(t, r.terminalHealth.failing)
+	assert.Zero(t, r.terminalHealth.missed)
+}
+
+type failingWriter struct{}
+
+func (failingWriter) Write([]byte) (int, error) { return 0, errors.New("broken") }
+
+// The top view shows totals. A redraw that failed is made up for by the next,
+// so no request is missing from it.
+func TestTopViewMissesNoRequests(t *testing.T) {
+	h := outputHealth{redrawn: true}
+	now := time.Unix(0, 0)
+	assert.Equal(t, "warning: cannot write to the terminal output: broken", h.observe(terminalName, errors.New("broken"), now))
+	assert.Empty(t, h.observe(terminalName, errors.New("broken"), now))
+	assert.Equal(t, "the terminal output works again", h.observe(terminalName, nil, now))
+	assert.Zero(t, h.missed)
+
+	r := &Runner{terminal: terminal.NewWriter(&syncBuffer{}, terminal.OutputModeTop, 0)}
+	r.writeHeaders()
+	assert.True(t, r.terminalHealth.redrawn)
+	r.terminal = terminal.NewWriter(&syncBuffer{}, terminal.OutputModeJSON, 0)
+	r.writeHeaders()
+	assert.False(t, r.terminalHealth.redrawn)
 }
 
 // gatedWriter blocks its first write until released.

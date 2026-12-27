@@ -21,6 +21,11 @@ const outputNoticeInterval = time.Minute
 
 // outputHealth is how writing to one output is going.
 type outputHealth struct {
+	// redrawn is set for an output that shows totals over and over. What
+	// it could not show at one time it shows the next, so it misses no
+	// requests.
+	redrawn bool
+
 	failing   bool
 	announced bool   // the operator has been told, and not yet that it is over
 	missed    uint64 // requests not written since the operator was last told
@@ -32,12 +37,17 @@ type outputHealth struct {
 func (h *outputHealth) observe(name string, err error, now time.Time) string {
 	if err != nil {
 		h.failing = true
-		h.missed++
+		if !h.redrawn {
+			h.missed++
+		}
 		if h.announced || now.Before(h.quietTill) {
 			return ""
 		}
 		h.announced = true
 		h.quietTill = now.Add(outputNoticeInterval)
+		if h.redrawn {
+			return fmt.Sprintf("warning: cannot write to the %s: %v", name, err)
+		}
 		return fmt.Sprintf("warning: cannot write to the %s, requests are missing from it: %v", name, err)
 	}
 	h.failing = false
@@ -51,6 +61,9 @@ func (h *outputHealth) observe(name string, err error, now time.Time) string {
 func (h *outputHealth) summary(name, state string) string {
 	missed := h.missed
 	h.announced, h.missed = false, 0
+	if h.redrawn {
+		return fmt.Sprintf("the %s %s", name, state)
+	}
 	return fmt.Sprintf("the %s %s; %d requests are missing from it", name, state, missed)
 }
 
@@ -108,6 +121,7 @@ func (r *Runner) writeHeaders() {
 		health.missed = 0 // no request has been lost yet
 	}
 	if r.terminal != nil {
+		r.terminalHealth.redrawn = r.terminal.Redraws()
 		note(terminalName, &r.terminalHealth, r.terminal.WriteHeader())
 	}
 	if r.logger != nil {

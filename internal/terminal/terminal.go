@@ -74,6 +74,10 @@ func NewWriter(out io.Writer, mode OutputMode, maxURLLen int) *Writer {
 	return w
 }
 
+// Redraws reports whether the output is one view that is drawn again and
+// again, as opposed to a line for each event.
+func (w *Writer) Redraws() bool { return w.top != nil }
+
 // Start begins periodic redraws for the top view; other modes need no
 // background work.
 func (w *Writer) Start() {

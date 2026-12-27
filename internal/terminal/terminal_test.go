@@ -4,6 +4,7 @@ package terminal
 import (
 	"bytes"
 	"encoding/json"
+	"io"
 	"strings"
 	"testing"
 	"time"
@@ -325,4 +326,43 @@ func TestTruncate(t *testing.T) {
 		assert.Equal(t, tc.left, truncateLeft(tc.s, tc.n), "left %q %d", tc.s, tc.n)
 		assert.Equal(t, tc.right, truncateRight(tc.s, tc.n), "right %q %d", tc.s, tc.n)
 	}
+}
+
+// shortWriter takes some bytes of one record and nothing of the next.
+type shortWriter struct {
+	got   bytes.Buffer
+	takes []int // of each write; all of it once they are used up
+}
+
+func (s *shortWriter) Write(p []byte) (int, error) {
+	if len(s.takes) == 0 {
+		return s.got.Write(p)
+	}
+	n := s.takes[0]
+	s.takes = s.takes[1:]
+	s.got.Write(p[:n])
+	return n, io.ErrShortWrite
+}
+
+func TestShortWriteDoesNotJoinLines(t *testing.T) {
+	out := &shortWriter{takes: []int{5, 0}}
+	w := NewWriter(out, OutputModeSimple, 0)
+	e := &event.S3Event{Path: "/k"}
+	assert.Error(t, w.WriteEvent(e))
+	assert.Error(t, w.WriteEvent(e))
+	require.NoError(t, w.WriteEvent(e))
+	require.NoError(t, w.WriteEvent(e))
+	lines := strings.Split(strings.TrimSuffix(out.got.String(), "\n"), "\n")
+	require.Len(t, lines, 3)
+	assert.Len(t, lines[0], 5)
+	assert.Equal(t, lines[1], lines[2])
+}
+
+// The top view has no write of its own for an event. It passes on that the
+// last redraw failed, until one works.
+func TestTopViewReportsAFailedRedraw(t *testing.T) {
+	v := newTopView()
+	assert.NoError(t, v.add(&event.S3Event{}))
+	v.outErr = io.ErrShortWrite
+	assert.ErrorIs(t, v.add(&event.S3Event{}), io.ErrShortWrite)
 }
