@@ -238,7 +238,11 @@ func (p *Pipeline) traceFile(f *os.File, name string) {
 	for old, prog := range p.goTraced {
 		if old.file() == key.file() {
 			p.debugf("%s has changed: removing the probes it had", name)
-			go prog.detach()
+			p.work.Add(1)
+			go func() {
+				defer p.work.Done()
+				prog.detach()
+			}()
 			delete(p.goTraced, old)
 		}
 	}

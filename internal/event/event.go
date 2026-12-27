@@ -160,7 +160,9 @@ func (e *S3Event) SetLatency(latencyUs uint64) {
 	e.LatencyMs = float64(latencyUs) / 1000.0
 }
 
-// EventProcessor handles incoming BPF events and produces S3Events.
+// EventProcessor is the buffer between the goroutine that reads events and the
+// one that reports them. The sender owns it: only it calls Close, once, after
+// its last SendEvent. Sending after that panics.
 type EventProcessor struct {
 	eventChan chan *S3Event
 }
@@ -172,12 +174,14 @@ func NewEventProcessor(bufferSize int) *EventProcessor {
 	}
 }
 
-// Events returns the channel for processed events.
+// Events returns the channel for processed events. It is closed by Close, and
+// the events still in it can be received after that.
 func (p *EventProcessor) Events() <-chan *S3Event {
 	return p.eventChan
 }
 
-// SendEvent sends an event directly to the channel (non-blocking).
+// SendEvent puts an event in the channel. It returns false, without waiting,
+// if the channel is full.
 func (p *EventProcessor) SendEvent(event *S3Event) bool {
 	select {
 	case p.eventChan <- event:
@@ -187,7 +191,7 @@ func (p *EventProcessor) SendEvent(event *S3Event) bool {
 	}
 }
 
-// Close closes the event processor.
+// Close closes the channel.
 func (p *EventProcessor) Close() {
 	close(p.eventChan)
 }

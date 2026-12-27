@@ -22,6 +22,10 @@ type MockTracer struct {
 	loadErr    error
 	uprobeErr  error
 
+	// calls counts the callbacks under way, which Stop waits for as the
+	// real tracer does.
+	calls sync.WaitGroup
+
 	attachTime    time.Time
 	eventsRecv    uint64
 	eventsDrop    uint64
@@ -158,13 +162,14 @@ func (m *MockTracer) Start(callback EventCallback) error {
 	return nil
 }
 
-// Stop stops the mock event loop.
+// Stop stops the mock event loop and waits for an event that is being
+// delivered.
 func (m *MockTracer) Stop() {
 	m.mu.Lock()
-	defer m.mu.Unlock()
-
 	m.running = false
 	m.callback = nil
+	m.mu.Unlock()
+	m.calls.Wait()
 }
 
 // Stats returns mock probe statistics.
@@ -255,11 +260,13 @@ func (m *MockTracer) InjectEvent(event *RawEvent) {
 	callback := m.callback
 	targetPID := m.targetPID
 	minLatency := m.minLatency
-	m.mu.RUnlock()
-
 	if !running || callback == nil {
+		m.mu.RUnlock()
 		return
 	}
+	m.calls.Add(1) // before Stop can take the lock and start waiting
+	m.mu.RUnlock()
+	defer m.calls.Done()
 
 	// Apply PID filter
 	if targetPID != 0 && event.PID != targetPID {

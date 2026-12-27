@@ -313,6 +313,33 @@ func TestRewrittenProgramGetsNewProbes(t *testing.T) {
 	assert.Equal(t, 1, tracer.detached(), "the rewritten program is at its path")
 }
 
+// Probes that are being removed in the background are waited for when the
+// pipeline stops: the tracer they belong to is closed right after.
+func TestStopWaitsForProbesBeingRemoved(t *testing.T) {
+	built := buildGo(t, tlsClientSource, false, "-ldflags=-s -w")
+	path := filepath.Join(t.TempDir(), "tool")
+	copyFile(t, built, path)
+
+	tracer := &countingTracer{MockTracer: NewMockTracer()}
+	pipeline := newPipeline(tracer, NewMockLibraryFinder(), PipelineConfig{Mode: ProbeModeAuto})
+	require.NoError(t, pipeline.Start())
+	pipeline.traceGoBinary(path)
+	require.Equal(t, 1, tracer.attached())
+	release := make(chan struct{})
+	for _, prog := range pipeline.goTraced {
+		detach := prog.detach
+		prog.detach = func() { <-release; detach() }
+	}
+	later := time.Now().Add(time.Hour)
+	require.NoError(t, os.Chtimes(path, later, later))
+	pipeline.traceGoBinary(path)
+	require.Equal(t, 2, tracer.attached())
+
+	time.AfterFunc(20*time.Millisecond, func() { close(release) })
+	pipeline.Stop()
+	assert.Equal(t, 1, tracer.detached())
+}
+
 // A program whose modification time changes while a process runs it is still
 // the program that process is running.
 func TestTouchedProgramKeepsItsProbesWhileRunning(t *testing.T) {

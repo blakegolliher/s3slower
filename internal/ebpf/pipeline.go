@@ -6,6 +6,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/s3slower/s3slower/internal/event"
@@ -17,22 +18,34 @@ import (
 // full. Runner wires this to the Prometheus events_dropped_total counter.
 type DropCallback func(reason string, count uint64)
 
-// Pipeline connects the BPF tracer to the event processor.
+// Pipeline connects the BPF tracer to the event processor. It is used once:
+// Stop closes the channel of events, so a pipeline that was stopped cannot be
+// started again.
+//
+// mu guards the fields from running to minLatencyUs. It may be held while the
+// tracer is called, except for Stop, which waits for callbacks that need it.
+// The tracer makes its callbacks without holding a lock of its own.
 type Pipeline struct {
-	mu sync.RWMutex
-
 	tracer    Tracer
 	processor *event.EventProcessor
-	running   bool
-	stopCh    chan struct{}
-	debug     bool
+	debug     atomic.Bool
 
-	onDrop DropCallback
+	mu           sync.RWMutex
+	running      bool
+	stopped      bool
+	onDrop       DropCallback
+	targetPID    uint32
+	minLatencyUs uint64
+
+	// stopCh ends what the pipeline runs in the background, which Stop then
+	// waits for: the sweep for programs that are gone and the removal
+	// of probes from ones that were rewritten.
+	stopCh   chan struct{}
+	stopOnce sync.Once
+	work     sync.WaitGroup
 
 	// Configuration
 	mode          ProbeMode
-	targetPID     uint32
-	minLatencyUs  uint64
 	libraryPath   string
 	libraryFinder LibraryFinder
 	s3Endpoints   httputil.Endpoints
@@ -69,7 +82,8 @@ const (
 )
 
 // SetDropCallback registers a callback invoked on every dropped event.
-// The callback runs on the perf-reader goroutine and must not block.
+// The callback runs on the perf-reader goroutine and must not block or stop
+// the pipeline.
 func (p *Pipeline) SetDropCallback(cb DropCallback) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -78,9 +92,19 @@ func (p *Pipeline) SetDropCallback(cb DropCallback) {
 }
 
 func (p *Pipeline) debugf(format string, args ...interface{}) {
-	if p.debug {
+	if p.debug.Load() {
 		fmt.Fprintf(os.Stderr, "[DEBUG] [pipeline] "+format+"\n", args...)
 	}
+}
+
+// SetDebug turns the pipeline's debug messages on or off.
+func (p *Pipeline) SetDebug(on bool) {
+	p.debug.Store(on)
+}
+
+// Debug reports whether the pipeline prints debug messages.
+func (p *Pipeline) Debug() bool {
+	return p.debug.Load()
 }
 
 // PipelineConfig holds configuration for the pipeline.
@@ -133,7 +157,7 @@ func newPipeline(tracer Tracer, finder LibraryFinder, config PipelineConfig) *Pi
 	if bufferSize <= 0 {
 		bufferSize = defaultBufferSize
 	}
-	return &Pipeline{
+	p := &Pipeline{
 		tracer:        tracer,
 		processor:     event.NewEventProcessor(bufferSize),
 		mode:          config.Mode,
@@ -142,18 +166,23 @@ func newPipeline(tracer Tracer, finder LibraryFinder, config PipelineConfig) *Pi
 		libraryPath:   config.LibraryPath,
 		libraryFinder: finder,
 		s3Endpoints:   config.S3Endpoints,
-		debug:         config.Debug,
 		stopCh:        make(chan struct{}),
 	}
+	p.debug.Store(config.Debug)
+	return p
 }
 
-// Start initializes and starts the pipeline.
+// Start initializes and starts the pipeline. It fails if the pipeline is
+// running or has been stopped.
 func (p *Pipeline) Start() error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
 	if p.running {
 		return fmt.Errorf("pipeline already running")
+	}
+	if p.stopped {
+		return fmt.Errorf("pipeline was stopped and cannot be started again")
 	}
 
 	// Load the BPF program
@@ -179,7 +208,6 @@ func (p *Pipeline) Start() error {
 	}
 
 	p.running = true
-	p.stopCh = make(chan struct{})
 
 	// In auto or gotls mode (without an explicit path), watch for new
 	// process starts so Go TLS binaries are discovered instantly.
@@ -187,7 +215,11 @@ func (p *Pipeline) Start() error {
 		if err := p.tracer.WatchExec(p.onExec); err != nil {
 			fmt.Fprintf(os.Stderr, "warning: exec watcher unavailable, Go TLS auto-discovery disabled: %v\n", err)
 		}
-		go p.watchGoPrograms(p.stopCh)
+		p.work.Add(1)
+		go func() {
+			defer p.work.Done()
+			p.watchGoPrograms(p.stopCh)
+		}()
 	}
 
 	return nil
@@ -310,8 +342,11 @@ func (p *Pipeline) handleEvent(raw *RawEvent) {
 	// Send to processor (non-blocking). If the buffer is full we drop and
 	// account for it so the drop is observable, not silent.
 	if !p.processor.SendEvent(s3event) {
-		if p.onDrop != nil {
-			p.onDrop("channel_full", 1)
+		p.mu.RLock()
+		onDrop := p.onDrop
+		p.mu.RUnlock()
+		if onDrop != nil {
+			onDrop("channel_full", 1)
 		}
 	}
 }
@@ -378,24 +413,30 @@ func knownClient(name string) string {
 	return ""
 }
 
-// Stop stops the pipeline.
+// Stop stops the pipeline and waits for everything it runs, a callback that is
+// under way included. The channel of events is closed after the last of them.
+// Calling it again, or on a pipeline that is not running, does nothing.
 func (p *Pipeline) Stop() {
-	p.mu.Lock()
-	if !p.running {
+	p.stopOnce.Do(func() {
+		p.mu.Lock()
+		wasRunning := p.running
+		p.running = false
+		p.stopped = true
 		p.mu.Unlock()
-		return
-	}
-	close(p.stopCh)
-	p.running = false
-	p.mu.Unlock()
+		if !wasRunning {
+			return
+		}
 
-	// Not under p.mu: tracer.Stop() waits for the reader goroutines, whose
-	// callbacks run pipeline code. One that needed the lock would never
-	// finish.
-	p.tracer.Stop()
-	p.tracer.DetachAll()
-	p.tracer.Close()
-	p.processor.Close()
+		// Not under p.mu: tracer.Stop() waits for the reader goroutines,
+		// whose callbacks run pipeline code. One that needed the lock would
+		// never finish. Once they are done nothing adds to p.work.
+		close(p.stopCh)
+		p.tracer.Stop()
+		p.work.Wait()
+		p.tracer.DetachAll()
+		p.tracer.Close()
+		p.processor.Close()
+	})
 }
 
 // Events returns the channel of processed events.
@@ -407,6 +448,8 @@ func (p *Pipeline) Events() <-chan *event.S3Event {
 func (p *Pipeline) Stats() PipelineStats {
 	tracerStats := p.tracer.Stats()
 
+	p.mu.RLock()
+	defer p.mu.RUnlock()
 	return PipelineStats{
 		TracerStats:  tracerStats,
 		Mode:         p.mode,
