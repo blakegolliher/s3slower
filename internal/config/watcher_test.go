@@ -1,6 +1,7 @@
 package config
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -77,9 +78,6 @@ func startWatcher(t *testing.T, configPath, targetsPath string) (*ConfigWatcher,
 	if err != nil {
 		t.Fatalf("NewConfigWatcher: %v", err)
 	}
-	if err := cw.WatchError(); err != nil {
-		t.Fatalf("not watching: %v", err)
-	}
 	configs, targets := make(chan *AppConfig, 100), make(chan []TargetConfig, 100)
 	cw.OnAppConfigChange(func(c *AppConfig) { configs <- c })
 	cw.OnTargetsChange(func(ts []TargetConfig) { targets <- ts })
@@ -113,13 +111,14 @@ func none[T any](t *testing.T, ch <-chan T) {
 	select {
 	case v := <-ch:
 		t.Fatalf("unexpected reload: %+v", v)
-	case <-time.After(3 * settleTime):
+	case <-time.After(3 * lookInterval):
 	}
 }
 
 // The first value a callback gets for a save is that of the saved file. It
 // used to be, now and then, that of the file while it was empty.
 func TestConfigWatcher_ReloadOnChange(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "s3slower.yaml")
 	writeFile(t, path, "min_latency_ms: 100\n")
 	cw, configs, _ := startWatcher(t, path, "")
@@ -139,6 +138,7 @@ func TestConfigWatcher_ReloadOnChange(t *testing.T) {
 }
 
 func TestConfigWatcher_TargetsReload(t *testing.T) {
+	t.Parallel()
 	const one = "targets:\n  - id: mc\n    match: {type: comm, value: mc}\n    mode: openssl\n"
 	const two = one + "  - id: warp\n    match: {type: comm, value: warp}\n"
 	path := filepath.Join(t.TempDir(), "targets.yaml")
@@ -158,6 +158,7 @@ func TestConfigWatcher_TargetsReload(t *testing.T) {
 // The ways a save looks from outside: in parts, and as a new file that takes
 // the old one's place.
 func TestConfigWatcher_WaysOfSaving(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	path := filepath.Join(dir, "s3slower.yaml")
 	writeFile(t, path, "min_latency_ms: 100\n")
@@ -173,7 +174,7 @@ func TestConfigWatcher_WaysOfSaving(t *testing.T) {
 			if _, err := f.WriteString(part); err != nil {
 				t.Fatal(err)
 			}
-			time.Sleep(settleTime / 5)
+			time.Sleep(lookInterval / 5)
 		}
 		f.Close()
 		if got := next(t, configs); got.MinLatencyMs != 300 || !got.Debug {
@@ -200,6 +201,7 @@ func TestConfigWatcher_WaysOfSaving(t *testing.T) {
 
 // A file that cannot be used leaves the settings alone, and nobody is called.
 func TestConfigWatcher_UnusableFileIsIgnored(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	config, targets := filepath.Join(dir, "s3slower.yaml"), filepath.Join(dir, "targets.yaml")
 	writeFile(t, config, "min_latency_ms: 100\n")
@@ -223,6 +225,7 @@ func TestConfigWatcher_UnusableFileIsIgnored(t *testing.T) {
 }
 
 func TestConfigWatcher_ExplicitReset(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "s3slower.yaml")
 	writeFile(t, path, "min_latency_ms: 100\ndebug: true\n")
 	cw, configs, _ := startWatcher(t, path, "")
@@ -235,6 +238,7 @@ func TestConfigWatcher_ExplicitReset(t *testing.T) {
 
 // A change made after the files were read and before Start is not lost.
 func TestConfigWatcher_ChangeBeforeStart(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "s3slower.yaml")
 	writeFile(t, path, "min_latency_ms: 100\n")
 	cw, err := NewConfigWatcher(path, "")
@@ -251,33 +255,166 @@ func TestConfigWatcher_ChangeBeforeStart(t *testing.T) {
 	}
 }
 
-// A file that can be read and not watched still counts. Its directory here can
-// be passed through and not listed, which is what a watch needs.
-func TestConfigWatcher_UnwatchableDirectory(t *testing.T) {
-	if os.Geteuid() == 0 {
-		t.Skip("root may watch any directory")
+// The two files can be in one directory that is spelled in two ways.
+func TestConfigWatcher_OneDirectoryTwoPaths(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	targetsPath := filepath.Join(dir, "targets.yaml")
+	writeFile(t, "s3slower.yaml", "min_latency_ms: 100\n")
+	writeFile(t, targetsPath, "targets: []\n")
+	_, configs, targets := startWatcher(t, "s3slower.yaml", targetsPath)
+	writeFile(t, targetsPath, "targets:\n  - id: mc\n    match: {type: comm, value: mc}\n")
+	if got := next(t, targets); len(got) != 1 {
+		t.Errorf("got %d targets", len(got))
 	}
-	dir := filepath.Join(t.TempDir(), "private")
-	if err := os.Mkdir(dir, 0700); err != nil {
-		t.Fatal(err)
+	writeFile(t, "s3slower.yaml", "min_latency_ms: 200\n")
+	if got := next(t, configs).MinLatencyMs; got != 200 {
+		t.Errorf("got %d", got)
 	}
-	path := filepath.Join(dir, "targets.yaml")
-	writeFile(t, path, "targets:\n  - id: mc\n    match: {type: comm, value: mc}\n")
-	if err := os.Chmod(dir, 0100); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { os.Chmod(dir, 0700) })
+}
 
-	cw, err := NewConfigWatcher("", path)
-	if err != nil {
-		t.Fatalf("the targets were readable: %v", err)
+// What is at a path can change without an event for its name.
+func TestConfigWatcher_ChangeBehindThePath(t *testing.T) {
+	t.Parallel()
+	must := func(t *testing.T, err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	version := func(t *testing.T, dir string, ms string) {
+		must(t, os.Mkdir(dir, 0755))
+		writeFile(t, filepath.Join(dir, "s3slower.yaml"), "min_latency_ms: "+ms+"\n")
+	}
+	for name, setUp := range map[string]func(t *testing.T, dir string) (path string, change func()){
+		// Kubernetes puts the next version of a ConfigMap beside the last
+		// and then turns one link around.
+		"config_map": func(t *testing.T, dir string) (string, func()) {
+			version(t, filepath.Join(dir, "..1"), "100")
+			must(t, os.Symlink("..1", filepath.Join(dir, "..data")))
+			path := filepath.Join(dir, "s3slower.yaml")
+			must(t, os.Symlink("..data/s3slower.yaml", path))
+			return path, func() {
+				version(t, filepath.Join(dir, "..2"), "200")
+				must(t, os.Symlink("..2", filepath.Join(dir, "..data_tmp")))
+				must(t, os.Rename(filepath.Join(dir, "..data_tmp"), filepath.Join(dir, "..data")))
+			}
+		},
+		"link_to_a_file_elsewhere": func(t *testing.T, dir string) (string, func()) {
+			real := filepath.Join(t.TempDir(), "real.yaml")
+			writeFile(t, real, "min_latency_ms: 100\n")
+			path := filepath.Join(dir, "s3slower.yaml")
+			must(t, os.Symlink(real, path))
+			return path, func() { writeFile(t, real, "min_latency_ms: 200\n") }
+		},
+		"directory_replaced": func(t *testing.T, dir string) (string, func()) {
+			etc := filepath.Join(dir, "etc")
+			version(t, etc, "100")
+			return filepath.Join(etc, "s3slower.yaml"), func() {
+				must(t, os.Rename(etc, etc+".old"))
+				version(t, etc, "200")
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			path, change := setUp(t, t.TempDir())
+			_, configs, _ := startWatcher(t, path, "")
+			change()
+			if got := next(t, configs).MinLatencyMs; got != 200 {
+				t.Errorf("got %d", got)
+			}
+			none(t, configs)
+		})
+	}
+}
+
+// A file that is never left alone is still read now and then.
+func TestConfigWatcher_ConstantSaving(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), "s3slower.yaml")
+	writeFile(t, path, "min_latency_ms: 0\n")
+	_, configs, _ := startWatcher(t, path, "")
+	stop, stopped := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(stopped)
+		for i := 1; ; i++ {
+			next := path + ".new"
+			os.WriteFile(next, []byte(fmt.Sprintf("min_latency_ms: %d\n", i)), 0644)
+			os.Rename(next, path)
+			select {
+			case <-stop:
+				return
+			case <-time.After(lookInterval / 5):
+			}
+		}
+	}()
+	defer func() { close(stop); <-stopped }()
+	if got := next(t, configs).MinLatencyMs; got == 0 {
+		t.Error("got the old settings")
+	}
+}
+
+// A file that is not usable at the start does not keep the other from being
+// used, and is itself used once it has been corrected.
+func TestConfigWatcher_CorrectedAfterTheStart(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	configPath, targetsPath := filepath.Join(dir, "s3slower.yaml"), filepath.Join(dir, "targets.yaml")
+	writeFile(t, configPath, "min_latency_ms: 100\n")
+	writeFile(t, targetsPath, "{{{invalid yaml")
+	cw, err := NewConfigWatcher(configPath, targetsPath)
+	if err == nil || !strings.Contains(err.Error(), targetsPath) {
+		t.Fatalf("got %v, want an error that names %s", err, targetsPath)
 	}
 	defer cw.Stop()
-	if len(cw.Targets()) != 1 {
-		t.Errorf("got %d targets", len(cw.Targets()))
+	if got := cw.AppConfig(); got == nil || got.MinLatencyMs != 100 {
+		t.Errorf("the other file gave %+v", got)
 	}
-	if err := cw.WatchError(); err == nil || !strings.Contains(err.Error(), dir) {
-		t.Errorf("WatchError() = %v, want one that names %s", err, dir)
+	targets := make(chan []TargetConfig, 10)
+	cw.OnTargetsChange(func(ts []TargetConfig) { targets <- ts })
+	cw.Start()
+	none(t, targets)
+	writeFile(t, targetsPath, "targets:\n  - id: mc\n    match: {type: comm, value: mc}\n")
+	if got := next(t, targets); len(got) != 1 {
+		t.Errorf("got %d targets", len(got))
+	}
+}
+
+// A file that is removed leaves the settings in force, and is read again when
+// it comes back, be it as it was.
+func TestConfigWatcher_FileGoneForAWhile(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), "s3slower.yaml")
+	writeFile(t, path, "min_latency_ms: 100\n")
+	cw, configs, _ := startWatcher(t, path, "")
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	none(t, configs)
+	if got := cw.AppConfig().MinLatencyMs; got != 100 {
+		t.Errorf("got %d", got)
+	}
+	writeFile(t, path, "min_latency_ms: 100\n")
+	next(t, configs)
+}
+
+// A pipe can be read once, and the caller has done that.
+func TestConfigWatcher_PipeIsNotAnEmptyFile(t *testing.T) {
+	t.Parallel()
+	read, write, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer read.Close()
+	write.Close()
+	cw, err := NewConfigWatcher(fmt.Sprintf("/dev/fd/%d", read.Fd()), "")
+	if err == nil {
+		t.Error("want an error")
+	}
+	defer cw.Stop()
+	if cw.AppConfig() != nil {
+		t.Errorf("got %+v", cw.AppConfig())
 	}
 	cw.Start()
 }

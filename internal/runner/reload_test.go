@@ -184,6 +184,32 @@ func TestFirstTargetsComeWithAReload(t *testing.T) {
 	assert.Equal(t, 1, strings.Count(stderr, `reserved label "le"`), stderr)
 }
 
+// A targets file with a mistake in it at the start does not cost the reloads:
+// neither its own, once it is corrected, nor those of the config file.
+func TestTargetsFileCorrectedAfterTheStart(t *testing.T) {
+	dir := t.TempDir()
+	targets, settings := filepath.Join(dir, "targets.yaml"), filepath.Join(dir, "s3slower.yaml")
+	replaceFile(t, targets, "targets: [\n")
+	writeConfig(t, settings, 100)
+	cfg := DefaultConfig()
+	cfg.EnableLogging = false
+	cfg.ConfigPath, cfg.TargetsPath, cfg.MinLatencyMs = settings, targets, 100
+	var r *Runner
+	var err error
+	stderr := captureStderr(t, func() { r, err = New(cfg) })
+	require.NoError(t, err)
+	defer r.Close()
+	assert.Contains(t, stderr, targets)
+	tracer, _, stop := startRunner(t, r)
+
+	replaceFile(t, targets, targetsYAML(ownComm(t), "a"))
+	writeConfig(t, settings, 250)
+	require.Eventually(t, func() bool {
+		return r.targetWatcher.GetAttached()[os.Getpid()] && tracer.MinLatency() == 250_000
+	}, 5*time.Second, 5*time.Millisecond)
+	require.NoError(t, stop())
+}
+
 // A target that has no labels takes away those of the one before.
 func TestTargetWithoutLabelsReplacesOneWithLabels(t *testing.T) {
 	r := &Runner{}

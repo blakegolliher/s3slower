@@ -173,7 +173,7 @@ func openFiles(t *testing.T) int {
 	n := 0
 	for _, fd := range fds {
 		link, err := os.Readlink("/proc/self/fd/" + fd.Name())
-		if err == nil && (strings.HasSuffix(link, ".log") || strings.Contains(link, "inotify")) {
+		if err == nil && strings.HasSuffix(link, ".log") {
 			n++
 		}
 	}

@@ -273,20 +273,14 @@ func New(cfg Config) (_ *Runner, err error) {
 	if cfg.ConfigPath != "" || cfg.TargetsPath != "" {
 		cw, err := config.NewConfigWatcher(cfg.ConfigPath, cfg.TargetsPath)
 		if err != nil {
-			// Non-fatal: warn and continue without hot-reload
-			fmt.Fprintf(os.Stderr, "warning: failed to create config watcher: %v\n", err)
-		} else {
-			r.configWatcher = cw
-
-			// Set up callbacks
-			cw.OnAppConfigChange(r.handleAppConfigChange)
-			cw.OnTargetsChange(r.handleTargetsChange)
-			r.lastAppCfg = cmp.Or(cfg.FileSettings, cw.AppConfig())
-			r.targets = cw.Targets()
-			if err := cw.WatchError(); err != nil {
-				fmt.Fprintf(os.Stderr, "warning: changes to the config files may go unnoticed until s3slower is restarted: %v\n", err)
-			}
+			// Not fatal: it is used once it has been corrected.
+			fmt.Fprintf(os.Stderr, "warning: going on without a config file: %v\n", err)
 		}
+		r.configWatcher = cw
+		cw.OnAppConfigChange(r.handleAppConfigChange)
+		cw.OnTargetsChange(r.handleTargetsChange)
+		r.lastAppCfg = cmp.Or(cfg.FileSettings, cw.AppConfig())
+		r.targets = cw.Targets()
 	}
 
 	// Convert --watch process names into target configs and the event filter
