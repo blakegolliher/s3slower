@@ -217,7 +217,7 @@ func (w *TargetWatcher) check(pid int, comm string) {
 	if target == nil && !attached {
 		return
 	}
-	stat, _ := w.proc.stat(pid)
+	stat, _ := w.proc.stat(pid) // a start time of 0 says that it could not be read
 	start := stat.startTime
 	if attached && start == 0 && old.startTime != 0 {
 		return // it has exited since it was listed

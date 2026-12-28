@@ -28,7 +28,6 @@ type BPFTracer struct {
 	mu sync.RWMutex
 	wg sync.WaitGroup
 
-	spec       *ebpf.CollectionSpec
 	collection *ebpf.Collection
 	reader     *perf.Reader
 	execReader *perf.Reader
@@ -110,18 +109,6 @@ func NewBPFTracer() (*BPFTracer, error) {
 	}, nil
 }
 
-// NewBPFTracerFromSpec creates a tracer from a collection spec (for testing).
-func NewBPFTracerFromSpec(spec *ebpf.CollectionSpec) (*BPFTracer, error) {
-	if err := rlimit.RemoveMemlock(); err != nil {
-		return nil, fmt.Errorf("failed to remove memlock limit: %w", err)
-	}
-
-	return &BPFTracer{
-		spec:   spec,
-		stopCh: make(chan struct{}),
-	}, nil
-}
-
 // Load loads the BPF program into the kernel.
 func (t *BPFTracer) Load() error {
 	t.mu.Lock()
@@ -131,17 +118,9 @@ func (t *BPFTracer) Load() error {
 		return errors.New("tracer already loaded")
 	}
 
-	var spec *ebpf.CollectionSpec
-	var err error
-
-	if t.spec != nil {
-		spec = t.spec
-	} else {
-		// Load embedded BPF program
-		spec, err = loadBPFSpec()
-		if err != nil {
-			return fmt.Errorf("failed to load BPF spec: %w", err)
-		}
+	spec, err := loadBPFSpec()
+	if err != nil {
+		return fmt.Errorf("failed to load BPF spec: %w", err)
 	}
 
 	// Load the collection

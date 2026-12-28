@@ -405,8 +405,9 @@ func prometheusAddrs(cfg Config) []string {
 	return addrs
 }
 
-// Run starts the tracer and runs until ctx ends or something fails. It cannot
-// return while a write to the terminal is stuck: who ends ctx has to see to that.
+// Run starts the tracer and runs until ctx ends, which is no error, or
+// something fails. It cannot return while a write to the terminal is stuck: who
+// ends ctx has to see to that.
 func (r *Runner) Run(ctx context.Context) error {
 	// Take the metrics addresses first. A port that something else holds
 	// is a setting to correct, and is better found here than after the
@@ -637,7 +638,7 @@ func validateOptionalLabels(requested []string) []string {
 }
 
 // debugf prints a debug message if debug mode is enabled.
-func (r *Runner) debugf(format string, args ...interface{}) {
+func (r *Runner) debugf(format string, args ...any) {
 	if r.debug.Load() {
 		event.Messagef("[DEBUG] "+format, args...)
 	}
@@ -653,7 +654,7 @@ func (r *Runner) Close() error {
 	}
 	r.background.Wait()
 	if r.exporter != nil {
-		_ = r.exporter.Stop()
+		_ = r.exporter.Stop() // Run has done it, or nothing was served
 	}
 	// The config watcher first: it hands targets to the other.
 	if r.configWatcher != nil {

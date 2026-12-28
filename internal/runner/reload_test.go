@@ -47,7 +47,7 @@ func targetsYAML(comm, team string) string {
 func requestsByTeam(t *testing.T, reg *prometheus.Registry) map[string]float64 {
 	t.Helper()
 	families, err := reg.Gather()
-	require.NoError(t, err)
+	assert.NoError(t, err) // require would end the goroutine of an Eventually
 	teams := map[string]float64{}
 	for _, f := range families {
 		if f.GetName() != "s3slower_requests_total" {

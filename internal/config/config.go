@@ -90,18 +90,18 @@ func parseTargets(data []byte) ([]TargetConfig, error) {
 	// Handle case where file is not a proper structure
 	if file.Targets == nil {
 		// Try to see if it's a list at root level
-		var raw interface{}
+		var raw any
 		if err := yaml.Unmarshal(data, &raw); err != nil {
 			return nil, fmt.Errorf("failed to parse YAML: %w", err)
 		}
 
 		// If it's a slice, it's invalid
-		if _, ok := raw.([]interface{}); ok {
+		if _, ok := raw.([]any); ok {
 			return nil, fmt.Errorf("invalid config: expected object with 'targets' key, got list")
 		}
 
 		// If it's a map without targets key
-		if m, ok := raw.(map[string]interface{}); ok {
+		if m, ok := raw.(map[string]any); ok {
 			if _, hasTargets := m["targets"]; !hasTargets {
 				return nil, fmt.Errorf("invalid config: missing 'targets' key")
 			}
@@ -115,11 +115,11 @@ func parseTargets(data []byte) ([]TargetConfig, error) {
 		}
 
 		if t.Match.Type == "" || t.Match.Value == "" {
-			return nil, fmt.Errorf("target %s: missing 'match.type' or 'match.value'", t.ID)
+			return nil, fmt.Errorf("target %q: missing 'match.type' or 'match.value'", t.ID)
 		}
 
 		if !ValidateMatchType(t.Match.Type) {
-			return nil, fmt.Errorf("target %s: invalid match type '%s'", t.ID, t.Match.Type)
+			return nil, fmt.Errorf("target %q: invalid match type %q", t.ID, t.Match.Type)
 		}
 
 		promLabels := make(map[string]string, len(t.PromLabels)) // not nil, also without labels

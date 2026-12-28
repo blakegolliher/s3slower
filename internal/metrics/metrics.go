@@ -123,9 +123,9 @@ func responseStatusLabels(optionalLabels []string) []string {
 	return labels
 }
 
-// New creates a new Metrics instance with all counters/gauges/histograms.
-// The label set is CoreLabels + optionalLabels (which must be a subset
-// of OptionalLabels) + extraLabels (target-supplied prom_labels keys).
+// New creates the metrics. The label set of those that are kept for each
+// request is CoreLabels + optionalLabels (which must be a subset of
+// OptionalLabels) + extraLabels (target-supplied prom_labels keys).
 func New(optionalLabels, extraLabels []string) *Metrics {
 	statusLabels := responseStatusLabels(optionalLabels)
 	labels := make([]string, 0, len(CoreLabels)+len(optionalLabels)+len(extraLabels))

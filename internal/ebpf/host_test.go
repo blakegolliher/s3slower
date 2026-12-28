@@ -149,6 +149,7 @@ func (h *host) at(us int) { h.do("time %d", us) }
 
 // eachTransport runs a test for each way of using a connection.
 func eachTransport(t *testing.T, test func(t *testing.T, c conn)) {
+	t.Helper()
 	h := newHost(t)
 	for i, l := range transports {
 		t.Run(l.name, func(t *testing.T) {

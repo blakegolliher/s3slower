@@ -63,8 +63,8 @@ type Pipeline struct {
 	s3Endpoints   httputil.Endpoints
 
 	// procRoot is where the kernel lists the processes of the host: /proc.
-	// It is empty in a pipeline built on mocks, which then takes no notice
-	// of what is running on the machine it is tested on.
+	// Tests have a directory of their own there or, to take no notice of what
+	// is running on the machine, nothing.
 	procRoot string
 
 	// goTraced holds the Go programs with crypto/tls probes on them,
@@ -110,7 +110,7 @@ func (p *Pipeline) SetDropCallback(cb DropCallback) {
 	p.tracer.SetDropCallback(cb)
 }
 
-func (p *Pipeline) debugf(format string, args ...interface{}) {
+func (p *Pipeline) debugf(format string, args ...any) {
 	if p.debug.Load() {
 		event.Messagef("[DEBUG] [pipeline] "+format, args...)
 	}
@@ -460,8 +460,8 @@ func clientName(process, thread string) string {
 	return "unknown"
 }
 
-// knownClient maps a process or thread name to a well-known S3 client,
-// using the same prefixes as the BPF program's detect_client_type.
+// knownClient maps a process or thread name to a well-known S3 client, or to
+// nothing. The BPF program has names of its own for some, which are not used.
 func knownClient(name string) string {
 	switch {
 	case strings.HasPrefix(name, "warp"):

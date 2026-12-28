@@ -19,6 +19,8 @@ func collectLocalAddrsFast(hostname string) map[string]bool {
 	if hostname != "" {
 		addrs[hostname] = true
 	}
+	// Without the interfaces' addresses, requests to this machine by one of
+	// them are taken for requests to another.
 	if ifaces, err := net.InterfaceAddrs(); err == nil {
 		for _, a := range ifaces {
 			if ipNet, ok := a.(*net.IPNet); ok {
