@@ -59,6 +59,22 @@ var errNoGoTLS = errors.New("not a Go program that uses crypto/tls")
 // wrong place it corrupts an instruction in someone else's process, so every
 // address is checked against the code before it is returned.
 func analyzeGoTLSBinary(path string) (*GoTLSProbePoints, error) {
+	return recovering(func() (*GoTLSProbePoints, error) { return findGoTLS(path) })
+}
+
+// recovering returns what analyze does, or its panic as an error. debug/elf
+// and x86asm are not made for files that somebody has prepared, and anybody
+// who can start a program can have s3slower read one.
+func recovering(analyze func() (*GoTLSProbePoints, error)) (points *GoTLSProbePoints, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			points, err = nil, fmt.Errorf("unreadable: %v", r)
+		}
+	}()
+	return analyze()
+}
+
+func findGoTLS(path string) (*GoTLSProbePoints, error) {
 	f, err := elf.Open(path)
 	if err != nil {
 		// That the file cannot be read now says nothing about what is in
@@ -260,6 +276,8 @@ func comparesWithStackBound(inst x86asm.Inst, reg x86asm.Reg) bool {
 // instruction boundaries are unknown, and a 0xC3 byte in the middle of some
 // other instruction is not a return.
 func returnOffsets(code []byte) ([]uint64, error) {
+	// Each gets a probe of its own. The real ones have fewer than ten.
+	const maxReturns = 64
 	var returns []uint64
 	for pos := 0; pos < len(code); {
 		inst, err := x86asm.Decode(code[pos:], 64)
@@ -273,6 +291,9 @@ func returnOffsets(code []byte) ([]uint64, error) {
 	}
 	if len(returns) == 0 {
 		return nil, errors.New("no return instruction found")
+	}
+	if len(returns) > maxReturns {
+		return nil, fmt.Errorf("implausible number of returns: %d", len(returns))
 	}
 	return returns, nil
 }

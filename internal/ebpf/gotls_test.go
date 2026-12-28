@@ -7,10 +7,12 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 
@@ -808,4 +810,122 @@ func TestReadFuncRejectsImplausibleSizes(t *testing.T) {
 	}
 	_, _, err = readFunc(f, text.Vaddr+text.Filesz-8, 64)
 	assert.Error(t, err, "runs past the end of the code")
+}
+
+// Anybody who can run a program can have s3slower, which runs as root, read
+// it. Whatever is in the file, that must not end s3slower or keep it busy.
+
+// setSectionFlag sets a flag of a section in the ELF file at path.
+func setSectionFlag(t *testing.T, path, section string, flag elf.SectionFlag) {
+	t.Helper()
+	file, err := os.ReadFile(path)
+	require.NoError(t, err)
+	f, err := elf.NewFile(bytes.NewReader(file))
+	require.NoError(t, err)
+	index := slices.IndexFunc(f.Sections, func(s *elf.Section) bool { return s.Name == section })
+	require.Positive(t, index, section)
+	headers := binary.LittleEndian.Uint64(file[0x28:])
+	flags := file[headers+uint64(index)*64+8:] // of an Elf64_Shdr
+	binary.LittleEndian.PutUint64(flags, binary.LittleEndian.Uint64(flags)|uint64(flag))
+	require.NoError(t, os.WriteFile(path, file, 0o755))
+}
+
+func TestAnalyzeGoTLSBinaryCompressedTables(t *testing.T) {
+	// debug/elf has no reader for a section with this flag. It is on no table
+	// that a program needs when it runs.
+	t.Run("function table", func(t *testing.T) {
+		path := buildGo(t, tlsClientSource, false)
+		setSectionFlag(t, path, ".gopclntab", elf.SHF_COMPRESSED)
+		points, err := analyzeGoTLSBinary(path)
+		assert.Nil(t, points)
+		assert.ErrorContains(t, err, ".gopclntab")
+		assert.NotErrorIs(t, err, errNoGoTLS, "it may use crypto/tls, so this is worth a message")
+	})
+	t.Run("symbol tables", func(t *testing.T) {
+		for _, section := range []string{".symtab", ".strtab"} {
+			path := buildGo(t, tlsClientSource, false)
+			setSectionFlag(t, path, section, elf.SHF_COMPRESSED)
+			f, err := elf.Open(path)
+			require.NoError(t, err)
+			defer f.Close()
+			assert.Empty(t, namedSymbols(f, []string{goTLSRead}), section)
+		}
+	})
+}
+
+// countingReader counts what is read from a table.
+type countingReader struct {
+	io.ReaderAt
+	reads int
+	bytes int64
+}
+
+func (r *countingReader) ReadAt(p []byte, off int64) (int, error) {
+	n, err := r.ReaderAt.ReadAt(p, off)
+	r.reads++
+	r.bytes += int64(n)
+	return n, err
+}
+
+func TestFuncTableHostile(t *testing.T) {
+	funcs := make([]tableFunc, 30000)
+	for i := range funcs {
+		funcs[i] = tableFunc{fmt.Sprintf("pkg%d.function%d", i%97, i), uint64(i) * 0x40}
+	}
+	good := buildFuncTable(funcTableGo120, 0, funcs, uint64(len(funcs))*0x40)
+
+	t.Run("records in no order", func(t *testing.T) {
+		data := bytes.Clone(good)
+		index := binary.LittleEndian.Uint64(data[8+7*8:])
+		first := binary.LittleEndian.Uint32(data[index+4:])
+		last := binary.LittleEndian.Uint32(data[index+uint64(len(funcs)-1)*8+4:])
+		for i := range funcs { // each record is far from the one before
+			record := first
+			if i%2 == 1 {
+				record = last
+			}
+			binary.LittleEndian.PutUint32(data[index+uint64(i)*8+4:], record)
+		}
+		r := &countingReader{ReaderAt: bytes.NewReader(data)}
+		table, err := openFuncTable(r, int64(len(data)))
+		require.NoError(t, err)
+		_, err = table.lookup(funcs[7].name)
+		assert.Error(t, err)
+		assert.Less(t, r.bytes, 4*int64(len(data)))
+	})
+
+	t.Run("nothing but starts of tables", func(t *testing.T) {
+		data := bytes.Repeat(funcTableGo120, 1<<17)
+		r := &countingReader{ReaderAt: bytes.NewReader(data)}
+		_, err := findFuncTable(r, int64(len(data)))
+		assert.ErrorIs(t, err, errNoGoTLS)
+		assert.Less(t, r.reads, 100)
+	})
+
+	t.Run("one among other things", func(t *testing.T) {
+		data := append(append(bytes.Repeat([]byte("x"), 100000), funcTableGo118...), good...)
+		table, err := findFuncTable(bytes.NewReader(data), int64(len(data)))
+		require.NoError(t, err)
+		found, err := table.lookup(funcs[7].name)
+		require.NoError(t, err)
+		assert.Equal(t, goFunc{Entry: 7 * 0x40, End: 8 * 0x40}, found[funcs[7].name])
+	})
+}
+
+// Each return takes a probe, and attaching one takes the kernel a while.
+func TestReturnOffsetsRefusesTooMany(t *testing.T) {
+	_, err := returnOffsets(bytes.Repeat([]byte{0xc3}, 1000))
+	assert.ErrorContains(t, err, "returns")
+}
+
+// The packages that read these files were not written for hostile ones.
+func TestPanicOnAFileIsAnError(t *testing.T) {
+	points, err := recovering(func() (*GoTLSProbePoints, error) {
+		var nothing []byte
+		_ = nothing[4]
+		return &GoTLSProbePoints{}, nil
+	})
+	assert.Nil(t, points)
+	assert.ErrorContains(t, err, "index out of range")
+	assert.NotErrorIs(t, err, errNoGoTLS)
 }
