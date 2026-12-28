@@ -440,7 +440,7 @@ func TestWatchFilter(t *testing.T) {
 	send := func(comm, client, path string) {
 		r.handleEvent(&event.S3Event{
 			Timestamp: time.Now(), Comm: comm, ClientType: client, Method: "GET",
-			Operation: "GET_OBJECT", Bucket: "b", Path: path, IsS3Traffic: true,
+			Operation: "GET_OBJECT", Bucket: "b", Path: path, Endpoint: "s3.example.com", IsS3Traffic: true,
 		})
 	}
 	send("python3", "boto3", "/b/kept-by-comm")
@@ -462,7 +462,7 @@ func TestWatchFilter(t *testing.T) {
 	r.watch = map[string]bool{"java": true}
 	r.handleEvent(&event.S3Event{
 		Timestamp: time.Now(), Comm: "pool-1-thread-7", Process: "java", ClientType: "java",
-		Method: "GET", Operation: "GET_OBJECT", Bucket: "b", Path: "/b/kept-by-process", IsS3Traffic: true,
+		Method: "GET", Operation: "GET_OBJECT", Bucket: "b", Path: "/b/kept-by-process", Endpoint: "s3.example.com", IsS3Traffic: true,
 	})
 	assert.Contains(t, buf.String(), "kept-by-process")
 }

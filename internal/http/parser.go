@@ -4,15 +4,19 @@ package http
 import (
 	"bytes"
 	"net"
+	"net/netip"
 	"strings"
 )
 
 // Request holds the parts of an HTTP request head that s3slower uses.
 type Request struct {
 	Method string
-	Host   string
-	// Path is the request target. If the capture ends within it, it is as
-	// much as was captured, less a query parameter whose name may be cut.
+	// Host is the value of the Host header, or without one the server named in
+	// the target.
+	Host string
+	// Path is the request target without the name of a server, which requests
+	// to a proxy have in it. If the capture ends within it, it is as much as
+	// was captured, less a query parameter whose name may be cut.
 	Path string
 
 	// ContentLength is the request body size. For aws-chunked uploads it
@@ -42,7 +46,11 @@ func ParseRequest(raw []byte) Request {
 	if !ok {
 		return Request{}
 	}
-	r := Request{Method: string(method), Path: string(target), HeadersComplete: h.complete}
+	var host []byte
+	if hasScheme(target) {
+		host, target = splitScheme(target, h.startComplete)
+	}
+	r := Request{Method: string(method), Host: string(host), Path: string(target), HeadersComplete: h.complete}
 
 	var wire, decoded bodyLength
 	for rest := h.fields; len(rest) > 0; {
@@ -127,15 +135,21 @@ func ParseResponse(raw []byte) Response {
 	}
 }
 
-// IsIPAddress checks if the given string is an IP address (IPv4 or IPv6),
-// with or without a port suffix (e.g. "1.2.3.4:9000", "[::1]:9000").
-func IsIPAddress(s string) bool {
-	// Try stripping port via net.SplitHostPort (handles IPv6 brackets)
-	if host, _, err := net.SplitHostPort(s); err == nil {
-		return net.ParseIP(host) != nil
+// ParseIPAddress returns the IP address in s, which may be in brackets and
+// have a port after it ("1.2.3.4:9000", "[::1]:9000", "::1").
+func ParseIPAddress(s string) (addr netip.Addr, ok bool) {
+	host, _, err := net.SplitHostPort(s)
+	if err != nil {
+		host = strings.Trim(s, "[]")
 	}
-	// No port — try parsing directly (also strips brackets if present)
-	return net.ParseIP(strings.Trim(s, "[]")) != nil
+	addr, err = netip.ParseAddr(host)
+	return addr.Unmap(), err == nil
+}
+
+// IsIPAddress reports whether s is an IP address, with or without a port.
+func IsIPAddress(s string) bool {
+	_, ok := ParseIPAddress(s)
+	return ok
 }
 
 // IsLikelyS3Traffic checks whether the head of a raw HTTP request has AWS

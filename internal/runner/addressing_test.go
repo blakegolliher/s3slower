@@ -119,6 +119,60 @@ func TestRunReportsS3ServersBehindAWSHostnames(t *testing.T) {
 	assert.NotContains(t, logged, "elasticloadbalancing")
 }
 
+// An unsigned request to an IP address can be one for S3 storage of one's own.
+// Some addresses are no such thing on any host: every program on a machine in
+// a cloud asks for its credentials there.
+func TestRunReportsNoServicesOfTheHost(t *testing.T) {
+	var heads []string
+	for _, host := range []string{
+		"169.254.169.254", "169.254.170.2", "169.254.170.23", "[fd00:ec2::254]", "[fe80::1]", // instance and container metadata
+		"[::ffff:169.254.169.254]", "168.63.129.16", // Azure's agent
+		"127.0.0.53", "127.0.0.1:9090", "[::1]:9090", "0.0.0.0:8080", "[::]:8080",
+	} {
+		heads = append(heads, "GET /latest/meta-data/iam/security-credentials/role HTTP/1.1\r\nHost: "+host+"\r\n\r\n")
+	}
+	heads = append(heads,
+		"GET /bucket/key HTTP/1.1\r\nHost: 10.1.2.3:9000\r\n\r\n",
+		"GET /bucket/key HTTP/1.1\r\nHost: [fd12:3456::7]:9000\r\n\r\n",
+		// A client that signs its requests means S3, wherever it is.
+		"GET /bucket/key HTTP/1.1\r\nHost: 169.254.1.2\r\nx-amz-date: 20260101T000000Z\r\n\r\n",
+	)
+	lines, _ := report(t, DefaultConfig(), heads...)
+	assert.Equal(t, []reported{
+		{Operation: "GET_OBJECT", Bucket: "bucket", Endpoint: "10.1.2.3:9000", Path: "/bucket/key"},
+		{Operation: "GET_OBJECT", Bucket: "bucket", Endpoint: "[fd12:3456::7]:9000", Path: "/bucket/key"},
+		{Operation: "GET_OBJECT", Bucket: "bucket", Endpoint: "169.254.1.2", Path: "/bucket/key"},
+	}, lines)
+}
+
+// Without its Host header there is no telling which bucket a request is for:
+// for one in the hostname the first part of the key would be taken.
+func TestRunLeavesOutRequestsWithoutAHost(t *testing.T) {
+	line := "GET /" + strings.Repeat("k", 1000) + "?X-Amz-Security-Token=" + strings.Repeat("t", 1500) + " HTTP/1.1\r\n"
+	lines, _ := report(t, DefaultConfig(),
+		line+"Host: photos.s3.amazonaws.com\r\n\r\n",
+		"GET /b/k HTTP/1.1\r\nx-amz-date: 20260101T000000Z\r\n\r\n",
+	)
+	assert.Empty(t, lines)
+}
+
+// A client that goes through an HTTP proxy names the server in the target too.
+func TestRunReportsRequestsThroughAProxy(t *testing.T) {
+	const signed = "x-amz-date: 20260101T000000Z\r\n\r\n"
+	lines, _ := report(t, DefaultConfig(),
+		"GET http://photos.s3.amazonaws.com/2026/a.jpg HTTP/1.1\r\nHost: photos.s3.amazonaws.com\r\n"+signed,
+		"GET http://s3.example.com:9000/photos/a.jpg HTTP/1.1\r\nHost: s3.example.com:9000\r\n"+signed,
+		"GET http://s3.example.com:9000/photos/a.jpg HTTP/1.1\r\n"+signed,
+		"GET http://10.1.2.3?list-type=2 HTTP/1.1\r\nHost: 10.1.2.3\r\n"+signed,
+	)
+	assert.Equal(t, []reported{
+		{Operation: "GET_OBJECT", Bucket: "photos", Endpoint: "s3.amazonaws.com", Path: "/photos/2026/a.jpg"},
+		{Operation: "GET_OBJECT", Bucket: "photos", Endpoint: "s3.example.com:9000", Path: "/photos/a.jpg"},
+		{Operation: "GET_OBJECT", Bucket: "photos", Endpoint: "s3.example.com:9000", Path: "/photos/a.jpg"},
+		{Operation: "LIST_PREFIX", Endpoint: "10.1.2.3", Path: "/?list-type=2"},
+	}, lines)
+}
+
 // An endpoint of one's own carries the bucket in its hostname only if it
 // is listed; a host that is not is read as path-style, as before.
 func TestRunReportsRequestsToListedEndpoints(t *testing.T) {

@@ -103,7 +103,9 @@ func TestRequestLine(t *testing.T) {
 		raw, method, path string
 	}{
 		{"GET /b/k HTTP/1.1\r\n\r\n", "GET", "/b/k"},
-		{"GET http://s3.example.com/b/k HTTP/1.1\r\n\r\n", "GET", "http://s3.example.com/b/k"},
+		{"GET http://s3.example.com/b/k HTTP/1.1\r\n\r\n", "GET", "/b/k"},
+		{"GET https://s3.example.com HTTP/1.1\r\n\r\n", "GET", "/"},
+		{"GET httpx HTTP/1.1\r\n\r\n", "", ""},
 		{"PUT /b/a key HTTP/1.1\r\n\r\n", "PUT", "/b/a key"}, // wrong, and still a request
 
 		// Whole lines that are not a request line.
@@ -130,6 +132,25 @@ func TestRequestLine(t *testing.T) {
 		assert.Equal(t, tc.method, r.Method, "%q", tc.raw)
 		assert.Equal(t, tc.path, r.Path, "%q", tc.raw)
 	}
+}
+
+// The target of a request through a proxy has the host in front, and may have
+// a password before that.
+func TestTargetWithAHost(t *testing.T) {
+	for target, want := range map[string]Request{
+		"http://h:9000/b/k?acl":    {Host: "h:9000", Path: "/b/k?acl"},
+		"https://h?list-type=2":    {Host: "h", Path: "/?list-type=2"},
+		"http://user:pass@h/b/k@2": {Host: "h", Path: "/b/k@2"},
+		"http://[::1]:9000/b":      {Host: "[::1]:9000", Path: "/b"},
+		"http://":                  {Path: "/"},
+	} {
+		want.Method, want.HeadersComplete = "GET", true
+		assert.Equal(t, want, ParseRequest([]byte("GET "+target+" HTTP/1.1\r\n\r\n")), target)
+		want.Host = "front"
+		assert.Equal(t, want, ParseRequest([]byte("GET "+target+" HTTP/1.1\r\nHost: front\r\n\r\n")), target)
+	}
+	// Where the capture ends within the name, it is not known.
+	assert.Empty(t, ParseRequest([]byte("GET http://s3.exam")).Host)
 }
 
 // What a body contains is not the head's business.

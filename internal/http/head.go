@@ -114,7 +114,7 @@ func parseRequestLine(line []byte, complete bool) (method, target []byte, ok boo
 	} else {
 		target = withoutCutParam(target)
 	}
-	if !bytes.HasPrefix(target, []byte("/")) && !bytes.HasPrefix(target, []byte("http")) {
+	if !bytes.HasPrefix(target, []byte("/")) && !hasScheme(target) {
 		return nil, nil, false
 	}
 	// Control characters are another matter: no server takes them.
@@ -122,6 +122,30 @@ func parseRequestLine(line []byte, complete bool) (method, target []byte, ok boo
 		return nil, nil, false
 	}
 	return method, target, true
+}
+
+// hasScheme reports whether target has the server's name in it, as the target
+// of a request to an HTTP proxy does.
+func hasScheme(target []byte) bool {
+	return bytes.HasPrefix(target, []byte("http://")) || bytes.HasPrefix(target, []byte("https://"))
+}
+
+// splitScheme splits a target with a scheme into the server's name and the
+// target the server will get. The name is nil if it may have been cut.
+func splitScheme(target []byte, complete bool) (host, path []byte) {
+	_, rest, _ := bytes.Cut(target, []byte("://"))
+	i := bytes.IndexAny(rest, "/?")
+	switch {
+	case i != -1:
+		host, path = rest[:i], rest[i:]
+	case complete:
+		host = rest
+	}
+	host = host[bytes.LastIndexByte(host, '@')+1:] // a password can be before it
+	if !bytes.HasPrefix(path, []byte("/")) {
+		path = append([]byte("/"), path...)
+	}
+	return host, path
 }
 
 // withoutCutParam removes the last query parameter of a target that was cut
