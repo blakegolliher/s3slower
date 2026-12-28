@@ -5,7 +5,7 @@
 ### Added
 
 - **The metrics can be served on several addresses.** `prom_exporter_host` in the config file takes a list as well as one address (`["127.0.0.1", "10.0.0.5"]`), and `--host` takes addresses separated by commas. All use `prom_exporter_port`. One address, as before, needs no change. See "Where the metrics are served" in the README.
-- **`--output none`** prints no requests, for the log and the metrics alone. The packaged service prints them to the journal, where they are a second time what is in the request log.
+- **`--output none`** prints no requests, for the log and the metrics alone.
 - **A setting in the config file that S3Slower does not know is named in a warning**, with its line. A misspelled one had no effect, and nothing said so.
 
 ### Changed
@@ -20,6 +20,7 @@
   Nothing changes for the packaged service, which is started with `--prometheus` and whose config file has the section, nor for `prom_exporter_port: 0`, which keeps the endpoint off unless there is `--prometheus`.
 - **S3Slower does not start if it cannot serve the metrics it was asked for.** When the port was taken (9000 is also MinIO's default) it printed one line and went on tracing with no metrics endpoint, which looks the same from outside as a host with no S3 traffic. It now stops at start, before any probe is attached, with the address and the settings to change. Under the packaged unit systemd tries again every 10 seconds, and leaves the service stopped after five starts.
 
+- **The service no longer prints each request to the journal.** They were there a second time: the request log in `/var/log/s3slower/` has them, and only root can read it. The journal keeps what S3Slower says about itself. The settings under `screen:` in the config file do nothing for the service now. *If you read requests with `journalctl -u s3slower`, or collect them from the journal, read the request log, or take `--output none` out of the service's command; see "Request log" in the README.*
 - **Linux 5.6 or later is required.** The README said 4.4, but S3Slower has needed 5.5 for a while and does not load on less.
 - Some of what S3Slower prints to the journal reads differently. If something looks for the texts: `Starting Prometheus server on` is now `Prometheus metrics on`, `failed to create logger` is `no request log will be written`, and `failed to create config watcher` is `not used until it has been corrected`, with the file.
 - Every system call on the host takes about 4 ns longer while S3Slower runs, and a `close` 30 ns, for responses to be seen however many threads wait for them and for a closed connection to be forgotten. See "What it costs" in the README.

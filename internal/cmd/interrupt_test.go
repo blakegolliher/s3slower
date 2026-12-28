@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"regexp"
 	"strconv"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -112,6 +113,23 @@ func TestEndsWhenInterrupted(t *testing.T) {
 			}
 		})
 	}
+}
+
+// The service's requests are in its log. In the journal they would be a second
+// time, for whoever may read that.
+func TestServicePrintsNoRequests(t *testing.T) {
+	unit, err := os.ReadFile("../../systemd/s3slower.service")
+	require.NoError(t, err)
+	start := regexp.MustCompile(`(?m)^ExecStart=/usr/bin/s3slower (.*) --config /etc/s3slower/s3slower\.yaml$`).FindSubmatch(unit)
+	require.NotNil(t, start)
+	shipped, err := os.ReadFile("../../s3slower.yaml")
+	require.NoError(t, err)
+
+	cfg, err := execute(t, string(shipped), strings.Fields(string(start[1]))...)
+	require.NoError(t, err)
+	assert.False(t, cfg.EnableTerminal, "prints requests")
+	assert.True(t, cfg.EnableLogging, "writes the request log")
+	assert.True(t, cfg.EnablePrometheus, "serves the metrics")
 }
 
 // Were systemd to wait for less, it would kill what is ending in order.

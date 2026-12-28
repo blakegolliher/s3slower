@@ -8,6 +8,8 @@
 #
 # Logs:
 #   sudo journalctl -u s3slower -f
+# The requests are not in there, but in the request log: see samples_path in
+# /etc/s3slower/s3slower.yaml.
 
 [Unit]
 Description=S3Slower - eBPF-based S3 Client Latency Tracer
@@ -25,8 +27,9 @@ Type=simple
 User=root
 Group=root
 
-# Main binary with Prometheus exporter enabled
-ExecStart=/usr/bin/s3slower run --prometheus --config /etc/s3slower/s3slower.yaml
+# Main binary with Prometheus exporter enabled. The requests go to the request
+# log; without --output none they would be in the journal as well.
+ExecStart=/usr/bin/s3slower run --prometheus --output none --config /etc/s3slower/s3slower.yaml
 
 # Restart policy
 Restart=always

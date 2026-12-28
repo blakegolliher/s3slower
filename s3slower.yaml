@@ -74,7 +74,7 @@ file:
 
 # Screen driver
 # Each request is also a line on standard output, unless s3slower is started
-# with --output none. For the service that is the journal.
+# with --output none, as the service is: these settings do nothing for it.
 screen:
   table_format: true    # Display statistics in a tabular format
   max_url_length: 50    # Truncate URLs longer than this in table output

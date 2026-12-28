@@ -28,7 +28,8 @@ The packages are not signed. `dnf` installs a file it is given all the same and 
 
 ```bash
 sudo systemctl status s3slower
-sudo journalctl -u s3slower -f
+sudo journalctl -u s3slower                      # what it does, and any trouble it has
+sudo sh -c 'tail -f /var/log/s3slower/*.log'     # the requests
 ```
 
 **3. Scrape the metrics endpoint.**
@@ -114,7 +115,15 @@ If an address or the port cannot be had, s3slower says which and does not start;
 
 Besides the metrics, S3Slower writes one line per request to `/var/log/s3slower/` (`--no-log` turns it off). Each log has the time it was begun in its name, `s3slower_<date>_<time>.log`. `file.samples_path` gives the directory and what the names begin with: with `/data/requests.log`, or `/data/requests`, they are `/data/requests_<date>_<time>.log`.
 
-The log names the buckets and keys of every user's requests on the host, so its files are created for root and root's group only (mode 0640), and so is the directory when S3Slower or the package creates it (0750). Under systemd the same requests are in the journal too, as what S3Slower prints; add `--output none` to `ExecStart` if they should not be.
+The log names the buckets and keys of every user's requests on the host, so its files are created for root and root's group only (mode 0640), and so is the directory when S3Slower or the package creates it (0750). The service does not print the requests, so they are not in the journal. To have them there too, take `--output none` out of its command with `sudo systemctl edit s3slower`, and restart it:
+
+```ini
+[Service]
+ExecStart=
+ExecStart=/usr/bin/s3slower run --prometheus --config /etc/s3slower/s3slower.yaml
+```
+
+After `make install` the program is `/usr/local/bin/s3slower`.
 
 Of a request's query string, the log and every other output keep only S3's own parameters: the listed prefix, the part number, the upload and version IDs and the like. Everything else is dropped, which includes all that a presigned URL adds: its signature, access key ID and session token.
 
