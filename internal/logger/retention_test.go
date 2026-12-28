@@ -455,8 +455,10 @@ func TestLogThatCannotBeOpenedCountsAsInUse(t *testing.T) {
 	dir := t.TempDir()
 	link := filepath.Join(dir, "link")
 	require.NoError(t, os.Symlink(dir, link))
-	assert.True(t, inUse(link), "O_NOFOLLOW refuses it")
-	assert.False(t, inUse(filepath.Join(dir, "gone")))
+	busy, _ := inUse(link)
+	assert.True(t, busy, "O_NOFOLLOW refuses it")
+	busy, _ = inUse(filepath.Join(dir, "gone"))
+	assert.False(t, busy)
 }
 
 // The file of a name can be replaced between being opened and being claimed.
@@ -505,4 +507,70 @@ func TestShortWriteDoesNotJoinLines(t *testing.T) {
 	assert.Len(t, lines[1], 10)
 	assert.True(t, strings.HasSuffix(lines[2], "| /kept"))
 	assert.Equal(t, int64(len(data)), l.currentSize)
+}
+
+// An instance that has seen no request yet has a log that looks like one a
+// killed run left. It is not to lose it to another that sees one.
+func TestIdleInstanceKeepsItsLog(t *testing.T) {
+	for name, tc := range map[string]struct {
+		locks   bool
+		ownOnly bool
+	}{
+		"beside_a_service":   {true, false},
+		"beside_an_attach":   {true, true},
+		"where_no_locks_are": {false, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if !tc.locks {
+				flock = func(int, int) error { return syscall.ENOLCK }
+				defer func() { flock = syscall.Flock }()
+			}
+			dir := t.TempDir()
+			left := writeBackups(t, dir, 5)
+			idle, err := NewRotatingLogger(Config{Dir: dir, MaxBackups: 5})
+			require.NoError(t, err)
+			defer idle.Close()
+			require.NoError(t, idle.WriteHeader())
+			path := filepath.Join(dir, "s3slower_2026-02-01_00-00-00.log")
+			require.NoError(t, os.Rename(idle.currentFile.Name(), path)) // started then
+			started := time.Now().Add(-time.Hour)
+			require.NoError(t, os.Chtimes(path, started, started))
+
+			busy, err := NewRotatingLogger(Config{Dir: dir, MaxBackups: 3, OwnBackupsOnly: tc.ownOnly})
+			require.NoError(t, err)
+			defer busy.Close()
+			require.NoError(t, busy.WriteHeader())
+			require.NoError(t, busy.WriteEvent(event.NewS3Event()))
+			assert.FileExists(t, path)
+			if tc.locks {
+				assert.Equal(t, 5, left(), "each looks after its own")
+			} else {
+				assert.Equal(t, 3, left(), "max_backups holds without locks, too")
+			}
+		})
+	}
+}
+
+// A run that is killed and started again within a second goes on with the same
+// log. That has one heading all the same, and is no backup without a request.
+func TestHeadingIsWrittenOnce(t *testing.T) {
+	l, _ := newTestLogger(t, t.TempDir(), "s3slower", 5)
+	path := l.currentFile.Name()
+	require.NoError(t, os.WriteFile(path, []byte(heading), 0o640))
+	l.currentSize = int64(len(heading)) // as openNewFile finds it
+	require.NoError(t, l.WriteHeader())
+	data, err := os.ReadFile(path)
+	require.NoError(t, err)
+	assert.Equal(t, heading, string(data))
+	require.NoError(t, l.Close())
+	assert.NoFileExists(t, path)
+}
+
+// A log of the heading's size is not removed for that.
+func TestCloseKeepsALogOfTheHeadingsSize(t *testing.T) {
+	l, _ := newTestLogger(t, t.TempDir(), "s3slower", 5)
+	path := l.currentFile.Name()
+	require.NoError(t, l.write(strings.Repeat("r", len(heading)-1)+"\n"))
+	require.NoError(t, l.Close())
+	assert.FileExists(t, path)
 }

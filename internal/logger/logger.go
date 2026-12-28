@@ -266,13 +266,17 @@ var heading = fmt.Sprintf(logLineFormat,
 	"KEY",
 ) + strings.Repeat("-", 170) + "\n"
 
-// WriteHeader writes a header line to the log.
+// WriteHeader writes a header line to the log. One that was begun by a run in
+// the same second, which was killed, has it already.
 func (l *RotatingLogger) WriteHeader() error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
 	if l.currentFile == nil {
 		return os.ErrClosed
+	}
+	if l.currentSize > 0 {
+		return nil
 	}
 	return l.write(heading)
 }

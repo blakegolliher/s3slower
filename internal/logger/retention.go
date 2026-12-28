@@ -136,11 +136,13 @@ func (l *RotatingLogger) pruneBackups() {
 
 	// A file that some instance is writing is not a backup.
 	ownOnly := l.ownOnly
+	uncertain := make(map[string]bool)
 	backups := slices.DeleteFunc(files, func(f logFile) bool {
 		if f.path == l.currentFile.Name() {
 			return true
 		}
-		busy := inUse(f.path)
+		busy, certain := inUse(f.path)
+		uncertain[f.path] = !certain
 		ownOnly = ownOnly || busy
 		return busy
 	})
@@ -150,12 +152,13 @@ func (l *RotatingLogger) pruneBackups() {
 
 	// A log without a request in it is left by a run that saw none and was
 	// killed. It is no backup, and must not take the place of one. A new one
-	// may be an instance's that is about to claim it.
+	// may be an instance's that is about to claim it, and any may be that of
+	// an instance still waiting for its first request if locks cannot tell.
 	backups = slices.DeleteFunc(backups, func(f logFile) bool {
 		if !hasNoRequest(f.path, f.info.Size()) {
 			return false
 		}
-		if l.now().Sub(f.info.ModTime()) > unusedLogAge {
+		if !uncertain[f.path] && l.now().Sub(f.info.ModTime()) > unusedLogAge {
 			problems = append(problems, l.remove(f.path))
 		}
 		return true
