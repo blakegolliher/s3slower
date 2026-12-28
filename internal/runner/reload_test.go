@@ -3,6 +3,7 @@ package runner
 import (
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -355,13 +356,21 @@ func TestReloadNamesSettingsThatNeedARestart(t *testing.T) {
 		"metrics":        func(c *config.AppConfig) { c.Metrics.Labels = []string{"bucket"} },
 		"s3_endpoints":   func(c *config.AppConfig) { c.S3Endpoints = []string{"s3.example.com"} },
 	} {
-		r := &Runner{lastAppCfg: &config.AppConfig{}}
+		r := &Runner{lastAppCfg: &config.AppConfig{}, terminal: terminal.NewWriter(io.Discard, terminal.OutputModeTable, 50)}
 		edited := config.AppConfig{}
 		change(&edited)
 		stderr := captureStderr(t, func() { r.handleAppConfigChange(&edited) })
 		assert.Equal(t, "warning: "+section+" settings changed in config file; restart s3slower to apply\n", stderr)
 		assert.Empty(t, captureStderr(t, func() { r.handleAppConfigChange(&edited) }), "the same file again")
 	}
+}
+
+// With --output none, as the service has it, a restart would not help.
+func TestReloadOfScreenWithoutOutput(t *testing.T) {
+	r := &Runner{lastAppCfg: &config.AppConfig{}}
+	edited := config.AppConfig{Screen: config.ScreenConfig{MaxURLLength: 80}}
+	stderr := captureStderr(t, func() { r.handleAppConfigChange(&edited) })
+	assert.Equal(t, "warning: screen settings changed in config file; they do nothing with --output none\n", stderr)
 }
 
 // A setting that there is none of is named at the start, and when an edit

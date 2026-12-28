@@ -48,7 +48,7 @@ sudo build/s3slower run --prometheus
 The terminal shows one line per request; Prometheus metrics are served on
 `:9000`. If s3slower is installed as a service, it is already exporting
 metrics; run a second instance with `--no-log -p 9001` for the terminal view,
-or use `journalctl -u s3slower -f`.
+or read the service's log with `sudo sh -c 'tail -f /var/log/s3slower/*.log'`.
 
 ## 2. Start Prometheus and Grafana
 

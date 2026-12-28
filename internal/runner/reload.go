@@ -63,7 +63,11 @@ func (r *Runner) handleAppConfigChange(cfg *config.AppConfig) {
 			warnStatic("file")
 		}
 		if prev.Screen != cfg.Screen {
-			warnStatic("screen")
+			if r.terminal == nil {
+				fmt.Fprintln(os.Stderr, "warning: screen settings changed in config file; they do nothing with --output none")
+			} else {
+				warnStatic("screen")
+			}
 		}
 		if prev.PerfBufferKB != cfg.PerfBufferKB {
 			warnStatic("perf_buffer_kb")
