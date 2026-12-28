@@ -42,7 +42,7 @@ LOGDIR ?= /var/log/s3slower
 BUILD_DIR := build
 DIST_DIR := dist
 
-.PHONY: all build test test-race test-cover test-clients test-install test-privileged \
+.PHONY: all build test test-race test-cover test-clients test-validator test-install test-privileged \
         test-validate test-stress lint fmt fmt-check vet tidy deps \
         rpm deb packages install uninstall clean generate version dev ci help \
         monitoring-up monitoring-down monitoring-logs dashboard demo-boto3 demo-awscli
@@ -68,6 +68,10 @@ test-race:
 # Test the Go client of the runtime tests, which is a module of its own
 test-clients:
 	cd validation_test/runtimes/clients/go && go vet . && go test -race .
+
+# Test what make test-validate checks the metrics with
+test-validator:
+	python3 validation_test/test_validate_prometheus.py
 
 # Install to a temporary directory, twice, and uninstall again
 test-install: build
@@ -235,7 +239,7 @@ version:
 dev: deps fmt lint test build
 
 # CI pipeline. It changes no file that is checked in.
-ci: deps fmt-check vet lint test-race test-cover test-clients build test-install
+ci: deps fmt-check vet lint test-race test-cover test-clients test-validator build test-install
 
 # Help
 help:
@@ -252,6 +256,7 @@ help:
 	@echo "  test-race     Run tests with race detection"
 	@echo "  test-cover    Run tests with coverage report"
 	@echo "  test-clients  Test the Go client of the runtime tests"
+	@echo "  test-validator Test the check of the metrics in test-validate"
 	@echo "  test-install  Test make install in a temporary directory"
 	@echo "  test-privileged Test the BPF programs on this kernel (requires root)"
 	@echo "  test-validate Run E2E validation (requires root + S3)"
