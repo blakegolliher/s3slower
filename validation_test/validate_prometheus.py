@@ -125,25 +125,33 @@ def main():
     print("\n--- Check 1: Capture vs Prometheus request counts ---",
           file=sys.stderr)
 
-    # Group captures by (operation, bucket) - only for workload PIDs
+    # The metrics always tell clients and operations apart, and buckets only
+    # if metrics.labels in the config file asks for it.
+    by_bucket = any("bucket" in labels for labels, _
+                    in prom_metrics.get("s3slower_requests_total", []))
+    print(f"  (by client and operation{', and by bucket' if by_bucket else ''})",
+          file=sys.stderr)
+
+    # Group captures the same way - only for workload PIDs
     capture_counts = defaultdict(int)
     for cap in capture_entries:
         pid = cap.get("pid")
         if pid not in workload_pids:
             continue
-        key = (cap.get("operation", ""), cap.get("bucket", ""))
+        key = (cap.get("operation", ""), cap.get("client_type", ""),
+               cap.get("bucket", "") if by_bucket else "")
         capture_counts[key] += 1
 
-    # Group prometheus requests_total by (s3_operation, bucket)
-    prom_counts = {}
+    # Any other label (endpoint, say) splits a group into several series
+    prom_counts = defaultdict(float)
     for labels, value in prom_metrics.get("s3slower_requests_total", []):
-        key = (labels.get("s3_operation", ""),
+        key = (labels.get("s3_operation", ""), labels.get("comm", ""),
                labels.get("bucket", ""))
-        prom_counts[key] = value
+        prom_counts[key] += value
 
     count_checks = []
     for key in sorted(set(capture_counts) | set(prom_counts)):
-        op, bucket = key
+        op, client, bucket = key
 
         cap_count = capture_counts.get(key, 0)
         pm_count = prom_counts.get(key, 0)
@@ -154,6 +162,7 @@ def main():
 
         count_checks.append({
             "operation": op,
+            "client": client,
             "bucket": bucket,
             "capture_count": cap_count,
             "prometheus_count": pm_count,
@@ -161,7 +170,8 @@ def main():
         })
 
         status = "OK" if matched else "MISMATCH"
-        print(f"  {status}: {op} bucket={bucket}: "
+        where = f" bucket={bucket}" if by_bucket else ""
+        print(f"  {status}: {op} client={client}{where}: "
               f"capture={cap_count} prom={pm_count}", file=sys.stderr)
 
     # ---------------------------------------------------------------
@@ -215,7 +225,7 @@ def main():
             value
             for labels, value
             in prom_metrics.get("s3slower_request_bytes_total", [])
-            if labels.get("bucket", "") in put_buckets
+            if (not by_bucket or labels.get("bucket", "") in put_buckets)
             and labels.get("s3_operation") in ("PUT_OBJECT", "MPU_PART")
         )
         has_bytes = total_req_bytes > 0
@@ -241,7 +251,7 @@ def main():
             value
             for labels, value
             in prom_metrics.get("s3slower_response_bytes_total", [])
-            if labels.get("bucket", "") in get_buckets
+            if (not by_bucket or labels.get("bucket", "") in get_buckets)
             and labels.get("s3_operation") in ("GET_OBJECT", "GET_OBJECT_RANGE")
         )
         has_bytes = total_resp_bytes > 0
