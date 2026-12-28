@@ -474,18 +474,18 @@ func TestParseRawEvent(t *testing.T) {
 // struct event_t so a change to either side fails here, not in production.
 func TestRawEventMatchesBPFLayout(t *testing.T) {
 	var r RawEvent
-	b := bpfReqInfoT{}.Event
-	assert.Equal(t, unsafe.Sizeof(b), unsafe.Sizeof(r))
-	assert.Equal(t, unsafe.Offsetof(b.Comm), unsafe.Offsetof(r.Comm))
-	assert.Equal(t, unsafe.Offsetof(b.ReqSize), unsafe.Offsetof(r.ReqSize))
-	assert.Equal(t, unsafe.Offsetof(b.ClientType), unsafe.Offsetof(r.ClientType))
-	assert.Equal(t, unsafe.Offsetof(b.EarlyLen), unsafe.Offsetof(r.EarlyLen))
-	assert.Equal(t, unsafe.Offsetof(b.Data), unsafe.Offsetof(r.Data))
-	assert.Equal(t, unsafe.Offsetof(b.RespData), unsafe.Offsetof(r.RespData))
-	assert.Equal(t, unsafe.Offsetof(b.EarlyResp), unsafe.Offsetof(r.EarlyResp))
-	assert.Equal(t, len(b.Data), len(r.Data))
-	assert.Equal(t, len(b.RespData), len(r.RespData))
-	assert.Equal(t, len(b.EarlyResp), len(r.EarlyResp))
+	var req bpfReqInfoT
+	assert.Equal(t, unsafe.Sizeof(req.Event), unsafe.Sizeof(r))
+	assert.Equal(t, unsafe.Offsetof(req.Event.Comm), unsafe.Offsetof(r.Comm))
+	assert.Equal(t, unsafe.Offsetof(req.Event.ReqSize), unsafe.Offsetof(r.ReqSize))
+	assert.Equal(t, unsafe.Offsetof(req.Event.ClientType), unsafe.Offsetof(r.ClientType))
+	assert.Equal(t, unsafe.Offsetof(req.Event.EarlyLen), unsafe.Offsetof(r.EarlyLen))
+	assert.Equal(t, unsafe.Offsetof(req.Event.Data), unsafe.Offsetof(r.Data))
+	assert.Equal(t, unsafe.Offsetof(req.Event.RespData), unsafe.Offsetof(r.RespData))
+	assert.Equal(t, unsafe.Offsetof(req.Event.EarlyResp), unsafe.Offsetof(r.EarlyResp))
+	assert.Equal(t, len(req.Event.Data), len(r.Data))
+	assert.Equal(t, len(req.Event.RespData), len(r.RespData))
+	assert.Equal(t, len(req.Event.EarlyResp), len(r.EarlyResp))
 }
 
 func TestPerfBufferBytes(t *testing.T) {
