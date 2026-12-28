@@ -13,8 +13,10 @@
 //	OP PID TID CONN [HEX[,HEX...]]  a call on a connection with these bytes
 //
 // CONN is a file descriptor, or the address of a connection. For a call that
-// receives, HEX is what it returns, or -N for a failure. go_read_enter and
-// go_read_return, with a goroutine for TID, are the two halves of go_read.
+// receives, HEX is what it returns, or -N for a failure. enter_OP and leave_OP
+// are the two halves of a call that receives, so that one can be left out or
+// come after something else; so are go_read_enter and go_read_return, with a
+// goroutine for TID.
 // Every line is answered with "event HEX" for each event and "ok".
 #include "s3slower.c"
 
@@ -154,15 +156,26 @@ static int parse_hex(const char *s, struct bytes *out, int max) {
 
 typedef int (*program)(struct pt_regs *);
 
-static int read_exit(struct pt_regs *regs) {
-    struct sys_exit_t ctx = {.ret = regs->ax};
-    return tracepoint_read_exit(&ctx);
-}
+// What comes before the result is not the same on all kernels.
+#define SYSTEM_CALL_RETURN(name)                                      \
+    static int name##_exit(struct pt_regs *regs) {                    \
+        struct sys_exit_t ctx = {._before = {-1, -1}, .ret = regs->ax}; \
+        return tracepoint_exit_##name(&ctx);                          \
+    }
+SYSTEM_CALL_RETURN(read)
+SYSTEM_CALL_RETURN(readv)
+SYSTEM_CALL_RETURN(recvfrom)
+SYSTEM_CALL_RETURN(recvmsg)
 
 // The function returns an int, and leaves the rest of the register as it was.
 static int recvfrom_exit_32(struct pt_regs *regs) {
     struct pt_regs ctx = {.ax = (__u32)regs->ax};
-    return kretprobe_read_exit(&ctx);
+    return kretprobe_sys_recvfrom(&ctx);
+}
+
+static int close_enter(struct pt_regs *regs) {
+    struct sys_enter_t ctx = {.args = {regs->di}};
+    return tracepoint_close(&ctx);
 }
 
 // Calls that take a buffer or a vector as the kernel, or a library, does.
@@ -176,10 +189,11 @@ static const struct call {
     {"writev", kprobe_sys_writev, NULL, VECTOR},
     {"sendmsg", kprobe_sys_sendmsg, NULL, MESSAGE},
     {"read", kprobe_sys_read, read_exit},
-    {"recvfrom", kprobe_sys_recvfrom, read_exit},
-    {"readv", kprobe_sys_readv, read_exit, VECTOR},
-    {"recvmsg", kprobe_sys_recvmsg, read_exit, MESSAGE},
+    {"recvfrom", kprobe_sys_recvfrom, recvfrom_exit},
+    {"readv", kprobe_sys_readv, readv_exit, VECTOR},
+    {"recvmsg", kprobe_sys_recvmsg, recvmsg_exit, MESSAGE},
     {"recvfrom_32", kprobe_sys_recvfrom, recvfrom_exit_32},
+    {"sendto_32", kprobe_sys_sendto, recvfrom_exit_32},  // both are socketcall
     {"ssl_write", uprobe_ssl_write},
     {"ssl_read", uprobe_ssl_read, uretprobe_ssl_read},
     {"ssl_read_ex", uprobe_ssl_read_ex, uretprobe_ssl_read_ex, SIZE_POINTER},
@@ -188,8 +202,40 @@ static const struct call {
     {"pr_write", uprobe_pr_write},
     {"pr_read", uprobe_pr_read, uretprobe_pr_read},
     {"connect", kprobe_sys_connect},
+    {"close", close_enter},
     {"tls_free", uprobe_tls_free},
 };
+
+static const struct call *find_call(const char *name) {
+    for (unsigned long i = 0; i < sizeof(calls) / sizeof(calls[0]); i++)
+        if (!strcmp(name, calls[i].name))
+            return &calls[i];
+    return NULL;
+}
+
+// Half a call that receives into a buffer, or a vector of one. The buffer
+// outlives the command that starts the call.
+static void run_half(const struct call *c, int enter, unsigned long conn, const char *arg) {
+    static char buffer[1 << 16];
+    static struct user_iovec_t vec;
+    struct pt_regs ctx = {0};
+    allow(buffer, sizeof(buffer));
+    if (enter) {
+        vec.base = (__u64)(unsigned long)buffer;
+        vec.len = sizeof(buffer);
+        allow(&vec, sizeof(vec));
+        ctx.di = conn;
+        ctx.si = c->form == VECTOR ? (unsigned long)&vec : (unsigned long)buffer;
+        ctx.dx = c->form == VECTOR ? 1 : sizeof(buffer);
+        c->enter(&ctx);
+        return;
+    }
+    struct bytes data;
+    parse_hex(arg, &data, 1);
+    memcpy(buffer, data.start, data.size);
+    ctx.ax = data.size;
+    c->leave(&ctx);
+}
 
 static void run_call(const struct call *c, unsigned long conn, const char *arg) {
     enum { MAX = 16 };
@@ -283,16 +329,15 @@ int main(void) {
             allow(go_buffer, data.size);
             struct pt_regs ctx = {.ax = arg[0] == '-' ? 0 : data.size, .r14 = tid};
             uretprobe_go_tls_read(&ctx);
+        } else if (find_call(op)) {
+            run_call(find_call(op), conn, arg);
+        } else if (!strncmp(op, "enter_", 6) && find_call(op + 6)) {
+            run_half(find_call(op + 6), 1, conn, arg);
+        } else if (!strncmp(op, "leave_", 6) && find_call(op + 6)) {
+            run_half(find_call(op + 6), 0, conn, arg);
         } else {
-            const struct call *c = NULL;
-            for (unsigned long i = 0; i < sizeof(calls) / sizeof(calls[0]); i++)
-                if (!strcmp(op, calls[i].name))
-                    c = &calls[i];
-            if (!c) {
-                printf("unknown command %s\n", op);
-                return 1;
-            }
-            run_call(c, conn, arg);
+            printf("unknown command %s\n", op);
+            return 1;
         }
         printf("ok\n");
         fflush(stdout);

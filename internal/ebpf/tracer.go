@@ -187,20 +187,14 @@ func (t *BPFTracer) AttachKprobes() error {
 		if err != nil {
 			return nil, err
 		}
-		if p.exitOf != "" {
-			return link.Tracepoint("syscalls", "sys_exit_"+p.exitOf, prog, nil)
+		if p.syscall != "" {
+			return link.Tracepoint("syscalls", p.syscall, prog, nil)
 		}
 		attach := link.Kprobe
 		if p.ret {
 			attach = link.Kretprobe
 		}
-		var l link.Link
-		for _, symbol := range p.symbols {
-			if l, err = attach(symbol, prog, nil); err == nil {
-				return l, nil
-			}
-		}
-		return nil, err
+		return attach(p.symbol, prog, nil)
 	})
 }
 
@@ -250,7 +244,7 @@ func (t *BPFTracer) AttachUprobes(libraryPath string, mode ProbeMode) error {
 		if p.ret {
 			attach = ex.Uretprobe
 		}
-		return attach(p.symbols[0], prog, nil)
+		return attach(p.symbol, prog, nil)
 	})
 }
 

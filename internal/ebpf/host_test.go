@@ -622,3 +622,60 @@ func TestConnectionIdentity(t *testing.T) {
 		assert.Equal(t, uint64(10_000-100*(i+1)), events[0].LatencyUs)
 	}
 }
+
+// The return of a call is not always seen: preadv2 can come by where readv
+// begins and returns elsewhere, and so does the readv of a 32-bit program. What
+// it was to receive is then not what the next call on the thread has brought.
+func TestReadWithoutItsReturn(t *testing.T) {
+	for name, next := range map[string]string{
+		"a_read_of_standard_input":      "read %d 1 0 %s",
+		"a_vector_of_standard_input":    "readv %d 1 0 %s",
+		"a_read_of_a_file":              "read %d 1 9 %s",
+		"a_message_on_another_socket":   "recvmsg %d 1 9 %s",
+		"the_next_send_of_32_bits":      "sendto_32 %d 1 9 %s",
+		"a_return_without_its_entrance": "leave_recvfrom %d 1 0 %s",
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newHost(t)
+			h.at(1000)
+			h.do("write %d 1 5 %s", testPID, toHex([]string{getHead}))
+			h.do("enter_readv %d 1 5", testPID)
+			assert.Empty(t, h.do(next, testPID, toHex([]string{final})), "what fd 5 was not sent")
+			h.at(3000)
+			events := h.do("read %d 1 5 %s", testPID, toHex([]string{final}))
+			assert.Equal(t, []summary{{"GET_OBJECT", 200, 2 * time.Millisecond, 7}}, summaries(events))
+			assert.Empty(t, h.pending())
+		})
+	}
+}
+
+// A plain read inside a TLS read leaves that alone.
+func TestReadInsideATLSRead(t *testing.T) {
+	const handle, fd = 0x7f0000001000, 9
+	ciphertext := toHex([]string{"\x17\x03\x03\x00\x60" + strings.Repeat(".", 96)})
+	h := newHost(t)
+	h.at(1000)
+	h.do("ssl_write %d 1 %d %s", testPID, handle, toHex([]string{getHead}))
+	h.do("enter_ssl_read %d 1 %d", testPID, handle)
+	for _, fd := range []int{fd, 0} {
+		assert.Empty(t, h.do("read %d 1 %d %s", testPID, fd, ciphertext))
+		assert.Empty(t, h.do("read %d 1 %d -11", testPID, fd))
+	}
+	h.at(3000)
+	events := h.do("leave_ssl_read %d 1 %d %s", testPID, handle, toHex([]string{final}))
+	assert.Equal(t, []summary{{"GET_OBJECT", 200, 2 * time.Millisecond, 7}}, summaries(events))
+	assert.Empty(t, h.pending())
+}
+
+// A client that gives up on a request closes the connection. What is opened
+// next gets its number.
+func TestRequestOnAClosedConnection(t *testing.T) {
+	h := newHost(t)
+	h.do("write %d 1 5 %s", testPID, toHex([]string{getHead}))
+	h.do("close %d 1 6", testPID)
+	assert.Equal(t, "pending 1", h.pending(), "another file was closed")
+	h.do("close %d 1 5", testPID)
+	assert.Empty(t, h.pending())
+	h.at(60_000_000)
+	assert.Empty(t, h.do("read %d 1 5 %s", testPID, toHex([]string{strings.Repeat("the contents of a file. ", 40)})))
+}

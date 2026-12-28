@@ -42,7 +42,7 @@ LOGDIR ?= /var/log/s3slower
 BUILD_DIR := build
 DIST_DIR := dist
 
-.PHONY: all build test test-race test-cover test-clients test-validator test-install test-privileged \
+.PHONY: all build test test-race test-cover test-clients test-validator test-install test-privileged test-kernels \
         test-validate test-stress lint fmt fmt-check vet tidy deps \
         rpm deb packages install uninstall clean generate version dev ci help \
         monitoring-up monitoring-down monitoring-logs dashboard demo-boto3 demo-awscli
@@ -82,6 +82,11 @@ test-install: build
 # clients: the output lists what ran and what was skipped.
 test-privileged:
 	go test -count=1 -exec sudo -run 'TestKernelAcceptsPrograms|TestLive' -v ./internal/ebpf ./cmd/s3slower
+
+# The same on other kernels, in virtual machines. Requires Docker and /dev/kvm;
+# the script says which kernels, and how to choose others.
+test-kernels:
+	validation_test/kernels/run.sh
 
 # Run E2E validation tests (requires root, S3 endpoint, AWS credentials)
 test-validate: build
@@ -259,6 +264,7 @@ help:
 	@echo "  test-validator Test the check of the metrics in test-validate"
 	@echo "  test-install  Test make install in a temporary directory"
 	@echo "  test-privileged Test the BPF programs on this kernel (requires root)"
+	@echo "  test-kernels  Test them on other kernels, in virtual machines (requires Docker, KVM)"
 	@echo "  test-validate Run E2E validation (requires root + S3)"
 	@echo "  test-stress   Run long-running stress test (requires root + S3)"
 	@echo ""

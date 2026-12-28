@@ -9,6 +9,7 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/cilium/ebpf/asm"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -473,7 +474,7 @@ func TestParseRawEvent(t *testing.T) {
 // struct event_t so a change to either side fails here, not in production.
 func TestRawEventMatchesBPFLayout(t *testing.T) {
 	var r RawEvent
-	var b bpfEventT
+	b := bpfReqInfoT{}.Event
 	assert.Equal(t, unsafe.Sizeof(b), unsafe.Sizeof(r))
 	assert.Equal(t, unsafe.Offsetof(b.Comm), unsafe.Offsetof(r.Comm))
 	assert.Equal(t, unsafe.Offsetof(b.ReqSize), unsafe.Offsetof(r.ReqSize))
@@ -536,17 +537,18 @@ func TestSyscallProbesAvoidSyscallWrappers(t *testing.T) {
 	}
 	for _, p := range probes {
 		attached[p.program] = true
-		assert.NotEqual(t, p.exitOf == "", len(p.symbols) == 0, "%s has one place to be", p)
-		for _, symbol := range p.symbols {
-			assert.NotContains(t, symbol, "__x64_", "%s must not attach to a syscall wrapper", p.program)
-			if !p.ret {
-				assert.NotContains(t, symbol, "__ia32_", "%s must not attach to a syscall wrapper", p.program)
-			}
+		assert.NotEqual(t, p.syscall == "", p.symbol == "", "%s has one place to be", p)
+		assert.NotContains(t, p.symbol, "__x64_", "%s must not attach to a syscall wrapper", p.program)
+		assert.False(t, strings.HasPrefix(p.symbol, "sys_"), "%s: the ebpf package would try __x64_%s", p.program, p.symbol)
+		if !p.ret {
+			assert.NotContains(t, p.symbol, "__ia32_", "%s must not attach to a syscall wrapper", p.program)
 		}
 		prog, ok := spec.Programs[p.program]
 		require.True(t, ok, "%s is not in the BPF object", p.program)
 		assert.Equal(t, p.ret, strings.HasPrefix(prog.SectionName, "kretprobe/"), p.program)
-		assert.Equal(t, p.exitOf != "", strings.HasPrefix(prog.SectionName, "tracepoint/syscalls/"), p.program)
+		if p.syscall != "" {
+			assert.Equal(t, "tracepoint/syscalls/"+p.syscall, prog.SectionName, "%s knows which call it is for", p.program)
+		}
 	}
 	for name, prog := range spec.Programs {
 		kind, _, _ := strings.Cut(prog.SectionName, "/sys")
@@ -556,4 +558,55 @@ func TestSyscallProbesAvoidSyscallWrappers(t *testing.T) {
 	}
 	assert.Equal(t, "kprobe_sys_write", probes[0].program)
 	assert.False(t, syscallProbes[0].optional, "the write probe is the one plain HTTP cannot work without")
+}
+
+// TestUprobesHaveSmallStacks keeps the functions of the programs on uprobes off
+// the private stacks that Linux 6.13 and later give to those that use 64 bytes
+// or more, rounded up to a multiple of 16. There is one per CPU, and nothing
+// keeps such a program from being interrupted by itself in another process: the
+// two would write over each other's pointers, and that is the end of the
+// kernel. (Programs on kprobes and tracepoints cannot interrupt each other.)
+func TestUprobesHaveSmallStacks(t *testing.T) {
+	const largest = 48
+	spec, err := loadBpf()
+	require.NoError(t, err)
+
+	uprobes := 0
+	for name, prog := range spec.Programs {
+		kind, _, _ := strings.Cut(prog.SectionName, "/")
+		if kind != "uprobe" && kind != "uretprobe" {
+			continue
+		}
+		uprobes++
+		for function, size := range stackSizes(prog.Instructions) {
+			assert.LessOrEqual(t, size, int64(largest), "stack of %s in %s", function, name)
+		}
+	}
+	assert.NotZero(t, uprobes)
+}
+
+// stackSizes returns how much stack each function in a program uses.
+func stackSizes(program asm.Instructions) map[string]int64 {
+	sizes := map[string]int64{}
+	function := ""
+	pointers := map[asm.Register]bool{} // registers that have the frame pointer in them
+	for _, ins := range program {
+		if symbol := ins.Symbol(); symbol != "" && !strings.HasPrefix(symbol, "LBB") {
+			function = symbol
+			clear(pointers)
+		}
+		used := int64(0)
+		op := ins.OpCode
+		switch class := op.Class(); {
+		case class.IsLoad() && ins.Src == asm.RFP, class.IsStore() && ins.Dst == asm.RFP:
+			used = -int64(ins.Offset)
+		case class.IsALU() && op.ALUOp() == asm.Mov:
+			pointers[ins.Dst] = op.Source() == asm.RegSource && ins.Src == asm.RFP
+		case class.IsALU() && op.ALUOp() == asm.Add && pointers[ins.Dst]:
+			used = -ins.Constant
+			pointers[ins.Dst] = false
+		}
+		sizes[function] = max(sizes[function], used)
+	}
+	return sizes
 }

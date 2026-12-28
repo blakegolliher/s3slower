@@ -20,27 +20,6 @@ type bpfConnKeyT struct {
 	Kind uint32
 }
 
-type bpfEventT struct {
-	_               structs.HostLayout
-	TimestampUs     uint64
-	LatencyUs       uint64
-	Pid             uint32
-	Tid             uint32
-	Fd              uint32
-	Comm            [16]int8
-	ReqSize         uint32
-	RespSize        uint32
-	ActualRespBytes uint32
-	IsPartial       uint8
-	ClientType      uint8
-	EarlyLen        uint8
-	Pad             uint8
-	Data            [2048]int8
-	RespData        [768]int8
-	EarlyResp       [16]int8
-	_               [4]byte
-}
-
 type bpfGoReadKeyT struct {
 	_   structs.HostLayout
 	G   uint64
@@ -53,26 +32,37 @@ type bpfReadArgsT struct {
 	BufPtr       uint64
 	ReadbytesPtr uint64
 	Conn         uint64
-	Source       uint8
-	Pad          [7]uint8
-	BufLen       uint64
+	Call         uint32
+	BufLen       uint32
 }
 
 type bpfReqInfoT struct {
-	_          structs.HostLayout
-	StartTime  uint64
-	Sent       uint64
-	RespTail   uint32
-	RespState  uint8
-	_          [3]byte
-	ReqSize    uint32
-	Fd         uint32
-	ClientType uint8
-	EarlyLen   uint8
-	Comm       [16]int8
-	Early      [16]int8
-	Data       [2048]int8
-	_          [6]byte
+	_         structs.HostLayout
+	StartTime uint64
+	Sent      uint64
+	RespTail  uint32
+	RespState uint8
+	Pad       [3]uint8
+	Event     struct {
+		_               structs.HostLayout
+		TimestampUs     uint64
+		LatencyUs       uint64
+		Pid             uint32
+		Tid             uint32
+		Fd              uint32
+		Comm            [16]int8
+		ReqSize         uint32
+		RespSize        uint32
+		ActualRespBytes uint32
+		IsPartial       uint8
+		ClientType      uint8
+		EarlyLen        uint8
+		Pad             uint8
+		Data            [2048]int8
+		RespData        [768]int8
+		EarlyResp       [16]int8
+		_               [4]byte
+	}
 }
 
 // loadBpf returns the embedded CollectionSpec for bpf.
@@ -117,36 +107,43 @@ type bpfSpecs struct {
 //
 // It can be passed ebpf.CollectionSpec.Assign.
 type bpfProgramSpecs struct {
-	KprobeSysConnect    *ebpf.ProgramSpec `ebpf:"kprobe_sys_connect"`
-	KprobeSysRead       *ebpf.ProgramSpec `ebpf:"kprobe_sys_read"`
-	KprobeSysReadv      *ebpf.ProgramSpec `ebpf:"kprobe_sys_readv"`
-	KprobeSysRecvfrom   *ebpf.ProgramSpec `ebpf:"kprobe_sys_recvfrom"`
-	KprobeSysRecvmsg    *ebpf.ProgramSpec `ebpf:"kprobe_sys_recvmsg"`
-	KprobeSysSendfile   *ebpf.ProgramSpec `ebpf:"kprobe_sys_sendfile"`
-	KprobeSysSendmsg    *ebpf.ProgramSpec `ebpf:"kprobe_sys_sendmsg"`
-	KprobeSysSendto     *ebpf.ProgramSpec `ebpf:"kprobe_sys_sendto"`
-	KprobeSysWrite      *ebpf.ProgramSpec `ebpf:"kprobe_sys_write"`
-	KprobeSysWritev     *ebpf.ProgramSpec `ebpf:"kprobe_sys_writev"`
-	KretprobeReadExit   *ebpf.ProgramSpec `ebpf:"kretprobe_read_exit"`
-	TracepointExec      *ebpf.ProgramSpec `ebpf:"tracepoint_exec"`
-	TracepointExit      *ebpf.ProgramSpec `ebpf:"tracepoint_exit"`
-	TracepointReadExit  *ebpf.ProgramSpec `ebpf:"tracepoint_read_exit"`
-	UprobeGnutlsRecv    *ebpf.ProgramSpec `ebpf:"uprobe_gnutls_recv"`
-	UprobeGnutlsSend    *ebpf.ProgramSpec `ebpf:"uprobe_gnutls_send"`
-	UprobeGoTlsClose    *ebpf.ProgramSpec `ebpf:"uprobe_go_tls_close"`
-	UprobeGoTlsRead     *ebpf.ProgramSpec `ebpf:"uprobe_go_tls_read"`
-	UprobeGoTlsWrite    *ebpf.ProgramSpec `ebpf:"uprobe_go_tls_write"`
-	UprobePrRead        *ebpf.ProgramSpec `ebpf:"uprobe_pr_read"`
-	UprobePrWrite       *ebpf.ProgramSpec `ebpf:"uprobe_pr_write"`
-	UprobeSslRead       *ebpf.ProgramSpec `ebpf:"uprobe_ssl_read"`
-	UprobeSslReadEx     *ebpf.ProgramSpec `ebpf:"uprobe_ssl_read_ex"`
-	UprobeSslWrite      *ebpf.ProgramSpec `ebpf:"uprobe_ssl_write"`
-	UprobeTlsFree       *ebpf.ProgramSpec `ebpf:"uprobe_tls_free"`
-	UretprobeGnutlsRecv *ebpf.ProgramSpec `ebpf:"uretprobe_gnutls_recv"`
-	UretprobeGoTlsRead  *ebpf.ProgramSpec `ebpf:"uretprobe_go_tls_read"`
-	UretprobePrRead     *ebpf.ProgramSpec `ebpf:"uretprobe_pr_read"`
-	UretprobeSslRead    *ebpf.ProgramSpec `ebpf:"uretprobe_ssl_read"`
-	UretprobeSslReadEx  *ebpf.ProgramSpec `ebpf:"uretprobe_ssl_read_ex"`
+	KprobeSysConnect       *ebpf.ProgramSpec `ebpf:"kprobe_sys_connect"`
+	KprobeSysRead          *ebpf.ProgramSpec `ebpf:"kprobe_sys_read"`
+	KprobeSysReadv         *ebpf.ProgramSpec `ebpf:"kprobe_sys_readv"`
+	KprobeSysRecvfrom      *ebpf.ProgramSpec `ebpf:"kprobe_sys_recvfrom"`
+	KprobeSysRecvmsg       *ebpf.ProgramSpec `ebpf:"kprobe_sys_recvmsg"`
+	KprobeSysSendfile      *ebpf.ProgramSpec `ebpf:"kprobe_sys_sendfile"`
+	KprobeSysSendmsg       *ebpf.ProgramSpec `ebpf:"kprobe_sys_sendmsg"`
+	KprobeSysSendto        *ebpf.ProgramSpec `ebpf:"kprobe_sys_sendto"`
+	KprobeSysWrite         *ebpf.ProgramSpec `ebpf:"kprobe_sys_write"`
+	KprobeSysWritev        *ebpf.ProgramSpec `ebpf:"kprobe_sys_writev"`
+	KretprobeSysRead       *ebpf.ProgramSpec `ebpf:"kretprobe_sys_read"`
+	KretprobeSysReadv      *ebpf.ProgramSpec `ebpf:"kretprobe_sys_readv"`
+	KretprobeSysRecvfrom   *ebpf.ProgramSpec `ebpf:"kretprobe_sys_recvfrom"`
+	KretprobeSysRecvmsg    *ebpf.ProgramSpec `ebpf:"kretprobe_sys_recvmsg"`
+	TracepointClose        *ebpf.ProgramSpec `ebpf:"tracepoint_close"`
+	TracepointExec         *ebpf.ProgramSpec `ebpf:"tracepoint_exec"`
+	TracepointExit         *ebpf.ProgramSpec `ebpf:"tracepoint_exit"`
+	TracepointExitRead     *ebpf.ProgramSpec `ebpf:"tracepoint_exit_read"`
+	TracepointExitReadv    *ebpf.ProgramSpec `ebpf:"tracepoint_exit_readv"`
+	TracepointExitRecvfrom *ebpf.ProgramSpec `ebpf:"tracepoint_exit_recvfrom"`
+	TracepointExitRecvmsg  *ebpf.ProgramSpec `ebpf:"tracepoint_exit_recvmsg"`
+	UprobeGnutlsRecv       *ebpf.ProgramSpec `ebpf:"uprobe_gnutls_recv"`
+	UprobeGnutlsSend       *ebpf.ProgramSpec `ebpf:"uprobe_gnutls_send"`
+	UprobeGoTlsClose       *ebpf.ProgramSpec `ebpf:"uprobe_go_tls_close"`
+	UprobeGoTlsRead        *ebpf.ProgramSpec `ebpf:"uprobe_go_tls_read"`
+	UprobeGoTlsWrite       *ebpf.ProgramSpec `ebpf:"uprobe_go_tls_write"`
+	UprobePrRead           *ebpf.ProgramSpec `ebpf:"uprobe_pr_read"`
+	UprobePrWrite          *ebpf.ProgramSpec `ebpf:"uprobe_pr_write"`
+	UprobeSslRead          *ebpf.ProgramSpec `ebpf:"uprobe_ssl_read"`
+	UprobeSslReadEx        *ebpf.ProgramSpec `ebpf:"uprobe_ssl_read_ex"`
+	UprobeSslWrite         *ebpf.ProgramSpec `ebpf:"uprobe_ssl_write"`
+	UprobeTlsFree          *ebpf.ProgramSpec `ebpf:"uprobe_tls_free"`
+	UretprobeGnutlsRecv    *ebpf.ProgramSpec `ebpf:"uretprobe_gnutls_recv"`
+	UretprobeGoTlsRead     *ebpf.ProgramSpec `ebpf:"uretprobe_go_tls_read"`
+	UretprobePrRead        *ebpf.ProgramSpec `ebpf:"uretprobe_pr_read"`
+	UretprobeSslRead       *ebpf.ProgramSpec `ebpf:"uretprobe_ssl_read"`
+	UretprobeSslReadEx     *ebpf.ProgramSpec `ebpf:"uretprobe_ssl_read_ex"`
 }
 
 // bpfMapSpecs contains maps before they are loaded into the kernel.
@@ -154,12 +151,11 @@ type bpfProgramSpecs struct {
 // It can be passed ebpf.CollectionSpec.Assign.
 type bpfMapSpecs struct {
 	ConfigMap   *ebpf.MapSpec `ebpf:"config_map"`
-	EventHeap   *ebpf.MapSpec `ebpf:"event_heap"`
 	Events      *ebpf.MapSpec `ebpf:"events"`
 	ExecEvents  *ebpf.MapSpec `ebpf:"exec_events"`
 	GoReadArgs  *ebpf.MapSpec `ebpf:"go_read_args"`
+	NoRequest   *ebpf.MapSpec `ebpf:"no_request"`
 	ReadArgsMap *ebpf.MapSpec `ebpf:"read_args_map"`
-	ReqHeap     *ebpf.MapSpec `ebpf:"req_heap"`
 	ReqMap      *ebpf.MapSpec `ebpf:"req_map"`
 }
 
@@ -190,24 +186,22 @@ func (o *bpfObjects) Close() error {
 // It can be passed to loadBpfObjects or ebpf.CollectionSpec.LoadAndAssign.
 type bpfMaps struct {
 	ConfigMap   *ebpf.Map `ebpf:"config_map"`
-	EventHeap   *ebpf.Map `ebpf:"event_heap"`
 	Events      *ebpf.Map `ebpf:"events"`
 	ExecEvents  *ebpf.Map `ebpf:"exec_events"`
 	GoReadArgs  *ebpf.Map `ebpf:"go_read_args"`
+	NoRequest   *ebpf.Map `ebpf:"no_request"`
 	ReadArgsMap *ebpf.Map `ebpf:"read_args_map"`
-	ReqHeap     *ebpf.Map `ebpf:"req_heap"`
 	ReqMap      *ebpf.Map `ebpf:"req_map"`
 }
 
 func (m *bpfMaps) Close() error {
 	return _BpfClose(
 		m.ConfigMap,
-		m.EventHeap,
 		m.Events,
 		m.ExecEvents,
 		m.GoReadArgs,
+		m.NoRequest,
 		m.ReadArgsMap,
-		m.ReqHeap,
 		m.ReqMap,
 	)
 }
@@ -222,36 +216,43 @@ type bpfVariables struct {
 //
 // It can be passed to loadBpfObjects or ebpf.CollectionSpec.LoadAndAssign.
 type bpfPrograms struct {
-	KprobeSysConnect    *ebpf.Program `ebpf:"kprobe_sys_connect"`
-	KprobeSysRead       *ebpf.Program `ebpf:"kprobe_sys_read"`
-	KprobeSysReadv      *ebpf.Program `ebpf:"kprobe_sys_readv"`
-	KprobeSysRecvfrom   *ebpf.Program `ebpf:"kprobe_sys_recvfrom"`
-	KprobeSysRecvmsg    *ebpf.Program `ebpf:"kprobe_sys_recvmsg"`
-	KprobeSysSendfile   *ebpf.Program `ebpf:"kprobe_sys_sendfile"`
-	KprobeSysSendmsg    *ebpf.Program `ebpf:"kprobe_sys_sendmsg"`
-	KprobeSysSendto     *ebpf.Program `ebpf:"kprobe_sys_sendto"`
-	KprobeSysWrite      *ebpf.Program `ebpf:"kprobe_sys_write"`
-	KprobeSysWritev     *ebpf.Program `ebpf:"kprobe_sys_writev"`
-	KretprobeReadExit   *ebpf.Program `ebpf:"kretprobe_read_exit"`
-	TracepointExec      *ebpf.Program `ebpf:"tracepoint_exec"`
-	TracepointExit      *ebpf.Program `ebpf:"tracepoint_exit"`
-	TracepointReadExit  *ebpf.Program `ebpf:"tracepoint_read_exit"`
-	UprobeGnutlsRecv    *ebpf.Program `ebpf:"uprobe_gnutls_recv"`
-	UprobeGnutlsSend    *ebpf.Program `ebpf:"uprobe_gnutls_send"`
-	UprobeGoTlsClose    *ebpf.Program `ebpf:"uprobe_go_tls_close"`
-	UprobeGoTlsRead     *ebpf.Program `ebpf:"uprobe_go_tls_read"`
-	UprobeGoTlsWrite    *ebpf.Program `ebpf:"uprobe_go_tls_write"`
-	UprobePrRead        *ebpf.Program `ebpf:"uprobe_pr_read"`
-	UprobePrWrite       *ebpf.Program `ebpf:"uprobe_pr_write"`
-	UprobeSslRead       *ebpf.Program `ebpf:"uprobe_ssl_read"`
-	UprobeSslReadEx     *ebpf.Program `ebpf:"uprobe_ssl_read_ex"`
-	UprobeSslWrite      *ebpf.Program `ebpf:"uprobe_ssl_write"`
-	UprobeTlsFree       *ebpf.Program `ebpf:"uprobe_tls_free"`
-	UretprobeGnutlsRecv *ebpf.Program `ebpf:"uretprobe_gnutls_recv"`
-	UretprobeGoTlsRead  *ebpf.Program `ebpf:"uretprobe_go_tls_read"`
-	UretprobePrRead     *ebpf.Program `ebpf:"uretprobe_pr_read"`
-	UretprobeSslRead    *ebpf.Program `ebpf:"uretprobe_ssl_read"`
-	UretprobeSslReadEx  *ebpf.Program `ebpf:"uretprobe_ssl_read_ex"`
+	KprobeSysConnect       *ebpf.Program `ebpf:"kprobe_sys_connect"`
+	KprobeSysRead          *ebpf.Program `ebpf:"kprobe_sys_read"`
+	KprobeSysReadv         *ebpf.Program `ebpf:"kprobe_sys_readv"`
+	KprobeSysRecvfrom      *ebpf.Program `ebpf:"kprobe_sys_recvfrom"`
+	KprobeSysRecvmsg       *ebpf.Program `ebpf:"kprobe_sys_recvmsg"`
+	KprobeSysSendfile      *ebpf.Program `ebpf:"kprobe_sys_sendfile"`
+	KprobeSysSendmsg       *ebpf.Program `ebpf:"kprobe_sys_sendmsg"`
+	KprobeSysSendto        *ebpf.Program `ebpf:"kprobe_sys_sendto"`
+	KprobeSysWrite         *ebpf.Program `ebpf:"kprobe_sys_write"`
+	KprobeSysWritev        *ebpf.Program `ebpf:"kprobe_sys_writev"`
+	KretprobeSysRead       *ebpf.Program `ebpf:"kretprobe_sys_read"`
+	KretprobeSysReadv      *ebpf.Program `ebpf:"kretprobe_sys_readv"`
+	KretprobeSysRecvfrom   *ebpf.Program `ebpf:"kretprobe_sys_recvfrom"`
+	KretprobeSysRecvmsg    *ebpf.Program `ebpf:"kretprobe_sys_recvmsg"`
+	TracepointClose        *ebpf.Program `ebpf:"tracepoint_close"`
+	TracepointExec         *ebpf.Program `ebpf:"tracepoint_exec"`
+	TracepointExit         *ebpf.Program `ebpf:"tracepoint_exit"`
+	TracepointExitRead     *ebpf.Program `ebpf:"tracepoint_exit_read"`
+	TracepointExitReadv    *ebpf.Program `ebpf:"tracepoint_exit_readv"`
+	TracepointExitRecvfrom *ebpf.Program `ebpf:"tracepoint_exit_recvfrom"`
+	TracepointExitRecvmsg  *ebpf.Program `ebpf:"tracepoint_exit_recvmsg"`
+	UprobeGnutlsRecv       *ebpf.Program `ebpf:"uprobe_gnutls_recv"`
+	UprobeGnutlsSend       *ebpf.Program `ebpf:"uprobe_gnutls_send"`
+	UprobeGoTlsClose       *ebpf.Program `ebpf:"uprobe_go_tls_close"`
+	UprobeGoTlsRead        *ebpf.Program `ebpf:"uprobe_go_tls_read"`
+	UprobeGoTlsWrite       *ebpf.Program `ebpf:"uprobe_go_tls_write"`
+	UprobePrRead           *ebpf.Program `ebpf:"uprobe_pr_read"`
+	UprobePrWrite          *ebpf.Program `ebpf:"uprobe_pr_write"`
+	UprobeSslRead          *ebpf.Program `ebpf:"uprobe_ssl_read"`
+	UprobeSslReadEx        *ebpf.Program `ebpf:"uprobe_ssl_read_ex"`
+	UprobeSslWrite         *ebpf.Program `ebpf:"uprobe_ssl_write"`
+	UprobeTlsFree          *ebpf.Program `ebpf:"uprobe_tls_free"`
+	UretprobeGnutlsRecv    *ebpf.Program `ebpf:"uretprobe_gnutls_recv"`
+	UretprobeGoTlsRead     *ebpf.Program `ebpf:"uretprobe_go_tls_read"`
+	UretprobePrRead        *ebpf.Program `ebpf:"uretprobe_pr_read"`
+	UretprobeSslRead       *ebpf.Program `ebpf:"uretprobe_ssl_read"`
+	UretprobeSslReadEx     *ebpf.Program `ebpf:"uretprobe_ssl_read_ex"`
 }
 
 func (p *bpfPrograms) Close() error {
@@ -266,10 +267,17 @@ func (p *bpfPrograms) Close() error {
 		p.KprobeSysSendto,
 		p.KprobeSysWrite,
 		p.KprobeSysWritev,
-		p.KretprobeReadExit,
+		p.KretprobeSysRead,
+		p.KretprobeSysReadv,
+		p.KretprobeSysRecvfrom,
+		p.KretprobeSysRecvmsg,
+		p.TracepointClose,
 		p.TracepointExec,
 		p.TracepointExit,
-		p.TracepointReadExit,
+		p.TracepointExitRead,
+		p.TracepointExitReadv,
+		p.TracepointExitRecvfrom,
+		p.TracepointExitRecvmsg,
 		p.UprobeGnutlsRecv,
 		p.UprobeGnutlsSend,
 		p.UprobeGoTlsClose,

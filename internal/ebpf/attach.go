@@ -4,7 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"strings"
+	"os"
 
 	"github.com/cilium/ebpf/link"
 
@@ -18,71 +18,71 @@ import (
 // probe is a BPF program on a function, or on a tracepoint.
 type probe struct {
 	program string
-	symbols []string // the function's names; the first that can be probed
-	ret     bool     // where the function returns, not where it begins
-	exitOf  string   // no function, but where this system call returns
+	symbol  string // the function
+	ret     bool   // where the function returns, not where it begins
+	syscall string // no function, but this tracepoint of the group syscalls
 }
 
-func (p probe) String() string {
-	if p.exitOf != "" {
-		return p.program + " to the return of " + p.exitOf
-	}
-	return p.program + " to " + strings.Join(p.symbols, " or ")
-}
+func (p probe) String() string { return p.program + " to " + p.symbol + p.syscall }
 
 type probeGroup struct {
 	probes    []probe
 	otherwise []probe // go on in their place if they cannot
 	responses bool    // it sees responses; without any that does nothing is reported
 	optional  bool    // the others are of use without it
+	notAlways bool    // not every kernel has the function, or needs to
 }
 
 // syscallProbes lists where the plain-HTTP programs attach. Each program
 // reads the system call's arguments from the registers, so it needs a
 // function that takes them directly: ksys_write, __sys_sendto, do_writev
-// and their like on kernels from 4.17 on, sys_write, sys_sendto and
-// sys_writev before that.
+// and their like. The __x64_sys_* functions, which call those, take a single
+// pointer to the registers: a probe there attaches without error and then
+// reads garbage for every argument.
 //
-// The __x64_sys_* wrappers are deliberately not tried: they take a single
-// pt_regs pointer, so a probe there attaches without error and then reads
-// garbage for every argument.
+// The names are those of Linux 5.6 to 7.4. One that a kernel lacks must not
+// have the form sys_<name>: the ebpf package tries __x64_sys_<name> next.
 var syscallProbes = []probeGroup{
 	// Without this one hardly any plain-HTTP request is ever seen.
-	{probes: []probe{{program: "kprobe_sys_write", symbols: []string{"ksys_write", "sys_write"}}}},
-	receiveProbes("read", "ksys_read", "sys_read"),
+	{probes: []probe{{program: "kprobe_sys_write", symbol: "ksys_write"}}},
+	receiveProbes("read", "ksys_read"),
 	// Python and curl send and receive with sendto/recvfrom.
-	{optional: true, probes: []probe{{program: "kprobe_sys_sendto", symbols: []string{"__sys_sendto", "sys_sendto"}}}},
-	receiveProbes("recvfrom", "__sys_recvfrom", "sys_recvfrom"),
+	{optional: true, probes: []probe{{program: "kprobe_sys_sendto", symbol: "__sys_sendto"}}},
+	receiveProbes("recvfrom", "__sys_recvfrom"),
 	// hyper (the AWS SDK for Rust) and Netty send a request as a vector,
 	// headers then body; .NET and Boost.Asio send and receive with
 	// sendmsg/recvmsg.
-	{optional: true, probes: []probe{{program: "kprobe_sys_writev", symbols: []string{"do_writev", "sys_writev"}}}},
-	{optional: true, probes: []probe{{program: "kprobe_sys_sendmsg", symbols: []string{"__sys_sendmsg", "sys_sendmsg"}}}},
+	{optional: true, probes: []probe{{program: "kprobe_sys_writev", symbol: "do_writev"}}},
+	{optional: true, probes: []probe{{program: "kprobe_sys_sendmsg", symbol: "__sys_sendmsg"}}},
 	// Only counts how much of an upload has been sent.
-	{optional: true, probes: []probe{{program: "kprobe_sys_sendfile", symbols: []string{"do_sendfile"}}}},
-	// Tells a request on a new connection from the rest of one that was given
-	// up on the connection that had its file descriptor before.
-	{optional: true, probes: []probe{{program: "kprobe_sys_connect", symbols: []string{"__sys_connect", "sys_connect"}}}},
-	receiveProbes("readv", "do_readv", "sys_readv"),
-	receiveProbes("recvmsg", "__sys_recvmsg", "sys_recvmsg"),
+	{optional: true, probes: []probe{{program: "kprobe_sys_sendfile", symbol: "do_sendfile"}}},
+	receiveProbes("readv", "do_readv"),
+	receiveProbes("recvmsg", "__sys_recvmsg"),
+	// These two tell what comes on a new connection, or from a file, from the
+	// answer to a request that was given up on the connection that had its
+	// file descriptor before. Where there are no tracepoints, receiveProbes
+	// have said so.
+	{optional: true, probes: []probe{{program: "kprobe_sys_connect", symbol: "__sys_connect"}}},
+	{optional: true, notAlways: true, probes: []probe{{program: "tracepoint_close", syscall: "sys_enter_close"}}},
 	// 32-bit programs: the tracepoints do not tell of their system calls. These
-	// are functions no other program uses. A vector of theirs is not understood.
-	{optional: true, probes: []probe{{program: "kretprobe_read_exit", symbols: []string{"__ia32_sys_read"}, ret: true}}},
-	{optional: true, probes: []probe{{program: "kretprobe_read_exit", symbols: []string{"__ia32_compat_sys_recvfrom"}, ret: true}}},
-	{optional: true, probes: []probe{{program: "kretprobe_read_exit", symbols: []string{"__ia32_compat_sys_socketcall"}, ret: true}}},
+	// are functions no other program uses, and that a kernel which does not run
+	// such programs does not have. A vector of theirs is not understood.
+	{optional: true, notAlways: true, probes: []probe{{program: "kretprobe_sys_read", symbol: "__ia32_sys_read", ret: true}}},
+	{optional: true, notAlways: true, probes: []probe{{program: "kretprobe_sys_recvfrom", symbol: "__ia32_compat_sys_recvfrom", ret: true}}},
+	{optional: true, notAlways: true, probes: []probe{{program: "kretprobe_sys_recvfrom", symbol: "__ia32_compat_sys_socketcall", ret: true}}},
 }
 
 // receiveProbes returns the probes for a system call that receives, which is
-// one of these functions. Its return is seen at a tracepoint: a kretprobe
-// misses some, and slows all of them down (see tracepoint_read_exit), but is
-// better than nothing where the kernel has no such tracepoint or does not show
-// it, as in a container without tracefs.
-func receiveProbes(call string, functions ...string) probeGroup {
-	begins := probe{program: "kprobe_sys_" + call, symbols: functions}
+// this function. Its return is seen at a tracepoint: a kretprobe misses some,
+// and slows all of them down (see READ_RETURN), but is better than
+// nothing where the kernel has no such tracepoint or does not show it, as in a
+// container without tracefs.
+func receiveProbes(call, function string) probeGroup {
+	begins := probe{program: "kprobe_sys_" + call, symbol: function}
 	return probeGroup{
 		optional: true, responses: true,
-		probes:    []probe{begins, {program: "tracepoint_read_exit", exitOf: call}},
-		otherwise: []probe{begins, {program: "kretprobe_read_exit", symbols: functions, ret: true}},
+		probes:    []probe{begins, {program: "tracepoint_exit_" + call, syscall: "sys_exit_" + call}},
+		otherwise: []probe{begins, {program: "kretprobe_sys_" + call, symbol: function, ret: true}},
 	}
 }
 
@@ -90,12 +90,12 @@ func receiveProbes(call string, functions ...string) probeGroup {
 // not that of one.
 func libraryProbes(mode ProbeMode) []probeGroup {
 	send := func(symbol, program string) probeGroup {
-		return probeGroup{probes: []probe{{program: program, symbols: []string{symbol}}}}
+		return probeGroup{probes: []probe{{program: program, symbol: symbol}}}
 	}
 	receive := func(symbol, program, retProgram string) probeGroup {
 		return probeGroup{responses: true, probes: []probe{
-			{program: program, symbols: []string{symbol}},
-			{program: retProgram, symbols: []string{symbol}, ret: true},
+			{program: program, symbol: symbol},
+			{program: retProgram, symbol: symbol, ret: true},
 		}}
 	}
 	optional := func(g probeGroup) probeGroup {
@@ -168,7 +168,8 @@ func attachGroups(groups []probeGroup, attach func(probe) (io.Closer, error)) ([
 			}
 			// A library without the function is an older one, whose
 			// programs do not call it either.
-			if !errors.Is(err, link.ErrNoSymbol) {
+			lacks := errors.Is(err, link.ErrNoSymbol) || group.notAlways && errors.Is(err, os.ErrNotExist)
+			if !lacks {
 				event.Messagef("warning: %v", err)
 			}
 			continue

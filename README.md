@@ -253,7 +253,7 @@ Output formats: `--output table` (default), `top`, `simple`, `json`.
 
 ## Requirements
 
-- Linux kernel 5.6 or later, x86-64
+- Linux kernel 5.6 or later, x86-64. Tested on 25 releases from 5.6 to 7.4, and on the kernels of Rocky Linux 9 and 10 and Debian 12 and 13.
 - Root privileges (eBPF and uprobe attachment)
 - Go clients: built with Go 1.17 or later for x86-64. A symbol table is not needed.
 
@@ -267,4 +267,4 @@ make test
 make rpm        # or: make deb
 ```
 
-After changing `internal/ebpf/bpf/s3slower.c`, regenerate the BPF object with `make generate` (needs `clang`, `llvm-strip` or a GNU `strip` that knows BPF objects (`BPF_STRIP=strip`), and kernel headers that ship libbpf: `kernel-devel` on RHEL-family, `linux-headers-$(uname -r)` on Debian/Ubuntu; override the location with `KERNEL_SRC=...`). Then ask a kernel whether it takes the programs, and watch real clients with them; both need root, on a test machine: `go test -exec sudo -run 'TestKernelAcceptsPrograms|TestLive' -v ./internal/ebpf`.
+After changing `internal/ebpf/bpf/s3slower.c`, regenerate the BPF object with `make generate` (needs `clang`, `llvm-strip` or a GNU `strip` that knows BPF objects (`BPF_STRIP=strip`), and kernel headers that ship libbpf: `kernel-devel` on RHEL-family, `linux-headers-$(uname -r)` on Debian/Ubuntu; override the location with `KERNEL_SRC=...`). Then ask a kernel whether it takes the programs, and watch real clients with them, as root and on a test machine: `make test-privileged`. Kernels differ in what they take, those of distributions too: `make test-kernels` asks others in virtual machines (needs Docker and KVM).
