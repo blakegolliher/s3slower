@@ -118,7 +118,8 @@ func writeConfig(t *testing.T, path string, minLatencyMs int) {
 }
 
 // Run with a config file, through to shutdown: the path the systemd unit
-// takes (`s3slower run --config ...`, then SIGTERM, then the deferred Close).
+// takes (`s3slower run --config ...`, then SIGTERM, which ends the context, then
+// the deferred Close).
 func TestRunWithConfigFileReportsEventsAndShutsDownCleanly(t *testing.T) {
 	configPath := filepath.Join(t.TempDir(), "s3slower.yaml")
 	writeConfig(t, configPath, 0)

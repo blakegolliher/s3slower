@@ -5,6 +5,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
 
 	"github.com/spf13/cobra"
 
@@ -139,11 +143,40 @@ The tracer will automatically detect the TLS library used.`,
 }
 
 // trace runs the tracer until it is interrupted or fails.
-func trace(ctx context.Context, cfg runner.Config) (err error) {
-	r, err := runner.New(cfg)
-	if err != nil {
-		return fmt.Errorf("failed to create runner: %w", err)
-	}
-	defer func() { err = errors.Join(err, r.Close()) }()
-	return r.Run(ctx)
+func trace(ctx context.Context, cfg runner.Config) error {
+	return untilInterrupted(ctx, endWait, func(ctx context.Context) (err error) {
+		r, err := runner.New(cfg)
+		if err != nil {
+			return fmt.Errorf("failed to create runner: %w", err)
+		}
+		defer func() { err = errors.Join(err, r.Close()) }()
+		return r.Run(ctx)
+	})
+}
+
+// endWait is how long s3slower has to end in order once it is told to. The
+// kernel takes about 40 ms to remove a probe, so with many Go programs being
+// traced (18 s for 40 of them) nothing is wrong when it takes long. It is less
+// than the 90 s systemd waits.
+const endWait = time.Minute
+
+// untilInterrupted runs f with a context that SIGINT and SIGTERM end. After
+// one of them the process has at most wait left, and a second ends it at once.
+//
+// There is nothing gentler for a terminal that takes no output (stopped with
+// Ctrl-S, or a pipe nobody reads): a write to it cannot be called off, and the
+// one that is stuck may be any that s3slower makes, a request's line or a
+// message, here or on the way out. The kernel takes the probes away with the
+// process, and what the request log was given is in its file.
+func untilInterrupted(ctx context.Context, wait time.Duration, f func(context.Context) error) error {
+	ctx, restore := signal.NotifyContext(ctx, syscall.SIGINT, syscall.SIGTERM)
+	defer restore()
+	disarm := context.AfterFunc(ctx, func() {
+		restore()
+		time.Sleep(wait)
+		os.Exit(1)
+	})
+	err := f(ctx)
+	disarm() // of no effect after a signal
+	return err
 }

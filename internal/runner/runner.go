@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"net"
 	"os"
-	"os/signal"
 	"reflect"
 	"runtime"
 	"slices"
@@ -16,7 +15,6 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 
 	"github.com/s3slower/s3slower/internal/config"
@@ -403,7 +401,8 @@ func prometheusAddrs(cfg Config) []string {
 	return addrs
 }
 
-// Run starts the tracer and runs until interrupted.
+// Run starts the tracer and runs until ctx ends or something fails. It cannot
+// return while a write to the terminal is stuck: who ends ctx has to see to that.
 func (r *Runner) Run(ctx context.Context) error {
 	// Take the metrics addresses first. A port that something else holds
 	// is a setting to correct, and is better found here than after the
@@ -518,20 +517,11 @@ func (r *Runner) Run(ctx context.Context) error {
 	cleanupTicker := time.NewTicker(30 * time.Second)
 	defer cleanupTicker.Stop()
 
-	// Set up signal handling
-	sigCh := make(chan os.Signal, 1)
-	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
-	defer signal.Stop(sigCh)
-
 	// Main event loop
 	for {
 		select {
 		case <-ctx.Done():
 			lastWords("\nShutting down...")
-			return nil
-
-		case <-sigCh:
-			lastWords("\nReceived interrupt, shutting down...")
 			return nil
 
 		case err := <-metricsServer:
@@ -556,8 +546,9 @@ func (r *Runner) Run(ctx context.Context) error {
 	}
 }
 
-// lastWords prints a message at the end, for which it takes a second at most.
-// If the terminal takes nothing any more, s3slower has to end without it.
+// lastWords prints a message at the end, for which it takes a second at most:
+// if the terminal takes nothing any more and nothing else is being printed,
+// s3slower can still end in order.
 func lastWords(message string) {
 	printed := make(chan struct{})
 	go func() {

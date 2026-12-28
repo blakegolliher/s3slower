@@ -241,7 +241,7 @@ func TestTopViewMissesNoRequests(t *testing.T) {
 }
 
 // Standard output and standard error are one terminal as a rule, and it may
-// take nothing more. s3slower ends all the same.
+// take nothing more. With nothing else to print, Run ends in order all the same.
 func TestRunEndsOnAStuckTerminal(t *testing.T) {
 	read, write, err := os.Pipe()
 	require.NoError(t, err)
