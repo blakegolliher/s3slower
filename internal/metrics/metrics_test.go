@@ -190,14 +190,13 @@ func TestLabelSetsAreBounded(t *testing.T) {
 	record("client51", "b", "PUT_OBJECT", "a")
 	record("client1", "b1", "GET_OBJECT", "") // and so is one that is known
 
-	requests := map[string]float64{}
-	statuses := 0
+	requests, statuses := map[string]float64{}, map[string]float64{}
 	for name, value := range gather(t, m) {
 		if set, ok := strings.CutPrefix(name, "s3slower_requests_total"); ok {
 			requests[set] = value
 		}
-		if strings.HasPrefix(name, "s3slower_response_status_total") {
-			statuses++
+		if set, ok := strings.CutPrefix(name, "s3slower_response_status_total"); ok {
+			statuses[set] = value
 		}
 	}
 	assert.Equal(t, map[string]float64{
@@ -208,7 +207,13 @@ func TestLabelSetsAreBounded(t *testing.T) {
 		"{bucket=other,comm=other,s3_operation=PUT_OBJECT,team=}":  1,
 		"{bucket=other,comm=other,s3_operation=PUT_OBJECT,team=a}": 1,
 	}, requests)
-	assert.Equal(t, 5, statuses)
+	assert.Equal(t, map[string]float64{
+		"{bucket=b0,s3_operation=GET_OBJECT,status_code=200}":    1,
+		"{bucket=b1,s3_operation=GET_OBJECT,status_code=200}":    2,
+		"{bucket=b2,s3_operation=GET_OBJECT,status_code=200}":    1,
+		"{bucket=other,s3_operation=GET_OBJECT,status_code=200}": 47,
+		"{bucket=other,s3_operation=PUT_OBJECT,status_code=200}": 2,
+	}, statuses)
 
 	require.NoError(t, w.Close())
 	said, err := io.ReadAll(r)
@@ -239,10 +244,11 @@ func TestScrapesAtOnceAreBounded(t *testing.T) {
 	go func() { _ = exp.Serve() }()
 	defer exp.Stop()
 
-	statuses := make(chan int)
+	statuses := make(chan int, 3*maxScrapes)
+	client := http.Client{Timeout: 5 * time.Second}
 	for range 3 * maxScrapes {
 		go func() {
-			resp, err := http.Get("http://" + exp.Addrs()[0] + "/metrics")
+			resp, err := client.Get("http://" + exp.Addrs()[0] + "/metrics")
 			if err != nil {
 				statuses <- 0
 				return

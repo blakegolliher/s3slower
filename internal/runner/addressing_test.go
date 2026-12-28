@@ -126,7 +126,7 @@ func TestRunReportsNoServicesOfTheHost(t *testing.T) {
 	var heads []string
 	for _, host := range []string{
 		"169.254.169.254", "169.254.170.2", "169.254.170.23", "[fd00:ec2::254]", "[fe80::1]", // instance and container metadata
-		"[::ffff:169.254.169.254]", "168.63.129.16", // Azure's agent
+		"[::ffff:169.254.169.254]", "168.63.129.16", "[::ffff:168.63.129.16]", // Azure's agent
 		"127.0.0.53", "127.0.0.1:9090", "[::1]:9090", "0.0.0.0:8080", "[::]:8080",
 	} {
 		heads = append(heads, "GET /latest/meta-data/iam/security-credentials/role HTTP/1.1\r\nHost: "+host+"\r\n\r\n")
