@@ -458,6 +458,22 @@ func TestVectorWithTheBody(t *testing.T) {
 	}
 }
 
+// A read whose first buffer is empty is passed over: where the response went
+// is not known. The request stays for the next read.
+func TestReadIntoAnEmptyFirstBuffer(t *testing.T) {
+	h := newHost(t)
+	for _, l := range transports[2:4] {
+		c := conn{h, l, 5}
+		c.at(1000)
+		c.write(getHead)
+		c.at(2000)
+		assert.Empty(t, c.do("%s %d 1 %d %s", c.recv, testPID, c.id, toHex([]string{"", final})))
+		assert.Equal(t, "pending 1", c.pending())
+		c.at(3000)
+		assert.Equal(t, []summary{{"GET_OBJECT", 200, 2 * time.Millisecond, 7}}, summaries(c.read(final)))
+	}
+}
+
 // Part of a body can be sent by sendfile, which is given no bytes to look at.
 func TestBodySentByTheKernel(t *testing.T) {
 	h := newHost(t)
