@@ -523,8 +523,8 @@ func TestPerfBufferBytes(t *testing.T) {
 // The plain-HTTP programs read the system call's arguments from the
 // registers. A __x64_sys_* wrapper takes a pt_regs pointer instead, so a
 // probe there attaches and then reports garbage; every program the BPF
-// object defines for a system call must be attached, and only to functions
-// that take the arguments directly.
+// object defines for a system call must be attached, and those that take
+// arguments only to functions that are given them directly.
 func TestSyscallProbesAvoidSyscallWrappers(t *testing.T) {
 	spec, err := loadBpf()
 	require.NoError(t, err)
@@ -532,20 +532,25 @@ func TestSyscallProbesAvoidSyscallWrappers(t *testing.T) {
 	attached := map[string]bool{}
 	var probes []probe
 	for _, group := range syscallProbes {
-		probes = append(probes, group.probes...)
+		probes = append(append(probes, group.probes...), group.otherwise...)
 	}
 	for _, p := range probes {
 		attached[p.program] = true
-		require.NotEmpty(t, p.symbols, p.program)
+		assert.NotEqual(t, p.exitOf == "", len(p.symbols) == 0, "%s has one place to be", p)
 		for _, symbol := range p.symbols {
 			assert.NotContains(t, symbol, "__x64_", "%s must not attach to a syscall wrapper", p.program)
+			if !p.ret {
+				assert.NotContains(t, symbol, "__ia32_", "%s must not attach to a syscall wrapper", p.program)
+			}
 		}
 		prog, ok := spec.Programs[p.program]
 		require.True(t, ok, "%s is not in the BPF object", p.program)
 		assert.Equal(t, p.ret, strings.HasPrefix(prog.SectionName, "kretprobe/"), p.program)
+		assert.Equal(t, p.exitOf != "", strings.HasPrefix(prog.SectionName, "tracepoint/syscalls/"), p.program)
 	}
 	for name, prog := range spec.Programs {
-		if strings.HasPrefix(prog.SectionName, "kprobe/") || strings.HasPrefix(prog.SectionName, "kretprobe/") {
+		kind, _, _ := strings.Cut(prog.SectionName, "/sys")
+		if kind == "kprobe" || kind == "kretprobe" || kind == "tracepoint/syscalls" {
 			assert.True(t, attached[name], "%s is in the BPF object but is never attached", name)
 		}
 	}

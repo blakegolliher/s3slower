@@ -187,6 +187,9 @@ func (t *BPFTracer) AttachKprobes() error {
 		if err != nil {
 			return nil, err
 		}
+		if p.exitOf != "" {
+			return link.Tracepoint("syscalls", "sys_exit_"+p.exitOf, prog, nil)
+		}
 		attach := link.Kprobe
 		if p.ret {
 			attach = link.Kretprobe

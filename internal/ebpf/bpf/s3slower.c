@@ -78,8 +78,8 @@ struct req_info_t {
     char data[MAX_DATA_SIZE];
 };
 
-// Read args source constants - prevents kretprobe/uretprobe interference.
-// When both kprobes and uprobes are attached, kretprobe_sys_read fires
+// Read args source constants - prevents interference between return probes.
+// When both kprobes and uprobes are attached, tracepoint_read_exit fires
 // INSIDE SSL_read (before uretprobe_ssl_read) and would steal the
 // read_args_map entry meant for the uretprobe.  The source tag lets
 // each return probe ignore entries it didn't create.
@@ -1022,9 +1022,9 @@ int uprobe_pr_read(struct pt_regs *ctx) {
 // Each return probe consumes the read_args entry its entry probe saved, and
 // completes the pending request if the final response has begun.
 
-// Shared body of the read(), recvfrom(), readv() and recvmsg() kretprobes
-// (plain HTTP).
-static __always_inline int kret_read_common(struct pt_regs *ctx) {
+// A read(), recvfrom(), readv() or recvmsg() returns ret (plain HTTP). It is
+// below 2 GiB: the kernel reads no more at a time (MAX_RW_COUNT).
+static __always_inline int read_returned(void *ctx, __s64 ret) {
     __u64 pid_tgid = bpf_get_current_pid_tgid();
     __u32 pid = pid_tgid >> 32;
 
@@ -1049,11 +1049,6 @@ static __always_inline int kret_read_common(struct pt_regs *ctx) {
     // entry would be picked up by a later read on another fd.
     bpf_map_delete_elem(&read_args_map, &pid_tgid);
 
-    // Read the result as a 32-bit int: __sys_recvfrom returns int, so the
-    // upper half of the return register is not sign-extended and -EAGAIN
-    // would otherwise look like a 4 GiB read. ksys_read's ssize_t result
-    // also fits, since the kernel caps one read below 2 GiB (MAX_RW_COUNT).
-    int ret = (int)PT_REGS_RC(ctx);
     if (ret <= 0)
         return 0;
     // A vector read may have gone on into its next buffer: what is at
@@ -1067,24 +1062,29 @@ static __always_inline int kret_read_common(struct pt_regs *ctx) {
     return take_response(ctx, &req_key, buf_ptr, got);
 }
 
+// What the kernel passes to a program on a tracepoint syscalls/sys_exit_*.
+struct sys_exit_t {
+    __u64 regs;
+    __u64 nr;
+    __s64 ret;
+};
+
+// On the tracepoints of all four calls. A kretprobe on the functions they call
+// would follow only as many calls at a time as there are CPUs, twice over, and
+// miss the return of the others: threads that wait for input are in the middle
+// of a call. It would also make every thread of the host that reads wait for
+// the others that do.
+SEC("tracepoint/syscalls/sys_exit_read")
+int tracepoint_read_exit(struct sys_exit_t *ctx) {
+    return read_returned(ctx, ctx->ret);
+}
+
+// For the system calls of 32-bit programs, which the tracepoints leave out,
+// and for all where there are no tracepoints. The upper half of the register
+// is not to be relied on: __sys_recvfrom returns an int.
 SEC("kretprobe/sys_read")
-int kretprobe_sys_read(struct pt_regs *ctx) {
-    return kret_read_common(ctx);
-}
-
-SEC("kretprobe/sys_recvfrom")
-int kretprobe_sys_recvfrom(struct pt_regs *ctx) {
-    return kret_read_common(ctx);
-}
-
-SEC("kretprobe/sys_readv")
-int kretprobe_sys_readv(struct pt_regs *ctx) {
-    return kret_read_common(ctx);
-}
-
-SEC("kretprobe/sys_recvmsg")
-int kretprobe_sys_recvmsg(struct pt_regs *ctx) {
-    return kret_read_common(ctx);
+int kretprobe_read_exit(struct pt_regs *ctx) {
+    return read_returned(ctx, (int)PT_REGS_RC(ctx));
 }
 
 // Shared body of the TLS-library read uretprobes. resp_bytes is the

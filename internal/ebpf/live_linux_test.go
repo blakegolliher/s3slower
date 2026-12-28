@@ -8,6 +8,8 @@ import (
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
+	"debug/elf"
+	"encoding/binary"
 	"encoding/hex"
 	"fmt"
 	"io"
@@ -15,10 +17,13 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
+	"unsafe"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -350,6 +355,215 @@ func TestLive(t *testing.T) {
 			get()
 			time.Sleep(100 * time.Millisecond)
 			assert.Empty(t, p.Events(), "requests reported twice")
+		})
+	}
+}
+
+// receive is a system call that takes in bytes, as a client makes it.
+type receive struct {
+	name string
+	call func(fd int, p []byte) (int, error)
+}
+
+var receives = []receive{
+	{"read", syscall.Read},
+	{"recvfrom", func(fd int, p []byte) (int, error) {
+		n, _, err := syscall.Recvfrom(fd, p, 0)
+		return n, err
+	}},
+	{"readv", func(fd int, p []byte) (int, error) {
+		vec := syscall.Iovec{Base: &p[0]}
+		vec.SetLen(len(p))
+		n, _, errno := syscall.Syscall(syscall.SYS_READV, uintptr(fd), uintptr(unsafe.Pointer(&vec)), 1)
+		if errno != 0 {
+			return 0, errno
+		}
+		return int(n), nil
+	}},
+	{"recvmsg", func(fd int, p []byte) (int, error) {
+		n, _, _, _, err := syscall.Recvmsg(fd, p, nil, 0)
+		return n, err
+	}},
+}
+
+// possibleCPUs is how many CPUs the kernel is prepared for.
+func possibleCPUs(t *testing.T) int {
+	t.Helper()
+	list, err := os.ReadFile("/sys/devices/system/cpu/possible")
+	require.NoError(t, err)
+	_, last, _ := strings.Cut(strings.TrimSpace(string(list)), "-")
+	n, _ := strconv.Atoi(last)
+	return n + 1
+}
+
+// A thread that waits for input is in the middle of its call for as long as it
+// waits. However many there are on the host, responses are not missed.
+func TestLiveManyThreadsWaiting(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("putting probes on takes root")
+	}
+	p, err := NewPipeline(PipelineConfig{Mode: ProbeModeHTTP, TargetPID: uint32(os.Getpid())})
+	require.NoError(t, err)
+	require.NoError(t, p.Start())
+	defer p.Stop()
+	address := listen(t, false)
+
+	for _, receive := range receives {
+		t.Run(receive.name, func(t *testing.T) {
+			// A kretprobe follows 2 calls for each CPU, and at least 10.
+			for range 2*possibleCPUs(t) + 20 {
+				pair, err := syscall.Socketpair(syscall.AF_UNIX, syscall.SOCK_STREAM, 0)
+				require.NoError(t, err)
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					_, _ = receive.call(pair[0], make([]byte, 1))
+				}()
+				defer func() {
+					syscall.Close(pair[1])
+					<-done
+					syscall.Close(pair[0])
+				}()
+			}
+			time.Sleep(200 * time.Millisecond) // for them all to wait
+
+			c, err := net.Dial("tcp", address)
+			require.NoError(t, err)
+			defer c.Close()
+			f, err := c.(*net.TCPConn).File() // blocks, and is not Go's to read
+			require.NoError(t, err)
+			defer f.Close()
+			fd := int(f.Fd())
+			const requests = 5
+			for range requests {
+				_, err = syscall.Write(fd, []byte(getHead))
+				require.NoError(t, err)
+				buf := make([]byte, 4096)
+				n, err := receive.call(fd, buf)
+				require.NoError(t, err)
+				require.Equal(t, final, string(buf[:n]))
+			}
+			for i := range requests {
+				select {
+				case e := <-p.Events():
+					assert.Equal(t, 200, e.StatusCode)
+				case <-time.After(2 * time.Second):
+					t.Fatalf("%d of %d requests were reported", i, requests)
+				}
+			}
+		})
+	}
+	time.Sleep(100 * time.Millisecond)
+	assert.Empty(t, p.Events(), "requests reported twice")
+}
+
+// code32 is 32-bit machine code.
+type code32 []byte
+
+// call makes a system call the way 32-bit programs do. The registers of its
+// other arguments are 0 from the start of the program.
+func (c *code32) call(number, b, cx, d uint32) {
+	for _, mov := range []struct {
+		op    byte
+		value uint32
+	}{{0xb8, number}, {0xbb, b}, {0xb9, cx}, {0xba, d}} {
+		*c = binary.LittleEndian.AppendUint32(append(*c, mov.op), mov.value)
+	}
+	*c = append(*c, 0xcd, 0x80) // int 0x80
+}
+
+// store writes a value to memory.
+func (c *code32) store(address, value uint32) {
+	*c = binary.LittleEndian.AppendUint32(append(*c, 0xc7, 0x05), address)
+	*c = binary.LittleEndian.AppendUint32(*c, value)
+}
+
+const (
+	base32   = 0x10000 // where a program32 is in memory
+	buffer32 = 0x20000 // and where it has room for a response
+	args32   = 0x21000 // and for the arguments of socketcall
+)
+
+// program32 returns a 32-bit program that waits for the end of its standard
+// input, sends a request on file descriptor 3 and takes in the response.
+func program32(t *testing.T, receive func(*code32)) []byte {
+	t.Helper()
+	const exit, read, write = 1, 3, 4
+	header := elf.Header32{
+		Type: uint16(elf.ET_EXEC), Machine: uint16(elf.EM_386), Version: 1,
+		Phoff: uint32(binary.Size(elf.Header32{})), Phnum: 1,
+		Ehsize: uint16(binary.Size(elf.Header32{})), Phentsize: uint16(binary.Size(elf.Prog32{})),
+	}
+	copy(header.Ident[:], elf.ELFMAG)
+	header.Ident[elf.EI_CLASS] = byte(elf.ELFCLASS32)
+	header.Ident[elf.EI_DATA] = byte(elf.ELFDATA2LSB)
+	header.Ident[elf.EI_VERSION] = byte(elf.EV_CURRENT)
+	request := base32 + uint32(binary.Size(header)+binary.Size(elf.Prog32{}))
+	header.Entry = request + uint32(len(getHead))
+
+	var code code32
+	code.call(read, 0, buffer32, 1)
+	code.call(write, 3, request, uint32(len(getHead)))
+	receive(&code)
+	code.call(exit, 0, 0, 0)
+
+	var out bytes.Buffer
+	for _, part := range []any{header, elf.Prog32{
+		Type: uint32(elf.PT_LOAD), Vaddr: base32, Paddr: base32, Align: 0x1000,
+		Filesz: header.Entry - base32 + uint32(len(code)), Memsz: args32 + 0x1000 - base32,
+		Flags: uint32(elf.PF_R | elf.PF_W | elf.PF_X),
+	}, []byte(getHead), []byte(code)} {
+		require.NoError(t, binary.Write(&out, binary.LittleEndian, part))
+	}
+	return out.Bytes()
+}
+
+// The kernel's tracepoints do not tell of the system calls of 32-bit programs.
+func TestLive32Bit(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("putting probes on takes root")
+	}
+	address := listen(t, false)
+	for name, receive := range map[string]func(*code32){
+		"read":     func(c *code32) { c.call(3, 3, buffer32, 4096) },
+		"recvfrom": func(c *code32) { c.call(371, 3, buffer32, 4096) },
+		"socketcall": func(c *code32) { // what recv does in most C libraries
+			c.store(args32, 3)
+			c.store(args32+4, buffer32)
+			c.store(args32+8, 4096)
+			c.call(102, 10, args32, 0)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "client32")
+			require.NoError(t, os.WriteFile(path, program32(t, receive), 0o700))
+			c, err := net.Dial("tcp", address)
+			require.NoError(t, err)
+			defer c.Close()
+			f, err := c.(*net.TCPConn).File()
+			require.NoError(t, err)
+			defer f.Close()
+
+			cmd := exec.Command(path)
+			cmd.ExtraFiles = []*os.File{f}
+			start, err := cmd.StdinPipe()
+			require.NoError(t, err)
+			if err := cmd.Start(); err != nil {
+				t.Skip("no 32-bit programs here: ", err)
+			}
+			p, err := NewPipeline(PipelineConfig{Mode: ProbeModeHTTP, TargetPID: uint32(cmd.Process.Pid)})
+			require.NoError(t, err)
+			require.NoError(t, p.Start())
+			defer p.Stop()
+			start.Close()
+			require.NoError(t, cmd.Wait())
+			select {
+			case e := <-p.Events():
+				assert.Equal(t, "/b/other", e.Path)
+				assert.Equal(t, 200, e.StatusCode)
+			case <-time.After(2 * time.Second):
+				t.Fatal("the request was not reported")
+			}
 		})
 	}
 }

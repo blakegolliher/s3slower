@@ -15,21 +15,26 @@ import (
 // is recorded where it begins and reported where it returns, and one half
 // without the other fills a map in the kernel with reads that never end.
 
-// probe is a BPF program on a function.
+// probe is a BPF program on a function, or on a tracepoint.
 type probe struct {
 	program string
 	symbols []string // the function's names; the first that can be probed
 	ret     bool     // where the function returns, not where it begins
+	exitOf  string   // no function, but where this system call returns
 }
 
 func (p probe) String() string {
+	if p.exitOf != "" {
+		return p.program + " to the return of " + p.exitOf
+	}
 	return p.program + " to " + strings.Join(p.symbols, " or ")
 }
 
 type probeGroup struct {
 	probes    []probe
-	responses bool // it sees responses; without any that does nothing is reported
-	optional  bool // the others are of use without it
+	otherwise []probe // go on in their place if they cannot
+	responses bool    // it sees responses; without any that does nothing is reported
+	optional  bool    // the others are of use without it
 }
 
 // syscallProbes lists where the plain-HTTP programs attach. Each program
@@ -44,16 +49,10 @@ type probeGroup struct {
 var syscallProbes = []probeGroup{
 	// Without this one hardly any plain-HTTP request is ever seen.
 	{probes: []probe{{program: "kprobe_sys_write", symbols: []string{"ksys_write", "sys_write"}}}},
-	{optional: true, responses: true, probes: []probe{
-		{program: "kprobe_sys_read", symbols: []string{"ksys_read", "sys_read"}},
-		{program: "kretprobe_sys_read", symbols: []string{"ksys_read", "sys_read"}, ret: true},
-	}},
+	receiveProbes("read", "ksys_read", "sys_read"),
 	// Python and curl send and receive with sendto/recvfrom.
 	{optional: true, probes: []probe{{program: "kprobe_sys_sendto", symbols: []string{"__sys_sendto", "sys_sendto"}}}},
-	{optional: true, responses: true, probes: []probe{
-		{program: "kprobe_sys_recvfrom", symbols: []string{"__sys_recvfrom", "sys_recvfrom"}},
-		{program: "kretprobe_sys_recvfrom", symbols: []string{"__sys_recvfrom", "sys_recvfrom"}, ret: true},
-	}},
+	receiveProbes("recvfrom", "__sys_recvfrom", "sys_recvfrom"),
 	// hyper (the AWS SDK for Rust) and Netty send a request as a vector,
 	// headers then body; .NET and Boost.Asio send and receive with
 	// sendmsg/recvmsg.
@@ -64,14 +63,27 @@ var syscallProbes = []probeGroup{
 	// Tells a request on a new connection from the rest of one that was given
 	// up on the connection that had its file descriptor before.
 	{optional: true, probes: []probe{{program: "kprobe_sys_connect", symbols: []string{"__sys_connect", "sys_connect"}}}},
-	{optional: true, responses: true, probes: []probe{
-		{program: "kprobe_sys_readv", symbols: []string{"do_readv", "sys_readv"}},
-		{program: "kretprobe_sys_readv", symbols: []string{"do_readv", "sys_readv"}, ret: true},
-	}},
-	{optional: true, responses: true, probes: []probe{
-		{program: "kprobe_sys_recvmsg", symbols: []string{"__sys_recvmsg", "sys_recvmsg"}},
-		{program: "kretprobe_sys_recvmsg", symbols: []string{"__sys_recvmsg", "sys_recvmsg"}, ret: true},
-	}},
+	receiveProbes("readv", "do_readv", "sys_readv"),
+	receiveProbes("recvmsg", "__sys_recvmsg", "sys_recvmsg"),
+	// 32-bit programs: the tracepoints do not tell of their system calls. These
+	// are functions no other program uses. A vector of theirs is not understood.
+	{optional: true, probes: []probe{{program: "kretprobe_read_exit", symbols: []string{"__ia32_sys_read"}, ret: true}}},
+	{optional: true, probes: []probe{{program: "kretprobe_read_exit", symbols: []string{"__ia32_compat_sys_recvfrom"}, ret: true}}},
+	{optional: true, probes: []probe{{program: "kretprobe_read_exit", symbols: []string{"__ia32_compat_sys_socketcall"}, ret: true}}},
+}
+
+// receiveProbes returns the probes for a system call that receives, which is
+// one of these functions. Its return is seen at a tracepoint: a kretprobe
+// misses some, and slows all of them down (see tracepoint_read_exit), but is
+// better than nothing where the kernel has no such tracepoint or does not show
+// it, as in a container without tracefs.
+func receiveProbes(call string, functions ...string) probeGroup {
+	begins := probe{program: "kprobe_sys_" + call, symbols: functions}
+	return probeGroup{
+		optional: true, responses: true,
+		probes:    []probe{begins, {program: "tracepoint_read_exit", exitOf: call}},
+		otherwise: []probe{begins, {program: "kretprobe_read_exit", symbols: functions, ret: true}},
+	}
 }
 
 // libraryProbes returns the probes for a TLS library, or nil if the mode is
@@ -139,8 +151,15 @@ var errNoResponses = errors.New("no probe for responses could be attached, so no
 func attachGroups(groups []probeGroup, attach func(probe) (io.Closer, error)) ([]io.Closer, error) {
 	var attached []io.Closer
 	responses := false
+	var second error // why the second best had to do
 	for _, group := range groups {
 		links, err := attachAll(group.probes, attach)
+		if err != nil && group.otherwise != nil {
+			first := err
+			if links, err = attachAll(group.otherwise, attach); err == nil {
+				second = first
+			}
+		}
 		if err != nil {
 			err = fmt.Errorf("failed to attach %w", err)
 			if !group.optional {
@@ -160,6 +179,10 @@ func attachGroups(groups []probeGroup, attach func(probe) (io.Closer, error)) ([
 	if !responses {
 		closeAll(attached)
 		return nil, errNoResponses
+	}
+	if second != nil {
+		event.Messagef("warning: responses over plain HTTP can be missed while many threads on this host "+
+			"wait for input, and reading is slower for all of them: failed to attach %v", second)
 	}
 	return attached, nil
 }

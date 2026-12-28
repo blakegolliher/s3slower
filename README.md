@@ -151,7 +151,7 @@ A GET with a `Range` header (or a 206 response) is `GET_OBJECT_RANGE`. The opera
 
 **What is not seen.** A request is recognised from its first 2048 bytes. One whose request line and `Host` header do not fit in them is not reported, and not counted as dropped: that takes a very long key (S3 allows 1024 bytes, and each non-ASCII byte is three characters on the wire), or a presigned URL that carries a long session token and a long key. A client that sends plain HTTP through `io_uring` is not seen either.
 
-Over plain HTTP, responses can be missed on a host where many threads wait for input at once. The kernel follows only so many calls of `read` at a time, for the whole host: twice as many as there are CPUs, and at least 10. The same goes for `recvfrom`, `readv` and `recvmsg`, each for itself. A request whose response is missed is not reported, and not counted as dropped. HTTPS is not affected.
+Over plain HTTP, a 32-bit program is seen if it sends with `write` or `send` and receives with `read` or `recv`, but not if it uses `writev`, `sendmsg`, `readv` or `recvmsg`. Its responses can be missed on a host where many threads of 32-bit programs wait for input at once: the kernel follows only so many of their calls at a time, twice as many as there are CPUs and at least 10. The same goes for all programs where s3slower cannot use the kernel's tracepoints, as in a container without `/sys/kernel/tracing`; it says so at start. A request whose response is missed is not reported, and not counted as dropped. HTTPS is not affected.
 
 ### Which clients are traced
 

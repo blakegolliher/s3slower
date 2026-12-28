@@ -154,6 +154,17 @@ static int parse_hex(const char *s, struct bytes *out, int max) {
 
 typedef int (*program)(struct pt_regs *);
 
+static int read_exit(struct pt_regs *regs) {
+    struct sys_exit_t ctx = {.ret = regs->ax};
+    return tracepoint_read_exit(&ctx);
+}
+
+// The function returns an int, and leaves the rest of the register as it was.
+static int recvfrom_exit_32(struct pt_regs *regs) {
+    struct pt_regs ctx = {.ax = (__u32)regs->ax};
+    return kretprobe_read_exit(&ctx);
+}
+
 // Calls that take a buffer or a vector as the kernel, or a library, does.
 static const struct call {
     const char *name;
@@ -164,10 +175,11 @@ static const struct call {
     {"sendto", kprobe_sys_sendto},
     {"writev", kprobe_sys_writev, NULL, VECTOR},
     {"sendmsg", kprobe_sys_sendmsg, NULL, MESSAGE},
-    {"read", kprobe_sys_read, kretprobe_sys_read},
-    {"recvfrom", kprobe_sys_recvfrom, kretprobe_sys_recvfrom},
-    {"readv", kprobe_sys_readv, kretprobe_sys_readv, VECTOR},
-    {"recvmsg", kprobe_sys_recvmsg, kretprobe_sys_recvmsg, MESSAGE},
+    {"read", kprobe_sys_read, read_exit},
+    {"recvfrom", kprobe_sys_recvfrom, read_exit},
+    {"readv", kprobe_sys_readv, read_exit, VECTOR},
+    {"recvmsg", kprobe_sys_recvmsg, read_exit, MESSAGE},
+    {"recvfrom_32", kprobe_sys_recvfrom, recvfrom_exit_32},
     {"ssl_write", uprobe_ssl_write},
     {"ssl_read", uprobe_ssl_read, uretprobe_ssl_read},
     {"ssl_read_ex", uprobe_ssl_read_ex, uretprobe_ssl_read_ex, SIZE_POINTER},
