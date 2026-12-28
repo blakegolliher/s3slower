@@ -2,17 +2,19 @@
 package runner
 
 import (
+	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"os"
-	"os/signal"
 	"reflect"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
+	"sync/atomic"
 	"time"
 
 	"github.com/s3slower/s3slower/internal/config"
@@ -43,11 +45,9 @@ type Config struct {
 	LogPrefix        string // Log file basename prefix; empty defaults to "s3slower".
 	LogMaxSizeMB     int
 	LogMaxBackups    int
-	OutputFormat     string // "table", "simple", "json", "top"
-
-	// Screen settings
-	TableFormat  bool
-	MaxURLLength int
+	LogOwnBackups    bool   // see logger.Config.OwnBackupsOnly
+	OutputFormat     string // a name terminal.ParseOutputMode knows; empty selects "table"
+	MaxURLLength     int
 
 	// Watch settings: when set, only events from these process names
 	// (or client labels such as "boto3") are reported.
@@ -60,6 +60,12 @@ type Config struct {
 	// Config file paths for hot-reload
 	ConfigPath  string
 	TargetsPath string
+
+	// FileSettings is what ConfigPath held when this Config was made from
+	// it. The file may have been saved since; Run then applies the
+	// difference as it does for any later change. Nil means that the file
+	// has not been read before.
+	FileSettings *config.AppConfig
 
 	// MetricsOptionalLabels lists high-cardinality Prometheus labels
 	// (bucket, endpoint) that operators have opted into. Empty by default.
@@ -86,15 +92,18 @@ func DefaultConfig() Config {
 		PrometheusPort:  9000,
 		PrometheusHosts: []string{"::"},
 		OutputFormat:    "table",
-		TableFormat:     true,
 		MaxURLLength:    50,
 	}
 }
 
 // Runner manages the s3slower execution.
+//
+// config and what New sets up from it do not change afterwards. What a reload
+// of a config file can change is debug, which is atomic, and the fields under
+// mu. mu is never held while the target watcher or the pipeline is called:
+// both wait for goroutines that call back into the Runner.
 type Runner struct {
-	config   Config
-	pipeline *ebpf.Pipeline
+	config Config
 	// newPipeline builds the tracing pipeline in Run. Tests replace it to
 	// run without the kernel.
 	newPipeline   func(ebpf.PipelineConfig) (*ebpf.Pipeline, error)
@@ -103,14 +112,30 @@ type Runner struct {
 	exporter      *metrics.Exporter
 	metrics       *metrics.Metrics
 	configWatcher *config.ConfigWatcher
+
+	// Used by the event loop only.
+	terminalHealth outputHealth
+	logHealth      outputHealth
+
+	// targetWatcher finds the processes that targets are about. New creates
+	// it if there can be any, Run starts it and Close stops it; a reload
+	// only gives it other targets. It is nil if there is no targets file and
+	// no --watch.
 	targetWatcher *watcher.TargetWatcher
+
+	// watchTargets are the targets made from --watch. They stay whatever
+	// the targets file says.
+	watchTargets []config.TargetConfig
 
 	// s3Endpoints is Config.S3Endpoints, cleaned up.
 	s3Endpoints httputil.Endpoints
 
-	// Mutex for config updates
+	// debug is whether debug messages are printed.
+	debug atomic.Bool
+
 	mu           sync.RWMutex
-	targets      []config.TargetConfig
+	pipeline     *ebpf.Pipeline        // set once it has started
+	targets      []config.TargetConfig // from the file, then watchTargets
 	minLatencyMs uint64
 
 	// targetLabels maps PIDs to their target's Prometheus labels
@@ -124,6 +149,10 @@ type Runner struct {
 	// lastAppCfg is the most recently applied app config, kept so reloads
 	// can warn about changes to settings that only take effect at startup.
 	lastAppCfg *config.AppConfig
+
+	// newLabelsWarned holds the prom_labels keys that a reload brought and
+	// that were reported as needing a restart. Used by reloads only.
+	newLabelsWarned map[string]bool
 
 	// lostWarning makes the hint about a full perf buffer appear once.
 	lostWarning sync.Once
@@ -147,17 +176,40 @@ type Runner struct {
 	// reverse-DNS names, so slow resolvers don't stall startup.
 	localAddrsMu sync.RWMutex
 	localAddrs   map[string]bool
+
+	// background is what New started that Close has to wait for, after
+	// stopBackground has told it to finish.
+	background     sync.WaitGroup
+	stopBackground context.CancelFunc
 }
 
-// New creates a new runner.
-func New(cfg Config) (*Runner, error) {
+// New creates a new runner. It opens the request log and watches the config
+// files; Close releases them, whether or not Run was called. If New fails it
+// has released them itself.
+func New(cfg Config) (_ *Runner, err error) {
 	if _, err := ebpf.PerfBufferBytes(cfg.PerfBufferKB); err != nil {
 		return nil, err
 	}
+	if _, err := ebpf.LatencyUs(cfg.MinLatencyMs); err != nil {
+		return nil, err
+	}
+	if cfg.Mode == "" {
+		cfg.Mode = string(ebpf.ProbeModeAuto)
+	}
+	if _, ok := ebpf.ParseProbeMode(cfg.Mode); !ok {
+		return nil, fmt.Errorf("unknown probe mode %q", cfg.Mode)
+	}
+	if cfg.OutputFormat == "" {
+		cfg.OutputFormat = "table"
+	}
+	outputMode, ok := terminal.ParseOutputMode(cfg.OutputFormat)
+	if !ok {
+		return nil, fmt.Errorf("unknown output format %q", cfg.OutputFormat)
+	}
 
-	hn, err := os.Hostname()
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "warning: failed to read hostname: %v\n", err)
+	hn, hostErr := os.Hostname()
+	if hostErr != nil {
+		fmt.Fprintf(os.Stderr, "warning: failed to read hostname: %v\n", hostErr)
 	}
 	r := &Runner{
 		config:       cfg,
@@ -165,7 +217,19 @@ func New(cfg Config) (*Runner, error) {
 		minLatencyMs: cfg.MinLatencyMs,
 		localAddrs:   collectLocalAddrsFast(hn),
 	}
-	go r.resolveLocalAddrsBackground()
+	r.debug.Store(cfg.Debug)
+	defer func() {
+		if err != nil {
+			err = errors.Join(err, r.Close())
+		}
+	}()
+	background, cancel := context.WithCancel(context.Background())
+	r.stopBackground = cancel
+	r.background.Add(1)
+	go func() {
+		defer r.background.Done()
+		r.resolveLocalAddrs(background)
+	}()
 
 	var rejected []string
 	r.s3Endpoints, rejected = httputil.NewEndpoints(cfg.S3Endpoints)
@@ -175,19 +239,6 @@ func New(cfg Config) (*Runner, error) {
 
 	// Set up terminal output
 	if cfg.EnableTerminal {
-		outputMode := terminal.OutputModeTable
-		switch cfg.OutputFormat {
-		case "json":
-			outputMode = terminal.OutputModeJSON
-		case "simple":
-			outputMode = terminal.OutputModeSimple
-		case "top":
-			outputMode = terminal.OutputModeTop
-		default:
-			if !cfg.TableFormat {
-				outputMode = terminal.OutputModeSimple
-			}
-		}
 		r.terminal = terminal.NewWriter(os.Stdout, outputMode, cfg.MaxURLLength)
 	}
 
@@ -202,35 +253,37 @@ func New(cfg Config) (*Runner, error) {
 			Prefix:     prefix,
 			MaxSizeMB:  cfg.LogMaxSizeMB,
 			MaxBackups: cfg.LogMaxBackups,
+
+			OwnBackupsOnly: cfg.LogOwnBackups,
 		}
 		l, err := logger.NewRotatingLogger(logCfg)
-		if err != nil {
-			// Non-fatal: warn and continue without logging
-			fmt.Fprintf(os.Stderr, "warning: failed to create logger: %v\n", err)
-		} else {
+		switch {
+		case err == nil:
 			r.logger = l
+		case r.terminal == nil && !cfg.EnablePrometheus:
+			return nil, fmt.Errorf("%w: %s: %w", errNoOutput, logName, err)
+		default:
+			fmt.Fprintf(os.Stderr, "warning: no %s will be written: %v\n", logName, err)
 		}
 	}
 
-	// Set up config watcher for hot-reload
-	if cfg.ConfigPath != "" || cfg.TargetsPath != "" {
-		cw, err := config.NewConfigWatcher(cfg.ConfigPath, cfg.TargetsPath)
+	// Set up config watcher for hot-reload. What the caller has read from a
+	// pipe, as with --config <(...), cannot be read again.
+	configPath := cfg.ConfigPath
+	if info, err := os.Stat(configPath); err == nil && !info.Mode().IsRegular() && cfg.FileSettings != nil {
+		configPath = ""
+	}
+	if configPath != "" || cfg.TargetsPath != "" {
+		cw, err := config.NewConfigWatcher(configPath, cfg.TargetsPath)
 		if err != nil {
-			// Non-fatal: warn and continue without hot-reload
-			fmt.Fprintf(os.Stderr, "warning: failed to create config watcher: %v\n", err)
-		} else {
-			r.configWatcher = cw
-
-			// Set up callbacks
-			cw.OnAppConfigChange(r.handleAppConfigChange)
-			cw.OnTargetsChange(r.handleTargetsChange)
-			r.lastAppCfg = cw.AppConfig()
-
-			// Load initial targets
-			if targets := cw.Targets(); targets != nil {
-				r.targets = targets
-			}
+			// Not fatal: it is used once it has been corrected.
+			fmt.Fprintf(os.Stderr, "warning: going on without a config file: %v\n", err)
 		}
+		r.configWatcher = cw
+		cw.OnAppConfigChange(r.handleAppConfigChange)
+		cw.OnTargetsChange(r.handleTargetsChange)
+		r.lastAppCfg = cmp.Or(cfg.FileSettings, cw.AppConfig())
+		r.targets = cw.Targets()
 	}
 
 	// Convert --watch process names into target configs and the event filter
@@ -242,12 +295,13 @@ func New(cfg Config) (*Runner, error) {
 				continue
 			}
 			r.watch[truncateComm(proc)] = true
-			r.targets = append(r.targets, config.TargetConfig{
+			r.watchTargets = append(r.watchTargets, config.TargetConfig{
 				ID:         "watch-" + proc,
 				MatchType:  config.MatchTypeComm,
 				MatchValue: proc,
 			})
 		}
+		r.targets = slices.Concat(r.targets, r.watchTargets)
 	}
 
 	// Set up Prometheus metrics (after targets are loaded for label collection).
@@ -266,8 +320,10 @@ func New(cfg Config) (*Runner, error) {
 		r.metrics = r.exporter.Metrics()
 	}
 
-	// Set up target watcher for process monitoring
-	if len(r.targets) > 0 {
+	// Set up target watcher for process monitoring. A targets file without
+	// any gets one too, for the targets a reload may bring; it does nothing
+	// until then.
+	if len(r.targets) > 0 || (r.configWatcher != nil && cfg.TargetsPath != "") {
 		r.targetWatcher = watcher.NewTargetWatcher(r.targets, r.onProcessAttach)
 		r.targetWatcher.SetDetachCallback(r.onProcessDetach)
 	}
@@ -275,30 +331,34 @@ func New(cfg Config) (*Runner, error) {
 	return r, nil
 }
 
-// onProcessAttach is called when a matching process is found by the target watcher.
+// onProcessAttach is called when a matching process is found by the target
+// watcher, and again when a reload gives the process another target.
 // Probes are attached globally (not per-process). The watcher provides process
 // identification for Prometheus label enrichment and PID-based filtering.
 func (r *Runner) onProcessAttach(pid int, comm string, target *config.TargetConfig) {
 	r.debugf("Matched process: pid=%d comm=%s target=%s",
 		pid, comm, target.ID)
 
-	fmt.Fprintf(os.Stderr, "Detected S3 client: %s (PID %d, target: %s)\n",
+	event.Messagef("Detected S3 client: %s (PID %d, target: %s)",
 		comm, pid, target.ID)
 
-	// Store the target association for label enrichment
-	if len(target.PromLabels) > 0 {
-		r.mu.Lock()
-		if r.targetLabels == nil {
-			r.targetLabels = make(map[uint32]map[string]string)
-		}
-		r.targetLabels[uint32(pid)] = target.PromLabels
-		r.mu.Unlock()
+	// Store the target association for label enrichment. The process may
+	// have labels of the target it had before.
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(target.PromLabels) == 0 {
+		delete(r.targetLabels, uint32(pid))
+		return
 	}
+	if r.targetLabels == nil {
+		r.targetLabels = make(map[uint32]map[string]string)
+	}
+	r.targetLabels[uint32(pid)] = target.PromLabels
 }
 
-// onProcessDetach is invoked by the target watcher's CleanupExited path when
-// a PID is no longer present in /proc. It releases any per-PID label entry so
-// the map does not grow unbounded and recycled PIDs do not inherit stale
+// onProcessDetach is called by the target watcher when a process is gone or
+// no longer matches any target. It releases any per-PID label entry so the
+// map does not grow unbounded and recycled PIDs do not inherit stale
 // Prometheus labels from a prior process.
 func (r *Runner) onProcessDetach(pid int) {
 	r.mu.Lock()
@@ -307,89 +367,8 @@ func (r *Runner) onProcessDetach(pid int) {
 	r.debugf("Detached: pid=%d", pid)
 }
 
-// handleAppConfigChange is called when the app config file changes.
-// Only min_latency_ms and debug take effect at runtime; everything else
-// (prometheus, file, screen, pid) is wired up once at startup, so changes
-// there get an explicit "restart required" warning instead of silence.
-func (r *Runner) handleAppConfigChange(cfg *config.AppConfig) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-
-	// React to an edit of min_latency_ms in the file, not to a difference
-	// between the file and the running value: --min-latency on the command
-	// line has to survive a reload that changed some other setting. Zero is
-	// a valid new value and clears the filter.
-	if prev := r.lastAppCfg; prev == nil || prev.MinLatencyMs != cfg.MinLatencyMs {
-		newLatency := uint64(max(cfg.MinLatencyMs, 0))
-		if newLatency != r.minLatencyMs {
-			r.minLatencyMs = newLatency
-			// The filter runs in the kernel, so the running tracer has to
-			// be told; remembering the number here is not enough.
-			if r.pipeline != nil {
-				r.pipeline.SetMinLatency(newLatency)
-			}
-			fmt.Fprintf(os.Stderr, "Updated min latency to %dms\n", newLatency)
-		}
-	}
-
-	if cfg.Debug != r.config.Debug {
-		r.config.Debug = cfg.Debug
-		fmt.Fprintf(os.Stderr, "Debug mode: %v\n", cfg.Debug)
-	}
-
-	// Warn about changes that cannot be hot-reloaded.
-	if prev := r.lastAppCfg; prev != nil {
-		warnStatic := func(section string) {
-			fmt.Fprintf(os.Stderr, "warning: %s settings changed in config file; restart s3slower to apply\n", section)
-		}
-		if !reflect.DeepEqual(prev.Prometheus, cfg.Prometheus) {
-			warnStatic("prometheus")
-		}
-		if prev.File != cfg.File {
-			warnStatic("file")
-		}
-		if prev.Screen != cfg.Screen {
-			warnStatic("screen")
-		}
-		if prev.PerfBufferKB != cfg.PerfBufferKB {
-			warnStatic("perf_buffer_kb")
-		}
-		if prev.PID != cfg.PID {
-			warnStatic("pid")
-		}
-	}
-	r.lastAppCfg = cfg
-}
-
-// handleTargetsChange is called when the targets config file changes.
-func (r *Runner) handleTargetsChange(targets []config.TargetConfig) {
-	r.mu.Lock()
-	r.targets = targets
-	tw := r.targetWatcher
-	r.mu.Unlock()
-
-	fmt.Fprintf(os.Stderr, "Updated targets: %d configured\n", len(targets))
-
-	// Print target IDs for visibility
-	for _, t := range targets {
-		fmt.Fprintf(os.Stderr, "  - %s (match: %s=%s)\n",
-			t.ID, t.MatchType, t.MatchValue)
-	}
-
-	// Update the target watcher with new targets
-	if tw != nil {
-		tw.UpdateTargets(targets)
-	} else if len(targets) > 0 {
-		// Create a new target watcher if we didn't have one
-		r.mu.Lock()
-		r.targetWatcher = watcher.NewTargetWatcher(targets, r.onProcessAttach)
-		r.targetWatcher.SetDetachCallback(r.onProcessDetach)
-		r.targetWatcher.Start()
-		r.mu.Unlock()
-	}
-}
-
-// Targets returns the current target configurations.
+// Targets returns the current target configurations: those of the targets
+// file, then those made from --watch.
 func (r *Runner) Targets() []config.TargetConfig {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
@@ -413,8 +392,6 @@ func prometheusAddrs(cfg Config) []string {
 	addrs := make([]string, 0, len(hosts))
 	seen := make(map[string]bool, len(hosts))
 	for _, host := range hosts {
-		// A literal IPv6 address may be written with its brackets.
-		host = strings.TrimSuffix(strings.TrimPrefix(host, "["), "]")
 		addr := net.JoinHostPort(host, strconv.Itoa(cfg.PrometheusPort))
 		if !seen[addr] {
 			seen[addr] = true
@@ -424,7 +401,8 @@ func prometheusAddrs(cfg Config) []string {
 	return addrs
 }
 
-// Run starts the tracer and runs until interrupted.
+// Run starts the tracer and runs until ctx ends or something fails. It cannot
+// return while a write to the terminal is stuck: who ends ctx has to see to that.
 func (r *Runner) Run(ctx context.Context) error {
 	// Take the metrics addresses first. A port that something else holds
 	// is a setting to correct, and is better found here than after the
@@ -434,23 +412,21 @@ func (r *Runner) Run(ctx context.Context) error {
 			return fmt.Errorf("prometheus exporter: %w (set prometheus.prom_exporter_host and "+
 				"prom_exporter_port in the config file, or --host and --port)", err)
 		}
+		// That an address could not be let go of makes no difference any more.
+		defer func() { _ = r.exporter.Stop() }()
 	}
 
 	// Start target watcher for process detection
 	if r.targetWatcher != nil {
 		if err := r.targetWatcher.Start(); err != nil {
-			fmt.Fprintf(os.Stderr, "warning: failed to start target watcher: %v\n", err)
-		} else {
-			defer r.targetWatcher.Stop()
-			fmt.Fprintf(os.Stderr, "Watching for %d target processes\n", len(r.targets))
+			fmt.Fprintf(os.Stderr, "warning: failed to look for target processes: %v\n", err)
+		} else if n := len(r.Targets()); n > 0 {
+			fmt.Fprintf(os.Stderr, "Watching for %d target processes\n", n)
 		}
+		defer r.targetWatcher.Stop()
 	}
 
-	// Convert mode string to ProbeMode
-	mode, known := ebpf.ParseProbeMode(r.config.Mode)
-	if !known && r.config.Mode != "" {
-		fmt.Fprintf(os.Stderr, "warning: unknown probe mode %q, using auto\n", r.config.Mode)
-	}
+	mode, _ := ebpf.ParseProbeMode(r.config.Mode) // New has checked it
 
 	// Create pipeline configuration
 	pipelineCfg := ebpf.PipelineConfig{
@@ -459,7 +435,7 @@ func (r *Runner) Run(ctx context.Context) error {
 		MinLatencyMs: r.config.MinLatencyMs,
 		LibraryPath:  r.config.LibraryPath,
 		BufferSize:   1000,
-		Debug:        r.config.Debug,
+		Debug:        r.debug.Load(),
 		PerfBufferKB: r.config.PerfBufferKB,
 		S3Endpoints:  r.s3Endpoints,
 	}
@@ -483,6 +459,9 @@ func (r *Runner) Run(ctx context.Context) error {
 		return tracerUnavailable(err)
 	}
 	defer pipeline.Stop()
+	if ctx.Err() != nil {
+		return nil // attaching takes a while; nothing has been said yet
+	}
 	r.mu.Lock()
 	r.pipeline = pipeline
 	r.mu.Unlock()
@@ -492,6 +471,9 @@ func (r *Runner) Run(ctx context.Context) error {
 	// running pipeline. Edits made since the file was first read are not
 	// lost: the file has been watched since New and they are still queued.
 	if r.configWatcher != nil {
+		if latest := r.configWatcher.AppConfig(); latest != nil && !reflect.DeepEqual(latest, r.lastAppCfg) {
+			r.handleAppConfigChange(latest)
+		}
 		r.configWatcher.Start()
 		defer r.configWatcher.Stop()
 	}
@@ -502,191 +484,95 @@ func (r *Runner) Run(ctx context.Context) error {
 	if r.config.TargetPID > 0 {
 		fmt.Fprintf(os.Stderr, "  Target PID: %d\n", r.config.TargetPID)
 	}
-	if r.config.MinLatencyMs > 0 {
-		fmt.Fprintf(os.Stderr, "  Min latency: %dms\n", r.config.MinLatencyMs)
+	if ms := r.MinLatencyMs(); ms > 0 {
+		fmt.Fprintf(os.Stderr, "  Min latency: %dms\n", ms)
 	}
 	if r.logger != nil {
 		fmt.Fprintf(os.Stderr, "  Logging to: %s\n", r.config.LogDir)
 	}
 	fmt.Fprintln(os.Stderr)
 
-	// Write headers
+	r.writeHeaders()
+	defer r.summarizeOutputs()
 	if r.terminal != nil {
-		r.terminal.WriteHeader()
 		r.terminal.Start()
 		defer r.terminal.Stop()
 	}
-	if r.logger != nil {
-		r.logger.WriteHeader()
+
+	var metricsServer <-chan error // never ready if there is none
+	if r.config.EnablePrometheus && r.exporter != nil {
+		metricsServer = r.startPrometheusServer()
 	}
 
-	// Start Prometheus server if enabled
-	if r.config.EnablePrometheus && r.metrics != nil {
-		go r.startPrometheusServer()
-	}
-
-	if r.config.Debug {
+	if r.debug.Load() {
 		stats := pipeline.Stats()
 		r.debugf("Active probes: %d", stats.TracerStats.ActiveProbes)
-		r.debugf("Target watcher: %v (%d targets)", r.targetWatcher != nil, len(r.targets))
+		r.debugf("Target watcher: %v (%d targets)", r.targetWatcher != nil, len(r.Targets()))
 		r.debugf("Terminal: %v, Logger: %v, Prometheus: %v",
 			r.terminal != nil, r.logger != nil, r.exporter != nil)
 	}
 
-	// Start periodic cleanup of stale PIDs and in-flight requests
+	// Forget processes that have ended. Requests that were never answered need
+	// no such care: the kernel map they are in drops the oldest when it is full.
 	cleanupTicker := time.NewTicker(30 * time.Second)
 	defer cleanupTicker.Stop()
-
-	// Set up signal handling
-	sigCh := make(chan os.Signal, 1)
-	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
-	defer signal.Stop(sigCh)
 
 	// Main event loop
 	for {
 		select {
 		case <-ctx.Done():
-			fmt.Fprintln(os.Stderr, "\nShutting down...")
+			lastWords("\nShutting down...")
 			return nil
 
-		case <-sigCh:
-			fmt.Fprintln(os.Stderr, "\nReceived interrupt, shutting down...")
-			return nil
+		case err := <-metricsServer:
+			// Someone relies on the metrics. That they are gone has to
+			// show, as it does if they cannot be served at start.
+			return fmt.Errorf("the prometheus exporter has stopped: %w", err)
 
 		case <-cleanupTicker.C:
-			r.mu.RLock()
-			tw := r.targetWatcher
-			r.mu.RUnlock()
-			if tw != nil {
-				tw.CleanupExited()
-				r.debugf("Cleanup: %d attached PIDs", len(tw.GetAttached()))
+			if r.targetWatcher != nil {
+				r.targetWatcher.CleanupExited()
+				r.debugf("Cleanup: %d attached PIDs", len(r.targetWatcher.GetAttached()))
 			}
 
 		case evt, ok := <-pipeline.Events():
 			if !ok {
 				return nil
 			}
-			r.handleEvent(evt)
+			if err := r.handleEvent(evt); err != nil {
+				return err
+			}
 		}
 	}
 }
 
-// handleEvent processes a single event.
-func (r *Runner) handleEvent(evt *event.S3Event) {
-	r.debugf("Event: pid=%d method=%s op=%s bucket=%s endpoint=%s s3=%v latency=%.2fms",
-		evt.PID, evt.Method, evt.Operation, evt.Bucket, evt.Endpoint, evt.IsS3Traffic, evt.LatencyMs)
-
-	if len(r.watch) > 0 && !r.watch[evt.Comm] && !r.watch[evt.Process] && !r.watch[evt.ClientType] {
-		return
-	}
-
-	// Skip clearly non-HTTP traffic (no method, no bucket, no S3 markers)
-	if evt.Bucket == "" && evt.Operation == "UNKNOWN" && !evt.IsS3Traffic {
-		return
-	}
-
-	// Check against current min latency filter (from hot-reload)
-	minLatency := r.MinLatencyMs()
-	if minLatency > 0 && evt.LatencyMs < float64(minLatency) {
-		return // Skip events below the threshold
-	}
-
-	// Filter non-S3 traffic. The BPF captures ALL HTTP traffic system-wide
-	// including Prometheus scrapes, Grafana queries, OTel pushes, dnf, health checks.
-	if !r.isLikelyS3Event(evt) {
-		return
-	}
-
-	// Write to terminal
-	if r.terminal != nil {
-		r.terminal.WriteEvent(evt)
-	}
-
-	// Write to log file
-	if r.logger != nil {
-		r.logger.WriteEvent(evt)
-	}
-
-	// Record Prometheus metrics
-	if r.metrics != nil {
-		labels := map[string]string{
-			"comm":         evt.ClientType,
-			"s3_operation": string(evt.Operation),
-		}
-		for _, k := range r.optionalLabelKeys {
-			switch k {
-			case "bucket":
-				labels["bucket"] = evt.Bucket
-			case "endpoint":
-				labels["endpoint"] = evt.Endpoint
-			}
-		}
-
-		// Pre-fill every registered extra-label key so the call to
-		// CounterVec.With below never panics with cardinality mismatch.
-		// Events from PIDs not in targetLabels (startup race, non-target
-		// traffic that slips past isLikelyS3Event, or a target without
-		// its own prom_labels) get empty strings for the missing keys.
-		r.mu.RLock()
-		perPID := r.targetLabels[evt.PID]
-		for _, k := range r.extraLabelKeys {
-			if v, ok := perPID[k]; ok {
-				labels[k] = v
-			} else {
-				labels[k] = ""
-			}
-		}
-		r.mu.RUnlock()
-
-		r.metrics.RecordRequest(
-			labels,
-			evt.LatencyMs,
-			int64(evt.RequestSize),
-			int64(evt.ResponseSize),
-			evt.IsError,
-			evt.StatusCode,
-		)
+// lastWords prints a message at the end, for which it takes a second at most:
+// if the terminal takes nothing any more and nothing else is being printed,
+// s3slower can still end in order.
+func lastWords(message string) {
+	printed := make(chan struct{})
+	go func() {
+		defer close(printed)
+		fmt.Fprintln(os.Stderr, message)
+	}()
+	select {
+	case <-printed:
+	case <-time.After(time.Second):
 	}
 }
 
-// startPrometheusServer starts the Prometheus HTTP server.
-func (r *Runner) startPrometheusServer() {
-	if r.exporter == nil {
-		return
-	}
+// startPrometheusServer serves the metrics on the addresses that are listened
+// on, until the exporter is stopped. If it stops for another reason, the
+// channel it returns receives that.
+func (r *Runner) startPrometheusServer() <-chan error {
 	fmt.Fprintf(os.Stderr, "Prometheus metrics on %s\n", strings.Join(r.exporter.Addrs(), ", "))
-	if err := r.exporter.Start(); err != nil {
-		fmt.Fprintf(os.Stderr, "Prometheus server error: %v\n", err)
-	}
-}
-
-// isLikelyS3Event determines if an event is real S3 traffic vs internal HTTP noise.
-// With a 512-byte BPF capture buffer, x-amz-* headers are visible for all known
-// S3 clients. Traffic without these markers is almost certainly non-S3 HTTP.
-func (r *Runner) isLikelyS3Event(evt *event.S3Event) bool {
-	// x-amz-* or AWS4-HMAC-SHA256 headers found = definitely S3
-	if evt.IsS3Traffic {
-		return true
-	}
-	// UNKNOWN operation = parser couldn't map to any S3 op (e.g., OTel POST /v1/metrics)
-	if evt.Operation == "UNKNOWN" {
-		return false
-	}
-	// Known S3 operation but no x-amz headers in buffer.
-	// Could be S3 with extremely long headers pushing x-amz past 512 bytes,
-	// or non-S3 HTTP whose path happens to look like an S3 operation
-	// (e.g., GET /rocky/... from dnf, GET /api/... from Grafana).
-	if evt.Endpoint == "" {
-		return false
-	}
-	// Reject traffic to this machine (Prometheus, Grafana, health checks)
-	if r.isLocalEndpoint(evt.Endpoint) {
-		return false
-	}
-	// Without S3 markers, only trust requests to IP-addressed endpoints.
-	// On-prem S3 endpoints use IPs (e.g., 192.0.2.10); non-S3 noise
-	// targets DNS hostnames (mirrors.rit.edu, pypi.org, etc.).
-	return httputil.IsIPAddress(evt.Endpoint)
+	failed := make(chan error, 1)
+	go func() {
+		if err := r.exporter.Serve(); err != nil {
+			failed <- err
+		}
+	}()
+	return failed
 }
 
 // filterReservedLabels drops target prom_labels keys that collide with
@@ -712,29 +598,6 @@ func truncateComm(name string) string {
 		return name[:maxComm]
 	}
 	return name
-}
-
-// recordDrop is told about every event that was lost before it could be
-// reported. It counts them for Prometheus and, the first time the kernel
-// perf buffer overflows, says which setting to raise: without that, someone
-// watching the terminal has no way to know requests are missing.
-func (r *Runner) recordDrop(reason string, count uint64) {
-	if r.metrics != nil {
-		r.metrics.RecordDrop(reason, count)
-	}
-	if reason != metrics.DropReasonPerfLost || count == 0 {
-		return
-	}
-	r.lostWarning.Do(func() {
-		size := r.config.PerfBufferKB
-		if size == 0 {
-			size = ebpf.DefaultPerfBufferKB
-		}
-		fmt.Fprintf(os.Stderr, "warning: some requests are not being reported: the kernel perf buffer "+
-			"(%d KiB per CPU) filled up faster than it was read. Raise --perf-buffer-kb or perf_buffer_kb "+
-			"and restart. This is shown once; %s counts every lost event.\n",
-			size, "s3slower_events_dropped_total")
-	})
 }
 
 // tracerUnavailable explains a failure to load or attach the eBPF programs.
@@ -769,93 +632,36 @@ func validateOptionalLabels(requested []string) []string {
 	return out
 }
 
-// collectLocalAddrsFast returns the set of self-identifying addresses that
-// can be gathered without hitting DNS: loopback, the resolved hostname, and
-// every interface IP. Reverse-DNS names are added later by
-// resolveLocalAddrsBackground so a slow resolver never delays startup.
-func collectLocalAddrsFast(hostname string) map[string]bool {
-	addrs := map[string]bool{
-		"127.0.0.1": true,
-		"::1":       true,
-		"localhost": true,
-	}
-	if hostname != "" {
-		addrs[hostname] = true
-	}
-	if ifaces, err := net.InterfaceAddrs(); err == nil {
-		for _, a := range ifaces {
-			if ipNet, ok := a.(*net.IPNet); ok {
-				addrs[ipNet.IP.String()] = true
-			}
-		}
-	}
-	return addrs
-}
-
-// resolveLocalAddrsBackground augments r.localAddrs with reverse-DNS names
-// for every local IP (e.g. 192.0.2.10 -> host1.example.com).
-// Called once from New in its own goroutine; safe to skip failures.
-func (r *Runner) resolveLocalAddrsBackground() {
-	r.localAddrsMu.RLock()
-	ips := make([]string, 0, len(r.localAddrs))
-	for a := range r.localAddrs {
-		ips = append(ips, a)
-	}
-	r.localAddrsMu.RUnlock()
-
-	for _, ip := range ips {
-		names, err := net.LookupAddr(ip)
-		if err != nil {
-			continue
-		}
-		r.localAddrsMu.Lock()
-		for _, name := range names {
-			r.localAddrs[strings.TrimSuffix(name, ".")] = true
-		}
-		r.localAddrsMu.Unlock()
-	}
-}
-
-// isLocalEndpoint checks if an endpoint (host or host:port) belongs to
-// this machine. Uses net.SplitHostPort so IPv6 literals like "[::1]:9000",
-// "::1", and "fe80::1" are handled correctly — collectLocalAddrsFast
-// stores unbracketed forms, so a naive strings.LastIndex(":") split
-// misses every IPv6 case.
-func (r *Runner) isLocalEndpoint(endpoint string) bool {
-	host := endpoint
-	if h, _, err := net.SplitHostPort(endpoint); err == nil {
-		host = h
-	}
-	host = strings.Trim(host, "[]")
-	r.localAddrsMu.RLock()
-	defer r.localAddrsMu.RUnlock()
-	return r.localAddrs[host]
-}
-
 // debugf prints a debug message if debug mode is enabled.
 func (r *Runner) debugf(format string, args ...interface{}) {
-	if r.config.Debug {
-		fmt.Fprintf(os.Stderr, "[DEBUG] "+format+"\n", args...)
+	if r.debug.Load() {
+		event.Messagef("[DEBUG] "+format, args...)
 	}
 }
 
-// Close cleans up resources.
+// Close releases everything New acquired and waits for what it started. It
+// must not be called before Run, if that was called, has returned. Calling it
+// again does nothing. The error is that of the request log, whose last lines
+// may not be on disk.
 func (r *Runner) Close() error {
+	if r.stopBackground != nil {
+		r.stopBackground()
+	}
+	r.background.Wait()
 	if r.exporter != nil {
-		r.exporter.Stop()
+		_ = r.exporter.Stop()
+	}
+	// The config watcher first: it hands targets to the other.
+	if r.configWatcher != nil {
+		r.configWatcher.Stop()
 	}
 	if r.targetWatcher != nil {
 		r.targetWatcher.Stop()
 	}
-	if r.configWatcher != nil {
-		r.configWatcher.Stop()
-	}
-	if r.pipeline != nil {
-		r.pipeline.Stop()
-	}
 	if r.logger != nil {
-		r.logger.Sync()
-		r.logger.Close()
+		if err := errors.Join(r.logger.Sync(), r.logger.Close()); err != nil {
+			return fmt.Errorf("%s: %w", logName, err)
+		}
 	}
 	return nil
 }

@@ -118,6 +118,14 @@ def report(directory, name):
         if cells != ["-", "-"]:
             note = HTTPS[client][1] if client in HTTPS else "(not run: over http, " + HTTP_ONLY[client] + ")"
             print(f"   {client:14s} {cells[0]:28s} {cells[1]:28s} {note}")
+    # A client that is not installed is passed over when the test runs, so what
+    # did not run is said here: "all as expected" is of the others.
+    ran = [c for c in ORDER if any(outcome(directory, c, s)[0] for s in ("http", "https"))]
+    print(f"   ran: {', '.join(ran) or 'nothing'}")
+    missing = [c for c in ORDER if c not in ran]
+    if missing:
+        print(f"   DID NOT RUN: {', '.join(missing)}")
+    wrong += not ran
     dropped = 0
     for line in open(os.path.join(directory, "metrics.txt"), errors="replace") if os.path.exists(os.path.join(directory, "metrics.txt")) else []:
         if line.startswith("s3slower_events_dropped_total"):

@@ -7,14 +7,14 @@ S3Slower is an eBPF-based tracer that measures the latency of every S3 request l
 ## Why S3Slower
 
 - **Zero client instrumentation.** No SDK wrappers, no proxies, no code changes. Attach it to a host and it starts measuring.
-- **Works with most S3 clients as they are.** It hooks the host's OpenSSL, GnuTLS and NSS, the AWS Common Runtime's s2n-tls and Go's native `crypto/tls`, which covers the AWS CLI, Boto3, curl, `s3cmd` and the Go tools. Java and Node.js do their own TLS and are seen over plain HTTP only: see [which clients are traced](#which-clients-are-traced).
+- **Works with most S3 clients as they are.** It hooks the host's OpenSSL, GnuTLS and NSS, the AWS Common Runtime's s2n-tls and Go's native `crypto/tls`, which covers the AWS CLI, Boto3, curl, `s3cmd` and the Go tools. Java does its own TLS and is seen over plain HTTP only; for Node.js it depends on whose build it is: see [which clients are traced](#which-clients-are-traced).
 - **Real request latency, not synthetic probes.** You see what your actual workload experiences, bucket by bucket, operation by operation.
 - **Low-cardinality Prometheus metrics by default.** Ships production-safe labels out of the box, with opt-in bucket/endpoint dimensions when you want them.
 - **Runs as a systemd service.** Install the RPM, start the service, scrape the metrics endpoint. That's the whole deployment.
 
 ## Deploy
 
-**1. Install the package.** It sets up the `s3slower` user, drops the config in `/etc/s3slower/`, and enables the systemd unit at boot.
+**1. Install the package.** It puts the config in `/etc/s3slower/` and enables the systemd unit at boot. The service runs as root, which eBPF needs.
 
 ```bash
 sudo dnf install ./s3slower-*.rpm      # RHEL, Rocky, AlmaLinux, Fedora, Amazon Linux
@@ -41,7 +41,7 @@ That's it. S3Slower is now tracing every S3 request on the host and exposing met
 
 ## Configure
 
-Edit `/etc/s3slower/s3slower.yaml`. `min_latency_ms` and `debug` are hot-reloaded on save; everything else needs `sudo systemctl restart s3slower`.
+Edit `/etc/s3slower/s3slower.yaml`. `min_latency_ms` and `debug` are hot-reloaded on save; everything else needs `sudo systemctl restart s3slower`. A file that is empty or does not parse is reported and leaves the running settings as they were; to go back to the defaults, write `{}` in it.
 
 ```yaml
 min_latency_ms: 0             # Only capture requests slower than this
@@ -106,7 +106,7 @@ prometheus:
 
 An interface is named by its address. `"::"` already covers IPv4, so do not list `"0.0.0.0"` beside it. On the command line the same is `--host 127.0.0.1,10.0.0.5 --port 9000`.
 
-If an address or the port cannot be had, s3slower says which and does not start; under systemd it tries again every 10 seconds and the reason is in `journalctl -u s3slower`. Port 9000 is also MinIO's default: on a host that runs MinIO, give one of the two another port.
+If an address or the port cannot be had, s3slower says which and does not start; under systemd it tries again every 10 seconds, five times in all, and the reason is in `journalctl -u s3slower`. After that it stays stopped until you start it; within the next ten minutes that takes a `systemctl reset-failed s3slower` first. Port 9000 is also MinIO's default: on a host that runs MinIO, give one of the two another port.
 
 ### Request log
 
@@ -126,7 +126,7 @@ Versions up to 2.2.0 wrote the whole query string to a log every local user coul
 | `s3slower_request_bytes_total` | Counter | Upload payload bytes (request bodies) |
 | `s3slower_response_bytes_total` | Counter | Download payload bytes (response bodies) |
 | `s3slower_response_status_total` | Counter | Responses by HTTP status code and `s3_operation` |
-| `s3slower_events_dropped_total` | Counter | Events dropped before export (`reason=perf_lost` for kernel-ring overflow, `channel_full` for userspace back-pressure) |
+| `s3slower_events_dropped_total` | Counter | Events dropped before export (`reason=perf_lost` for kernel-ring overflow, `channel_full` for userspace back-pressure, `malformed` for a sample that could not be read, which should never happen) |
 
 **Labels.** The always-on core is `comm` and `s3_operation`. `comm` is the client: `awscli`, `boto3`, `elbencho`, `warp`, `mc` or `s3cmd` for recognized tools, otherwise the process name (`java`, `s5cmd`, ...). The scrape-injected `instance` label identifies the host. Two more labels are opt-in because they can explode cardinality on multi-tenant workloads:
 
@@ -150,6 +150,8 @@ A GET with a `Range` header (or a 206 response) is `GET_OBJECT_RANGE`. The opera
 **What latency means.** For GETs, latency is time to first byte: from the request leaving the client to the first bytes of the response. For PUTs and multipart parts it runs from the request head to the response, so it includes uploading the body; an interim `100 Continue` is not taken for the response. Time the client spends before it writes the request or after it reads the response is not included, so a client's own timing of the same request can read higher. Only HTTP/1.1 is parsed. Byte counters count payload (bodies), not HTTP headers. Two approximations: responses sent with chunked encoding count only the body bytes that arrive with the response head, and a PUT/POST whose request head is larger than the 2 KB capture with no visible Content-Length reports the size of the write that carried the head.
 
 **What is not seen.** A request is recognised from its first 2048 bytes. One whose request line and `Host` header do not fit in them is not reported, and not counted as dropped: that takes a very long key (S3 allows 1024 bytes, and each non-ASCII byte is three characters on the wire), or a presigned URL that carries a long session token and a long key. A client that sends plain HTTP through `io_uring` is not seen either.
+
+Over plain HTTP, responses can be missed on a host where many threads wait for input at once. The kernel follows only so many calls of `read` at a time, for the whole host: twice as many as there are CPUs, and at least 10. The same goes for `recvfrom`, `readv` and `recvmsg`, each for itself. A request whose response is missed is not reported, and not counted as dropped. HTTPS is not affected.
 
 ### Which clients are traced
 
@@ -234,13 +236,14 @@ Output formats: `--output table` (default), `top`, `simple`, `json`.
 | Flag | Description | Default |
 |------|-------------|---------|
 | `-C, --config` | Config file path | - |
-| `-T, --targets` | Targets file (hot-reloaded) | - |
-| `--prometheus` | Enable Prometheus exporter | false |
+| `-T, --targets` | Targets file (hot-reloaded; `targets: []` removes all of them) | - |
+| `--prometheus` | Enable Prometheus exporter; a `prometheus` section in the config file does as well, unless this is `--prometheus=false` | false |
 | `-p, --port` | Prometheus port | 9000 |
 | `--host` | Address(es) to serve Prometheus metrics on, separated by commas | `::` (every interface) |
 | `--min-latency` | Min latency (ms) to report | 0 |
 | `--watch` | Only report these process names or client labels (e.g. `python3,aws,boto3`) | - |
 | `--mode` | Probe mode: auto, http, openssl, gnutls, nss, s2n, gotls | auto |
+| `--library` | The TLS library or Go program to trace, with a `--mode` other than auto and http | found by itself |
 | `--output` | Output format: table, top, simple, json | table |
 | `--log-dir` | Log directory | /var/log/s3slower |
 | `--no-log` | Disable file logging | false |
@@ -250,7 +253,7 @@ Output formats: `--output table` (default), `top`, `simple`, `json`.
 
 ## Requirements
 
-- Linux kernel 4.4+ with eBPF support
+- Linux kernel 5.6 or later, x86-64
 - Root privileges (eBPF and uprobe attachment)
 - Go clients: built with Go 1.17 or later for x86-64. A symbol table is not needed.
 
@@ -264,4 +267,4 @@ make test
 make rpm        # or: make deb
 ```
 
-After changing `internal/ebpf/bpf/s3slower.c`, regenerate the BPF object with `make generate` (needs `clang`, `bpftool`, and kernel headers that ship libbpf: `kernel-devel` on RHEL-family, `linux-headers-$(uname -r)` on Debian/Ubuntu; override the location with `KERNEL_SRC=...`).
+After changing `internal/ebpf/bpf/s3slower.c`, regenerate the BPF object with `make generate` (needs `clang`, `llvm-strip` or a GNU `strip` that knows BPF objects (`BPF_STRIP=strip`), and kernel headers that ship libbpf: `kernel-devel` on RHEL-family, `linux-headers-$(uname -r)` on Debian/Ubuntu; override the location with `KERNEL_SRC=...`). Then ask a kernel whether it takes the programs, and watch real clients with them; both need root, on a test machine: `go test -exec sudo -run 'TestKernelAcceptsPrograms|TestLive' -v ./internal/ebpf`.

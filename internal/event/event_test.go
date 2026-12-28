@@ -1,7 +1,7 @@
-// Package event provides S3 event processing tests.
 package event
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -533,4 +533,132 @@ func TestParseFromRaw_IsS3Traffic(t *testing.T) {
 			assert.Equal(t, tt.want, e.IsS3Traffic)
 		})
 	}
+}
+
+// These responses have no body whatever their Content-Length says: it is the
+// size of the object the request was about.
+func TestResponsesWithoutABody(t *testing.T) {
+	for _, tc := range []struct {
+		method, status string
+		want           uint64
+	}{
+		{"GET", "304 Not Modified", 0},
+		{"GET", "204 No Content", 0},
+		{"GET", "100 Continue", 0},
+		{"HEAD", "200 OK", 0},
+		{"HEAD", "404 Not Found", 0},
+		{"GET", "200 OK", 1 << 30},
+		{"GET", "206 Partial Content", 1 << 30},
+		{"GET", "404 Not Found", 1 << 30},
+	} {
+		e := S3Event{Method: tc.method}
+		raw := []byte("HTTP/1.1 " + tc.status + "\r\nContent-Length: 1073741824\r\n\r\n")
+		e.ResponseSize = uint64(len(raw))
+		e.ParseStatusCode(raw, nil)
+		assert.Equal(t, tc.want, e.ResponseSize, "%s %s", tc.method, tc.status)
+	}
+}
+
+// Without a length that can be relied on, header bytes must not pass for
+// payload.
+func TestResponseSizeWithoutALength(t *testing.T) {
+	const read = 4096
+	for _, tc := range []struct {
+		name, data string
+		want       uint64
+	}{
+		{"body_after_the_head", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nbody", read - 47},
+		{"head_cut_short", "HTTP/1.1 200 OK\r\nx-amz-id-2: abc", 0},
+		{"length_cut_short", "HTTP/1.1 200 OK\r\nContent-Length: 12", 0},
+		{"negative_length", "HTTP/1.1 200 OK\r\nContent-Length: -1\r\n\r\n", read - 39},
+		{"not_a_response", "\x17\x03\x03 not http", 0},
+		{"unknown_status", "HTTP/1.1 777 ?\r\nContent-Length: 5\r\n\r\n", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := S3Event{Method: "GET", ResponseSize: read}
+			e.ParseStatusCode([]byte(tc.data), nil)
+			assert.Equal(t, tc.want, e.ResponseSize)
+		})
+	}
+}
+
+// An upload of a body that mentions S3's headers is not a request to S3.
+func TestBodyDoesNotMakeARequestS3(t *testing.T) {
+	e := NewS3Event()
+	e.ParseFromRaw([]byte("PUT /b/k HTTP/1.1\r\nHost: svc.example.com\r\nContent-Length: 10\r\n\r\nX-Amz-Date"), nil)
+	assert.False(t, e.IsS3Traffic)
+	assert.Equal(t, uint64(10), e.RequestSize)
+}
+
+// The cost of an event is that of its head, however much body was captured
+// with it and whatever is in it.
+func BenchmarkParseFromRawWithBody(b *testing.B) {
+	head := "PUT /bucket/report.csv HTTP/1.1\r\nHost: s3.lab.example\r\nContent-Length: 2048\r\nx-amz-date: sample\r\n\r\n"
+	for _, tc := range []struct{ name, body string }{
+		{"head_only", ""}, {"text", "x"}, {"line_breaks", "\r\n"},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			data := []byte(head)
+			if tc.body != "" {
+				data = append(data, strings.Repeat(tc.body, (2048-len(head))/len(tc.body))...)
+			}
+			var e S3Event
+			b.ReportAllocs()
+			for b.Loop() {
+				e.ParseFromRaw(data, nil)
+			}
+			if e.RequestSize != 2048 || !e.IsS3Traffic {
+				b.Fatal("the request was not parsed")
+			}
+		})
+	}
+}
+
+// A client may write its head in parts. A first part without the length is
+// all head; a write that was cut off by the capture limit may not be.
+func TestRequestSizeOfAPartialHead(t *testing.T) {
+	head := []byte("PUT /b/k HTTP/1.1\r\nHost: 10.0.0.1:9000\r\n")
+	for write, want := range map[uint64]uint64{uint64(len(head)): 0, 100_000: 100_000} {
+		e := S3Event{RequestSize: write}
+		e.ParseFromRaw(head, nil)
+		assert.Equal(t, want, e.RequestSize)
+	}
+}
+
+// All of a short status line fits in the early bytes, with its end or without
+// the last byte of that.
+func TestEarlyBytesWithTheWholeStatusLine(t *testing.T) {
+	data := []byte("Content-Length: 243\r\n\r\n<Error>")
+	for _, early := range []string{"HTTP/1.1 403 \r\n", "HTTP/1.1 403 No\r\n", "HTTP/1.1 403 Not\r", "HTTP/1.1 403 For"} {
+		e := S3Event{Method: "PUT", ResponseSize: uint64(len(data))}
+		e.ParseStatusCode(data, []byte(early))
+		assert.Equal(t, 403, e.StatusCode, "%q", early)
+		assert.Equal(t, uint64(243), e.ResponseSize, "%q", early)
+	}
+}
+
+// While there is room for more early bytes none are missing: what was read next
+// goes on where they end.
+func TestStatusLineCutBetweenReads(t *testing.T) {
+	const response = "HTTP/1.1 403 Forbidden\r\nContent-Length: 243\r\n\r\n<Error>"
+	for cut := 1; cut < earlyMax; cut++ {
+		data := response[cut:]
+		e := S3Event{Method: "PUT", ResponseSize: uint64(len(data))}
+		e.ParseStatusCode([]byte(data), []byte(response[:cut]))
+		assert.Equal(t, 403, e.StatusCode, "cut at %d", cut)
+		assert.Equal(t, uint64(243), e.ResponseSize, "cut at %d", cut)
+	}
+}
+
+func TestDisplayBytes(t *testing.T) {
+	for method, want := range map[string]uint64{"PUT": 7, "POST": 7, "GET": 9, "HEAD": 9, "DELETE": 9} {
+		assert.Equal(t, want, (&S3Event{Method: method, RequestSize: 7, ResponseSize: 9}).DisplayBytes(), method)
+	}
+	copied := S3Event{Method: "PUT", ResponseSize: 9}
+	assert.Equal(t, uint64(9), copied.DisplayBytes(), "an upload without a body, such as a copy")
+}
+
+func TestClientName(t *testing.T) {
+	assert.Equal(t, "boto3", (&S3Event{ClientType: "boto3", Comm: "python3"}).ClientName())
+	assert.Equal(t, "python3", (&S3Event{Comm: "python3"}).ClientName())
 }

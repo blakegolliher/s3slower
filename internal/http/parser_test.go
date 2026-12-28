@@ -1,4 +1,3 @@
-// Package http provides HTTP request/response parsing tests.
 package http
 
 import (
@@ -16,7 +15,7 @@ func TestParseRequest(t *testing.T) {
 		wantMethod     string
 		wantHost       string
 		wantPath       string
-		wantContentLen int
+		wantContentLen uint64
 	}{
 		// Valid requests
 		{
@@ -172,11 +171,11 @@ func TestParseRequest_Headers(t *testing.T) {
 		r := ParseRequest([]byte("PUT /b/dst HTTP/1.1\r\nx-amz-copy-source: /b/src\r\nContent-Length: 0\r\n\r\n"))
 		assert.True(t, r.CopySource)
 		assert.True(t, r.HasContentLength)
-		assert.Equal(t, 0, r.ContentLength)
+		assert.Equal(t, uint64(0), r.ContentLength)
 	})
 	t.Run("decoded_length_wins_regardless_of_order", func(t *testing.T) {
 		r := ParseRequest([]byte("PUT /b/k HTTP/1.1\r\nX-Amz-Decoded-Content-Length: 1000\r\nContent-Length: 1100\r\n\r\n"))
-		assert.Equal(t, 1000, r.ContentLength)
+		assert.Equal(t, uint64(1000), r.ContentLength)
 		assert.True(t, r.HasContentLength)
 	})
 	t.Run("truncated_head", func(t *testing.T) {
@@ -192,7 +191,7 @@ func TestParseResponse(t *testing.T) {
 		name              string
 		raw               []byte
 		wantStatus        int
-		wantContentLength int
+		wantContentLength uint64
 	}{
 		// Valid responses
 		{name: "200_ok_with_cl", raw: []byte("HTTP/1.1 200 OK\r\nContent-Length: 1024\r\n\r\n"), wantStatus: 200, wantContentLength: 1024},
@@ -214,7 +213,7 @@ func TestParseResponse(t *testing.T) {
 		{name: "malformed_status_code", raw: []byte("HTTP/1.1 ABC OK\r\n\r\n"), wantStatus: 0},
 		{name: "missing_status_code", raw: []byte("HTTP/1.1\r\n\r\n"), wantStatus: 0},
 		{name: "binary_garbage", raw: []byte{0x00, 0xff, 0xfe, 0x80, 0x90, 0xa0}, wantStatus: 0},
-		{name: "partial_response", raw: []byte("HTTP/1.1 20"), wantStatus: 20},
+		{name: "partial_response", raw: []byte("HTTP/1.1 20"), wantStatus: 0},
 		{name: "truncated_http_prefix", raw: []byte("HTTP"), wantStatus: 0},
 	}
 
@@ -237,7 +236,7 @@ func TestParseResponse_HeaderLen(t *testing.T) {
 
 	r = ParseResponse([]byte("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"))
 	assert.True(t, r.HasContentLength)
-	assert.Equal(t, 0, r.ContentLength)
+	assert.Equal(t, uint64(0), r.ContentLength)
 
 	r = ParseResponse([]byte("HTTP/1.1 200 OK\r\nContent-Type: x"))
 	assert.Equal(t, 0, r.HeaderLen, "truncated head has no known header length")
@@ -358,7 +357,7 @@ func TestParseResponse_InterimThenFinal(t *testing.T) {
 	final := "HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\n"
 	r := ParseResponse([]byte(interim + final + "payload"))
 	assert.Equal(t, 200, r.StatusCode)
-	assert.Equal(t, 7, r.ContentLength)
+	assert.Equal(t, uint64(7), r.ContentLength)
 	assert.Equal(t, len(interim)+len(final), r.HeaderLen)
 
 	r = ParseResponse([]byte(interim))

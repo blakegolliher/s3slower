@@ -1,9 +1,10 @@
 package config
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
-	"sync"
+	"strings"
 	"testing"
 	"time"
 )
@@ -70,248 +71,332 @@ targets:
 	}
 }
 
-func TestConfigWatcher_ReloadOnChange(t *testing.T) {
-	if testing.Short() {
-		t.Skip("skipping in short mode")
-	}
-	// Create temp directory
-	tempDir := t.TempDir()
-
-	// Create a config file
-	configPath := filepath.Join(tempDir, "s3slower.yaml")
-	configContent := `
-interval: 5
-min_latency_ms: 100
-`
-	if err := os.WriteFile(configPath, []byte(configContent), 0644); err != nil {
-		t.Fatalf("Failed to write config file: %v", err)
-	}
-
-	// Create watcher
-	cw, err := NewConfigWatcher(configPath, "")
+// startWatcher watches the given files and returns what the callbacks get.
+func startWatcher(t *testing.T, configPath, targetsPath string) (*ConfigWatcher, <-chan *AppConfig, <-chan []TargetConfig) {
+	t.Helper()
+	cw, err := NewConfigWatcher(configPath, targetsPath)
 	if err != nil {
-		t.Fatalf("Failed to create config watcher: %v", err)
+		t.Fatalf("NewConfigWatcher: %v", err)
 	}
-	defer cw.Stop()
-
-	// Set up callback to detect changes
-	var wg sync.WaitGroup
-	var newConfig *AppConfig
-	var mu sync.Mutex
-	var once sync.Once
-
-	wg.Add(1)
-	cw.OnAppConfigChange(func(cfg *AppConfig) {
-		mu.Lock()
-		newConfig = cfg
-		mu.Unlock()
-		// fsnotify may fire multiple events for one write, only count once
-		once.Do(func() { wg.Done() })
-	})
-
-	// Start watching
+	configs, targets := make(chan *AppConfig, 100), make(chan []TargetConfig, 100)
+	cw.OnAppConfigChange(func(c *AppConfig) { configs <- c })
+	cw.OnTargetsChange(func(ts []TargetConfig) { targets <- ts })
 	cw.Start()
+	t.Cleanup(cw.Stop)
+	return cw, configs, targets
+}
 
-	// Wait a bit for watcher to be ready
-	time.Sleep(100 * time.Millisecond)
-
-	// Update the config file
-	newConfigContent := `
-interval: 10
-min_latency_ms: 200
-`
-	if err := os.WriteFile(configPath, []byte(newConfigContent), 0644); err != nil {
-		t.Fatalf("Failed to update config file: %v", err)
+func writeFile(t *testing.T, path, content string) {
+	t.Helper()
+	if err := os.WriteFile(path, []byte(content), 0644); err != nil {
+		t.Fatal(err)
 	}
+}
 
-	// Wait for callback with timeout
-	done := make(chan struct{})
-	go func() {
-		wg.Wait()
-		close(done)
-	}()
-
+// next returns the next value a callback got.
+func next[T any](t *testing.T, ch <-chan T) T {
+	t.Helper()
 	select {
-	case <-done:
-		// Success
+	case v := <-ch:
+		return v
 	case <-time.After(5 * time.Second):
-		t.Fatal("Timeout waiting for config reload")
+		t.Fatal("no reload")
+		panic("unreachable")
+	}
+}
+
+// none checks that no callback is made for a change that has settled.
+func none[T any](t *testing.T, ch <-chan T) {
+	t.Helper()
+	select {
+	case v := <-ch:
+		t.Fatalf("unexpected reload: %+v", v)
+	case <-time.After(3 * lookInterval):
+	}
+}
+
+// The first value a callback gets for a save is that of the saved file. It
+// used to be, now and then, that of the file while it was empty.
+func TestConfigWatcher_ReloadOnChange(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), "s3slower.yaml")
+	writeFile(t, path, "min_latency_ms: 100\n")
+	cw, configs, _ := startWatcher(t, path, "")
+
+	writeFile(t, path, "min_latency_ms: 200\n")
+	if got := next(t, configs).MinLatencyMs; got != 200 {
+		t.Errorf("Expected MinLatencyMs=200, got %d", got)
+	}
+	if got := cw.AppConfig().MinLatencyMs; got != 200 {
+		t.Errorf("AppConfig has MinLatencyMs=%d", got)
 	}
 
-	// Check the new config
-	mu.Lock()
-	if newConfig == nil {
-		t.Fatal("Expected new config, got nil")
+	writeFile(t, path, "min_latency_ms: 0\n")
+	if got := next(t, configs).MinLatencyMs; got != 0 {
+		t.Errorf("an explicit 0 gave %d", got)
 	}
-	if newConfig.MinLatencyMs != 200 {
-		t.Errorf("Expected MinLatencyMs=200, got %d", newConfig.MinLatencyMs)
-	}
-	mu.Unlock()
 }
 
 func TestConfigWatcher_TargetsReload(t *testing.T) {
-	if testing.Short() {
-		t.Skip("skipping in short mode")
+	t.Parallel()
+	const one = "targets:\n  - id: mc\n    match: {type: comm, value: mc}\n    mode: openssl\n"
+	const two = one + "  - id: warp\n    match: {type: comm, value: warp}\n"
+	path := filepath.Join(t.TempDir(), "targets.yaml")
+	writeFile(t, path, one)
+	_, _, targets := startWatcher(t, "", path)
+
+	writeFile(t, path, two)
+	if got := next(t, targets); len(got) != 2 {
+		t.Errorf("Expected 2 targets, got %d", len(got))
 	}
-	// Create temp directory
-	tempDir := t.TempDir()
-
-	// Create a targets file
-	targetsPath := filepath.Join(tempDir, "targets.yaml")
-	targetsContent := `
-targets:
-  - id: mc
-    match:
-      type: comm
-      value: mc
-    mode: openssl
-`
-	if err := os.WriteFile(targetsPath, []byte(targetsContent), 0644); err != nil {
-		t.Fatalf("Failed to write targets file: %v", err)
+	writeFile(t, path, "targets: []\n")
+	if got := next(t, targets); len(got) != 0 {
+		t.Errorf("targets: [] gave %d targets", len(got))
 	}
-
-	// Create watcher
-	cw, err := NewConfigWatcher("", targetsPath)
-	if err != nil {
-		t.Fatalf("Failed to create config watcher: %v", err)
-	}
-	defer cw.Stop()
-
-	// Set up callback
-	var wg sync.WaitGroup
-	var newTargets []TargetConfig
-	var mu sync.Mutex
-	var once sync.Once
-
-	wg.Add(1)
-	cw.OnTargetsChange(func(targets []TargetConfig) {
-		mu.Lock()
-		newTargets = targets
-		mu.Unlock()
-		// fsnotify may fire multiple events for one write, only count once
-		once.Do(func() { wg.Done() })
-	})
-
-	// Start watching
-	cw.Start()
-
-	// Wait a bit for watcher to be ready
-	time.Sleep(100 * time.Millisecond)
-
-	// Update the targets file with more targets
-	newTargetsContent := `
-targets:
-  - id: mc
-    match:
-      type: comm
-      value: mc
-    mode: openssl
-  - id: warp
-    match:
-      type: comm
-      value: warp
-    mode: openssl
-`
-	if err := os.WriteFile(targetsPath, []byte(newTargetsContent), 0644); err != nil {
-		t.Fatalf("Failed to update targets file: %v", err)
-	}
-
-	// Wait for callback with timeout
-	done := make(chan struct{})
-	go func() {
-		wg.Wait()
-		close(done)
-	}()
-
-	select {
-	case <-done:
-		// Success
-	case <-time.After(5 * time.Second):
-		t.Fatal("Timeout waiting for targets reload")
-	}
-
-	// Check the new targets
-	mu.Lock()
-	if len(newTargets) != 2 {
-		t.Errorf("Expected 2 targets, got %d", len(newTargets))
-	}
-	mu.Unlock()
 }
 
-func TestConfigWatcher_InvalidConfigIgnored(t *testing.T) {
-	if testing.Short() {
-		t.Skip("skipping in short mode")
-	}
-	// Create temp directory
-	tempDir := t.TempDir()
+// The ways a save looks from outside: in parts, and as a new file that takes
+// the old one's place.
+func TestConfigWatcher_WaysOfSaving(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "s3slower.yaml")
+	writeFile(t, path, "min_latency_ms: 100\n")
+	_, configs, _ := startWatcher(t, path, "")
 
-	// Create a valid config file
-	configPath := filepath.Join(tempDir, "s3slower.yaml")
-	configContent := `
-interval: 5
-min_latency_ms: 100
-`
-	if err := os.WriteFile(configPath, []byte(configContent), 0644); err != nil {
-		t.Fatalf("Failed to write config file: %v", err)
-	}
-
-	// Create watcher
-	cw, err := NewConfigWatcher(configPath, "")
-	if err != nil {
-		t.Fatalf("Failed to create config watcher: %v", err)
-	}
-	defer cw.Stop()
-
-	// Start watching
-	cw.Start()
-
-	// Wait for watcher to be ready and any initial events to settle
-	time.Sleep(200 * time.Millisecond)
-
-	// Verify initial config is correct
-	initialCfg := cw.AppConfig()
-	if initialCfg == nil || initialCfg.MinLatencyMs != 100 {
-		t.Fatalf("Initial config should have MinLatencyMs=100")
-	}
-
-	// Now track callbacks - only after initial setup
-	var mu sync.Mutex
-	var lastCallbackConfig *AppConfig
-	cw.OnAppConfigChange(func(cfg *AppConfig) {
-		mu.Lock()
-		lastCallbackConfig = cfg
-		mu.Unlock()
+	t.Run("in_parts", func(t *testing.T) {
+		f, err := os.Create(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Valid YAML at every step, and wrong at every one but the last.
+		for _, part := range []string{"min_latency_ms: 3", "0", "0\n", "debug: true\n"} {
+			if _, err := f.WriteString(part); err != nil {
+				t.Fatal(err)
+			}
+			time.Sleep(lookInterval / 5)
+		}
+		f.Close()
+		if got := next(t, configs); got.MinLatencyMs != 300 || !got.Debug {
+			t.Errorf("first reload got %d, %v", got.MinLatencyMs, got.Debug)
+		}
+		none(t, configs)
 	})
 
-	// Write invalid YAML - use WriteFile which truncates then writes
-	// Note: fsnotify may catch the truncated (empty) state which parses as valid defaults
-	invalidContent := `{{{invalid yaml`
-	if err := os.WriteFile(configPath, []byte(invalidContent), 0644); err != nil {
-		t.Fatalf("Failed to update config file: %v", err)
-	}
+	t.Run("replaced", func(t *testing.T) {
+		other := filepath.Join(dir, ".s3slower.yaml.swp")
+		writeFile(t, other, "min_latency_ms: 400\n")
+		if err := os.Rename(other, path); err != nil {
+			t.Fatal(err)
+		}
+		if got := next(t, configs).MinLatencyMs; got != 400 {
+			t.Errorf("got %d", got)
+		}
+		writeFile(t, path, "min_latency_ms: 500\n")
+		if got := next(t, configs).MinLatencyMs; got != 500 {
+			t.Errorf("a change of the new file gave %d", got)
+		}
+	})
+}
 
-	// Wait a bit for processing
-	time.Sleep(500 * time.Millisecond)
+// A file that cannot be used leaves the settings alone, and nobody is called.
+func TestConfigWatcher_UnusableFileIsIgnored(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	config, targets := filepath.Join(dir, "s3slower.yaml"), filepath.Join(dir, "targets.yaml")
+	writeFile(t, config, "min_latency_ms: 100\n")
+	writeFile(t, targets, "targets:\n  - id: mc\n    match: {type: comm, value: mc}\n")
+	cw, _, _ := startWatcher(t, config, targets)
+	cw.OnAppConfigChange(func(*AppConfig) { t.Error("app config callback") })
+	cw.OnTargetsChange(func([]TargetConfig) { t.Error("targets callback") })
 
-	// The key test: after all events settle, the watcher should have rejected
-	// the invalid config and kept *some* valid state (either original or defaults
-	// from truncation, depending on timing). The important thing is it didn't crash
-	// and still has a valid config.
-	cfg := cw.AppConfig()
-	if cfg == nil {
-		t.Fatal("Expected config to still be available after invalid YAML")
-	}
-
-	// If callback was triggered, it should have been with a parseable config
-	// (either empty defaults from truncation or original)
-	mu.Lock()
-	if lastCallbackConfig != nil {
-		// Callback was called - verify it got a valid config, not invalid
-		if lastCallbackConfig.MinLatencyMs < 0 {
-			t.Error("Callback received invalid config")
+	for _, content := range []string{"", "\n \n", "# only a comment\n", "---\n", "{{{invalid yaml"} {
+		writeFile(t, config, content)
+		writeFile(t, targets, content)
+		cw.reloadAppConfig()
+		cw.reloadTargets()
+		if got := cw.AppConfig().MinLatencyMs; got != 100 {
+			t.Errorf("%q changed min_latency_ms to %d", content, got)
+		}
+		if got := len(cw.Targets()); got != 1 {
+			t.Errorf("%q left %d targets", content, got)
 		}
 	}
-	mu.Unlock()
+}
+
+func TestConfigWatcher_ExplicitReset(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), "s3slower.yaml")
+	writeFile(t, path, "min_latency_ms: 100\ndebug: true\n")
+	cw, configs, _ := startWatcher(t, path, "")
+	writeFile(t, path, "{}\n")
+	next(t, configs)
+	if got := cw.AppConfig(); got.MinLatencyMs != 0 || got.Debug {
+		t.Errorf("{} left %+v", got)
+	}
+}
+
+// A change made after the files were read and before Start is not lost.
+func TestConfigWatcher_ChangeBeforeStart(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), "s3slower.yaml")
+	writeFile(t, path, "min_latency_ms: 100\n")
+	cw, err := NewConfigWatcher(path, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cw.Stop()
+	configs := make(chan *AppConfig, 10)
+	cw.OnAppConfigChange(func(c *AppConfig) { configs <- c })
+	writeFile(t, path, "min_latency_ms: 200\n")
+	cw.Start()
+	if got := next(t, configs).MinLatencyMs; got != 200 {
+		t.Errorf("got %d", got)
+	}
+}
+
+// The two files can be in one directory that is spelled in two ways.
+func TestConfigWatcher_OneDirectoryTwoPaths(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	targetsPath := filepath.Join(dir, "targets.yaml")
+	writeFile(t, "s3slower.yaml", "min_latency_ms: 100\n")
+	writeFile(t, targetsPath, "targets: []\n")
+	_, configs, targets := startWatcher(t, "s3slower.yaml", targetsPath)
+	writeFile(t, targetsPath, "targets:\n  - id: mc\n    match: {type: comm, value: mc}\n")
+	if got := next(t, targets); len(got) != 1 {
+		t.Errorf("got %d targets", len(got))
+	}
+	writeFile(t, "s3slower.yaml", "min_latency_ms: 200\n")
+	if got := next(t, configs).MinLatencyMs; got != 200 {
+		t.Errorf("got %d", got)
+	}
+}
+
+// What is at a path can change without an event for its name.
+func TestConfigWatcher_ChangeBehindThePath(t *testing.T) {
+	t.Parallel()
+	must := func(t *testing.T, err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	version := func(t *testing.T, dir string, ms string) {
+		must(t, os.Mkdir(dir, 0755))
+		writeFile(t, filepath.Join(dir, "s3slower.yaml"), "min_latency_ms: "+ms+"\n")
+	}
+	for name, setUp := range map[string]func(t *testing.T, dir string) (path string, change func()){
+		// Kubernetes puts the next version of a ConfigMap beside the last
+		// and then turns one link around.
+		"config_map": func(t *testing.T, dir string) (string, func()) {
+			version(t, filepath.Join(dir, "..1"), "100")
+			must(t, os.Symlink("..1", filepath.Join(dir, "..data")))
+			path := filepath.Join(dir, "s3slower.yaml")
+			must(t, os.Symlink("..data/s3slower.yaml", path))
+			return path, func() {
+				version(t, filepath.Join(dir, "..2"), "200")
+				must(t, os.Symlink("..2", filepath.Join(dir, "..data_tmp")))
+				must(t, os.Rename(filepath.Join(dir, "..data_tmp"), filepath.Join(dir, "..data")))
+			}
+		},
+		"link_to_a_file_elsewhere": func(t *testing.T, dir string) (string, func()) {
+			real := filepath.Join(t.TempDir(), "real.yaml")
+			writeFile(t, real, "min_latency_ms: 100\n")
+			path := filepath.Join(dir, "s3slower.yaml")
+			must(t, os.Symlink(real, path))
+			return path, func() { writeFile(t, real, "min_latency_ms: 200\n") }
+		},
+		"directory_replaced": func(t *testing.T, dir string) (string, func()) {
+			etc := filepath.Join(dir, "etc")
+			version(t, etc, "100")
+			return filepath.Join(etc, "s3slower.yaml"), func() {
+				must(t, os.Rename(etc, etc+".old"))
+				version(t, etc, "200")
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			path, change := setUp(t, t.TempDir())
+			_, configs, _ := startWatcher(t, path, "")
+			change()
+			if got := next(t, configs).MinLatencyMs; got != 200 {
+				t.Errorf("got %d", got)
+			}
+			none(t, configs)
+		})
+	}
+}
+
+// A file that is never left alone is still read now and then.
+func TestConfigWatcher_ConstantSaving(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), "s3slower.yaml")
+	writeFile(t, path, "min_latency_ms: 0\n")
+	_, configs, _ := startWatcher(t, path, "")
+	stop, stopped := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(stopped)
+		for i := 1; ; i++ {
+			next := path + ".new"
+			os.WriteFile(next, []byte(fmt.Sprintf("min_latency_ms: %d\n", i)), 0644)
+			os.Rename(next, path)
+			select {
+			case <-stop:
+				return
+			case <-time.After(lookInterval / 5):
+			}
+		}
+	}()
+	defer func() { close(stop); <-stopped }()
+	if got := next(t, configs).MinLatencyMs; got == 0 {
+		t.Error("got the old settings")
+	}
+}
+
+// A file that is not usable at the start does not keep the other from being
+// used, and is itself used once it has been corrected.
+func TestConfigWatcher_CorrectedAfterTheStart(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	configPath, targetsPath := filepath.Join(dir, "s3slower.yaml"), filepath.Join(dir, "targets.yaml")
+	writeFile(t, configPath, "min_latency_ms: 100\n")
+	writeFile(t, targetsPath, "{{{invalid yaml")
+	cw, err := NewConfigWatcher(configPath, targetsPath)
+	if err == nil || !strings.Contains(err.Error(), targetsPath) {
+		t.Fatalf("got %v, want an error that names %s", err, targetsPath)
+	}
+	defer cw.Stop()
+	if got := cw.AppConfig(); got == nil || got.MinLatencyMs != 100 {
+		t.Errorf("the other file gave %+v", got)
+	}
+	targets := make(chan []TargetConfig, 10)
+	cw.OnTargetsChange(func(ts []TargetConfig) { targets <- ts })
+	cw.Start()
+	none(t, targets)
+	writeFile(t, targetsPath, "targets:\n  - id: mc\n    match: {type: comm, value: mc}\n")
+	if got := next(t, targets); len(got) != 1 {
+		t.Errorf("got %d targets", len(got))
+	}
+}
+
+// A file that is removed leaves the settings in force, and is read again when
+// it comes back, be it as it was.
+func TestConfigWatcher_FileGoneForAWhile(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), "s3slower.yaml")
+	writeFile(t, path, "min_latency_ms: 100\n")
+	cw, configs, _ := startWatcher(t, path, "")
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	none(t, configs)
+	if got := cw.AppConfig().MinLatencyMs; got != 100 {
+		t.Errorf("got %d", got)
+	}
+	writeFile(t, path, "min_latency_ms: 100\n")
+	next(t, configs)
 }
 
 func TestNewConfigWatcher_NoConfigPath(t *testing.T) {
@@ -320,7 +405,7 @@ func TestNewConfigWatcher_NoConfigPath(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Failed to create config watcher with empty paths: %v", err)
 	}
-	defer cw.watcher.Close()
+	defer cw.Stop()
 
 	// Should return nil config
 	if cw.AppConfig() != nil {
@@ -378,4 +463,19 @@ func TestConfigWatcherStopIsIdempotent(t *testing.T) {
 	t.Run("never_started", func(t *testing.T) {
 		stopTwice(t, newWatcher(t))
 	})
+}
+
+// A file that is empty at the start is no error. It says nothing about the
+// settings, which the caller may have read before it was emptied.
+func TestNewConfigWatcher_EmptyFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "s3slower.yaml")
+	writeFile(t, path, "# nothing yet\n")
+	cw, err := NewConfigWatcher(path, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cw.Stop()
+	if got := cw.AppConfig(); got != nil {
+		t.Errorf("got %+v", got)
+	}
 }

@@ -9,8 +9,10 @@ import (
 	"os"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/s3slower/s3slower/internal/event"
+	"github.com/s3slower/s3slower/internal/http"
 )
 
 // OutputMode represents the output display mode.
@@ -23,6 +25,22 @@ const (
 	OutputModeTop // refreshing per-operation summary
 )
 
+// ParseOutputMode returns the output mode with the given name, as the --output
+// flag takes it, and whether there is one.
+func ParseOutputMode(name string) (OutputMode, bool) {
+	switch name {
+	case "table":
+		return OutputModeTable, true
+	case "simple":
+		return OutputModeSimple, true
+	case "json":
+		return OutputModeJSON, true
+	case "top":
+		return OutputModeTop, true
+	}
+	return OutputModeTable, false
+}
+
 // Writer handles terminal output.
 type Writer struct {
 	out           io.Writer
@@ -30,8 +48,14 @@ type Writer struct {
 	maxURLLen     int
 	headerPrinted bool
 
+	// torn is set while the output ends in part of a record.
+	torn bool
+
 	top     *topView
 	topStop chan struct{}
+	topDone chan struct{}
+
+	stopWait time.Duration // how long Stop waits for a redraw at most
 }
 
 // NewWriter creates a new terminal writer.
@@ -46,6 +70,7 @@ func NewWriter(out io.Writer, mode OutputMode, maxURLLen int) *Writer {
 		out:       out,
 		mode:      mode,
 		maxURLLen: maxURLLen,
+		stopWait:  time.Second,
 	}
 	if mode == OutputModeTop {
 		w.top = newTopView()
@@ -53,39 +78,61 @@ func NewWriter(out io.Writer, mode OutputMode, maxURLLen int) *Writer {
 	return w
 }
 
+// Redraws reports whether the output is one view that is drawn again and
+// again, as opposed to a line for each event.
+func (w *Writer) Redraws() bool { return w.top != nil }
+
 // Start begins periodic redraws for the top view; other modes need no
 // background work.
 func (w *Writer) Start() {
 	if w.top != nil && w.topStop == nil {
-		w.topStop = make(chan struct{})
-		go w.top.run(w.out, w.topStop)
+		stop, done := make(chan struct{}), make(chan struct{})
+		w.topStop, w.topDone = stop, done
+		go func() {
+			defer close(done)
+			w.top.run(w.out, stop)
+		}()
 	}
 }
 
-// Stop ends periodic redraws started by Start.
+// Stop ends the redraws started by Start. A redraw that is under way is
+// waited for, so that nothing is written once Stop has returned, but only for
+// a moment: a terminal that takes nothing (Ctrl-S, or a pipe nobody reads)
+// must not keep s3slower from ending.
 func (w *Writer) Stop() {
 	if w.topStop != nil {
 		close(w.topStop)
-		w.topStop = nil
+		select {
+		case <-w.topDone:
+		case <-time.After(w.stopWait):
+		}
+		w.topStop, w.topDone = nil, nil
 	}
 }
 
-// WriteHeader writes the table header.
-func (w *Writer) WriteHeader() {
+// WriteHeader writes the table header, the first time it is called. The other
+// formats have none.
+func (w *Writer) WriteHeader() error {
 	if w.headerPrinted {
-		return
+		return nil
 	}
-
-	switch w.mode {
-	case OutputModeTable:
-		w.writeTableHeader()
-	case OutputModeSimple:
-		// No header for simple mode
-	case OutputModeJSON, OutputModeTop:
-		// No header
-	}
-
 	w.headerPrinted = true
+	if w.mode != OutputModeTable {
+		return nil
+	}
+	return w.write(tableHeader())
+}
+
+// write sends one whole record to the output in a single call, so that a
+// failure cannot leave half of what one call wrote mixed with another's. If
+// the last record was cut short, this one starts on a line of its own.
+func (w *Writer) write(record string) error {
+	if w.torn {
+		record = "\n" + record
+	}
+	n, err := io.WriteString(w.out, record)
+	w.torn = err != nil && (n > 0 || w.torn)
+	return err
 }
 
 // Table column widths.
@@ -95,36 +142,37 @@ const (
 	endpointWidth = 22
 )
 
-func (w *Writer) writeTableHeader() {
-	fmt.Fprintf(w.out, "%-12s %-*s %-8s %4s %10s %9s %-*s %-*s %s\n",
+func tableHeader() string {
+	return fmt.Sprintf("%-12s %-*s %-8s %4s %10s %9s %-*s %-*s %s\n%s\n",
 		"TIME", procWidth, "PROC", "OP", "STAT", "BYTES", "LAT(ms)",
-		bucketWidth, "BUCKET", endpointWidth, "ENDPOINT", "KEY")
-	fmt.Fprintf(w.out, "%s\n", strings.Repeat("-", 130))
+		bucketWidth, "BUCKET", endpointWidth, "ENDPOINT", "KEY",
+		strings.Repeat("-", 130))
 }
 
-// WriteEvent writes a single event.
-func (w *Writer) WriteEvent(e *event.S3Event) {
+// WriteEvent writes a single event. In the top view, which is drawn once a
+// second, it returns the error of the last redraw.
+func (w *Writer) WriteEvent(e *event.S3Event) error {
 	switch w.mode {
-	case OutputModeTable:
-		w.writeTableEvent(e)
 	case OutputModeSimple:
-		w.writeSimpleEvent(e)
+		return w.writeSimpleEvent(e)
 	case OutputModeJSON:
-		w.writeJSONEvent(e)
+		return w.writeJSONEvent(e)
 	case OutputModeTop:
-		w.top.add(e)
+		return w.top.add(e)
 	}
+	return w.writeTableEvent(e)
 }
 
-func (w *Writer) writeTableEvent(e *event.S3Event) {
+func (w *Writer) writeTableEvent(e *event.S3Event) error {
 	timeStr := e.Timestamp.Format("15:04:05.000")
 
-	key := truncateLeft(displayKey(e), w.maxURLLen)
+	// Escaped before they are cut, so that the columns keep their widths.
+	key := truncateLeft(event.Printable(displayKey(e)), w.maxURLLen)
 	if e.Range != "" {
-		key += " [" + e.Range + "]"
+		key += " [" + event.Printable(e.Range) + "]"
 	}
 
-	operation := abbreviateOp(string(e.Operation))
+	operation := abbreviateOp(e.Operation)
 	if operation == "" {
 		operation = "-"
 	}
@@ -134,29 +182,17 @@ func (w *Writer) writeTableEvent(e *event.S3Event) {
 		status = fmt.Sprintf("%d", e.StatusCode)
 	}
 
-	proc := e.ClientType
-	if proc == "" {
-		proc = e.Comm
-	}
-
-	// For uploads (PUT/POST with a body), show the request size (object
-	// being uploaded). Otherwise show the response payload size.
-	displayBytes := e.ResponseSize
-	if (e.Method == "PUT" || e.Method == "POST") && e.RequestSize > 0 {
-		displayBytes = e.RequestSize
-	}
-
-	fmt.Fprintf(w.out, "%-12s %-*s %-8s %4s %10d %9.2f %-*s %-*s %s\n",
+	return w.write(fmt.Sprintf("%-12s %-*s %-8s %4s %10d %9.2f %-*s %-*s %s\n",
 		timeStr,
-		procWidth, truncateRight(proc, procWidth),
+		procWidth, truncateRight(event.Printable(e.ClientName()), procWidth),
 		operation,
 		status,
-		displayBytes,
+		e.DisplayBytes(),
 		e.LatencyMs,
-		bucketWidth, truncateRight(e.Bucket, bucketWidth),
-		endpointWidth, truncateRight(e.Endpoint, endpointWidth),
+		bucketWidth, truncateRight(event.Printable(e.Bucket), bucketWidth),
+		endpointWidth, truncateRight(event.Printable(e.Endpoint), endpointWidth),
 		key,
-	)
+	))
 }
 
 // displayKey returns the object key for the KEY column: the path after the
@@ -168,7 +204,7 @@ func displayKey(e *event.S3Event) string {
 	if e.Bucket != "" && (key == e.Bucket || strings.HasPrefix(key, e.Bucket+"/")) {
 		key = strings.TrimPrefix(key[len(e.Bucket):], "/")
 	}
-	if e.Operation == "LIST_PREFIX" || e.Operation == "LIST_OBJECTS" {
+	if e.Operation == http.OpListPrefix || e.Operation == http.OpListObjects {
 		if v, err := url.ParseQuery(query); err == nil {
 			return v.Get("prefix") + "*"
 		}
@@ -179,30 +215,47 @@ func displayKey(e *event.S3Event) string {
 // truncateRight shortens s to at most n characters, marking the cut with
 // a trailing "~".
 func truncateRight(s string, n int) string {
-	if len(s) <= n {
+	if utf8.RuneCountInString(s) <= n {
 		return s
 	}
-	return s[:n-1] + "~"
+	return firstRunes(s, n-1) + "~"
 }
 
 // truncateLeft shortens s to at most n characters, keeping the end (the
-// most specific part of an object key) and marking the cut with "...".
+// most specific part of an object key) and marking the cut with "...". In
+// three characters or fewer there is no room for the mark beside the key.
 func truncateLeft(s string, n int) string {
-	if n <= 3 || len(s) <= n {
+	const mark = "..."
+	length := utf8.RuneCountInString(s)
+	if length <= n {
 		return s
 	}
-	return "..." + s[len(s)-(n-3):]
+	if n <= len(mark) {
+		return s[len(firstRunes(s, length-max(n, 0))):]
+	}
+	return mark + s[len(firstRunes(s, length-(n-len(mark)))):]
 }
 
-func (w *Writer) writeSimpleEvent(e *event.S3Event) {
-	fmt.Fprintf(w.out, "%s %d %s %s %s %.2fms\n",
+// firstRunes returns the first n characters of s.
+func firstRunes(s string, n int) string {
+	for i := range s {
+		if n <= 0 {
+			return s[:i]
+		}
+		n--
+	}
+	return s
+}
+
+func (w *Writer) writeSimpleEvent(e *event.S3Event) error {
+	return w.write(fmt.Sprintf("%s %d %s %s %s %.2fms\n",
 		e.Timestamp.Format(time.RFC3339),
 		e.PID,
-		e.Comm,
-		e.Method,
-		e.Path,
+		event.Printable(e.Comm),
+		event.Printable(e.Method),
+		event.Printable(e.Path),
 		e.LatencyMs,
-	)
+	))
 }
 
 // jsonEvent is the JSON representation of an S3 event.
@@ -226,7 +279,7 @@ type jsonEvent struct {
 	ClientType   string  `json:"client_type,omitempty"`
 }
 
-func (w *Writer) writeJSONEvent(e *event.S3Event) {
+func (w *Writer) writeJSONEvent(e *event.S3Event) error {
 	je := jsonEvent{
 		Timestamp:    e.Timestamp.Format(time.RFC3339Nano),
 		PID:          e.PID,
@@ -249,59 +302,58 @@ func (w *Writer) writeJSONEvent(e *event.S3Event) {
 
 	data, err := json.Marshal(je)
 	if err != nil {
-		return
+		return err
 	}
-	w.out.Write(data)
-	w.out.Write([]byte("\n"))
+	return w.write(string(data) + "\n")
 }
 
 // abbreviateOp returns a shortened (at most 8 characters) operation name
 // for display.
-func abbreviateOp(op string) string {
+func abbreviateOp(op http.S3Operation) string {
 	switch op {
-	case "GET_OBJECT":
+	case http.OpGetObject:
 		return "GET"
-	case "GET_OBJECT_RANGE":
+	case http.OpGetObjectRange:
 		return "GET_RNG"
-	case "PUT_OBJECT":
+	case http.OpPutObject:
 		return "PUT"
-	case "COPY_OBJECT":
+	case http.OpCopyObject:
 		return "COPY"
-	case "DELETE_OBJECT":
+	case http.OpDeleteObject:
 		return "DELETE"
-	case "DELETE_OBJECTS":
+	case http.OpDeleteObjects:
 		return "DEL_BULK"
-	case "HEAD_OBJECT":
+	case http.OpHeadObject:
 		return "HEAD"
-	case "LIST_OBJECTS":
+	case http.OpListObjects:
 		return "LIST"
-	case "LIST_PREFIX":
+	case http.OpListPrefix:
 		return "LIST_PFX"
-	case "LIST_BUCKETS":
+	case http.OpListBuckets:
 		return "LIST_BKT"
-	case "MPU_CREATE":
+	case http.OpMPUCreate:
 		return "MPU_INIT"
-	case "MPU_PART":
+	case http.OpMPUPart:
 		return "MPU_PART"
-	case "MPU_COMPLETE":
+	case http.OpMPUComplete:
 		return "MPU_DONE"
-	case "MPU_ABORT":
+	case http.OpMPUAbort:
 		return "MPU_ABRT"
-	case "MPU_LIST":
+	case http.OpMPUList:
 		return "MPU_LIST"
-	case "MPU_LIST_PARTS":
+	case http.OpMPUListParts:
 		return "MPU_LSTP"
-	case "CREATE_BUCKET":
+	case http.OpCreateBucket:
 		return "CRT_BKT"
-	case "DELETE_BUCKET":
+	case http.OpDeleteBucket:
 		return "DEL_BKT"
-	case "HEAD_BUCKET":
+	case http.OpHeadBucket:
 		return "HEAD_BKT"
-	case "BUCKET_CONFIG":
+	case http.OpBucketConfig:
 		return "BKT_CFG"
-	case "OBJECT_CONFIG":
+	case http.OpObjectConfig:
 		return "OBJ_CFG"
 	default:
-		return op
+		return string(op)
 	}
 }

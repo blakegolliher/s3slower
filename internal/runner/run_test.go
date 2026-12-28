@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -55,15 +56,32 @@ func startRunner(t *testing.T, r *Runner) (tracer *ebpf.MockTracer, out *syncBuf
 // startRunnerWithOutput is startRunner with the output format of choice.
 func startRunnerWithOutput(t *testing.T, r *Runner, mode terminal.OutputMode) (tracer *ebpf.MockTracer, out *syncBuffer, stop func() error) {
 	t.Helper()
+	out = &syncBuffer{}
+	tracer, done, cancel := startRunnerTo(t, r, out, mode)
+	return tracer, out, func() error {
+		cancel()
+		select {
+		case err := <-done:
+			return err
+		case <-time.After(5 * time.Second):
+			t.Fatal("Run did not return after cancel")
+			return nil
+		}
+	}
+}
 
+// startRunnerTo runs r with a mock tracer and its terminal output going to
+// out. It returns once the pipeline is running; done receives Run's error.
+func startRunnerTo(t *testing.T, r *Runner, out io.Writer, mode terminal.OutputMode) (tracer *ebpf.MockTracer, done <-chan error, cancel func()) {
+	t.Helper()
 	tracer = ebpf.NewMockTracer()
 	r.newPipeline = func(cfg ebpf.PipelineConfig) (*ebpf.Pipeline, error) {
 		return ebpf.NewPipelineWithTracer(tracer, ebpf.NewMockLibraryFinder(), cfg), nil
 	}
-	out = &syncBuffer{}
 	r.terminal = terminal.NewWriter(out, mode, 0)
 
 	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
 	runErr := make(chan error, 1)
 	go func() { runErr <- r.Run(ctx) }()
 
@@ -72,18 +90,7 @@ func startRunnerWithOutput(t *testing.T, r *Runner, mode terminal.OutputMode) (t
 		defer r.mu.RUnlock()
 		return r.pipeline != nil
 	}, 5*time.Second, 5*time.Millisecond, "Run did not start the pipeline")
-
-	stop = func() error {
-		cancel()
-		select {
-		case err := <-runErr:
-			return err
-		case <-time.After(5 * time.Second):
-			t.Fatal("Run did not return after cancel")
-			return nil
-		}
-	}
-	return tracer, out, stop
+	return tracer, runErr, cancel
 }
 
 // s3Request builds the event the kernel reports for one S3 request.
@@ -111,7 +118,8 @@ func writeConfig(t *testing.T, path string, minLatencyMs int) {
 }
 
 // Run with a config file, through to shutdown: the path the systemd unit
-// takes (`s3slower run --config ...`, then SIGTERM, then the deferred Close).
+// takes (`s3slower run --config ...`, then SIGTERM, which ends the context, then
+// the deferred Close).
 func TestRunWithConfigFileReportsEventsAndShutsDownCleanly(t *testing.T) {
 	configPath := filepath.Join(t.TempDir(), "s3slower.yaml")
 	writeConfig(t, configPath, 0)
@@ -210,9 +218,64 @@ func TestReloadKeepsCommandLineMinLatency(t *testing.T) {
 	assert.Equal(t, uint64(250), r.minLatencyMs, "min_latency_ms edited")
 
 	edited3 := edited2
-	edited3.MinLatencyMs = -5
+	edited3.MinLatencyMs = 0
 	r.handleAppConfigChange(&edited3)
-	assert.Equal(t, uint64(0), r.minLatencyMs, "a negative value means no filter")
+	assert.Equal(t, uint64(0), r.minLatencyMs, "zero clears the filter")
+}
+
+// A new minimum that the kernel did not take is not announced, and what the
+// tracer, its statistics and the output go by stays the same. Saving the file
+// once more tries again.
+func TestReloadRetriesAMinLatencyThatFailed(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.EnableLogging = false
+	cfg.MinLatencyMs = 100
+	r, err := New(cfg)
+	require.NoError(t, err)
+	defer r.Close()
+	saved := config.DefaultConfig()
+	saved.MinLatencyMs = 100
+	r.lastAppCfg = saved
+	tracer, out, stop := startRunner(t, r)
+
+	cleared := *saved
+	cleared.MinLatencyMs = 0
+	tracer.SetFilterError(errors.New("no map"))
+	r.handleAppConfigChange(&cleared)
+	assert.Equal(t, uint64(100_000), tracer.MinLatency())
+	assert.Equal(t, uint64(100_000), r.pipeline.Stats().MinLatencyUs)
+	assert.Equal(t, uint64(100), r.MinLatencyMs())
+	tracer.InjectEvent(s3Request(20*time.Millisecond, "200 OK"))
+
+	tracer.SetFilterError(nil)
+	again := cleared
+	r.handleAppConfigChange(&again)
+	assert.Equal(t, uint64(0), tracer.MinLatency())
+	assert.Equal(t, uint64(0), r.pipeline.Stats().MinLatencyUs)
+	assert.Equal(t, uint64(0), r.MinLatencyMs())
+	tracer.InjectEvent(s3Request(30*time.Millisecond, "200 OK"))
+	require.Eventually(t, func() bool { return out.Lines()[0] != "" }, 5*time.Second, 5*time.Millisecond)
+	require.NoError(t, stop())
+	require.Len(t, out.Lines(), 1)
+	assert.Contains(t, out.Lines()[0], `"latency_ms":30`)
+}
+
+// Going back to what the file said before a change that failed is no change,
+// so --min-latency stays.
+func TestRevertAfterAFailedMinLatency(t *testing.T) {
+	tracer := ebpf.NewMockTracer()
+	fileCfg := config.DefaultConfig() // 0 in the file
+	r := &Runner{lastAppCfg: fileCfg, minLatencyMs: 100}
+	r.pipeline = ebpf.NewPipelineWithTracer(tracer, ebpf.NewMockLibraryFinder(), ebpf.PipelineConfig{MinLatencyMs: 100})
+
+	tracer.SetFilterError(errors.New("no map"))
+	edited := *fileCfg
+	edited.MinLatencyMs = 5
+	r.handleAppConfigChange(&edited)
+	tracer.SetFilterError(nil)
+	reverted := *fileCfg
+	r.handleAppConfigChange(&reverted)
+	assert.Equal(t, uint64(100), r.MinLatencyMs())
 }
 
 // Without a tracer there is nothing to report. Run has to say so instead of

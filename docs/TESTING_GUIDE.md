@@ -1,5 +1,15 @@
 # S3Slower: Testing & Quality Assurance Guide
 
+> **This is an old plan, kept for its history.** The broken tests it describes were
+> repaired, and much of what it proposes is there. What to run now:
+>
+> | Command | What it tests | Needs |
+> |---|---|---|
+> | `make ci` | everything that needs no root: formatting, vet, lint, the tests with the race detector, the runtime tests' Go client, a build, an install in a temporary directory | Linux on x86-64, a C compiler |
+> | `make test-privileged` | that this kernel takes the BPF programs, and what they report of real clients over HTTP, OpenSSL and Go's TLS | root, Python for some clients |
+> | [`validation_test/runtimes`](../validation_test/runtimes/README.md) | the S3 clients of Java, Node.js, Rust, Go, Python and the command line | root, an S3 endpoint |
+> | `make test-validate`, `make test-stress` | a whole run against S3 | root, an S3 endpoint |
+
 This document outlines the strategy for improving test coverage and ensuring the
 long-term stability of s3slower. It serves as a roadmap for fixing broken tests,
 improving portability, and implementing comprehensive integration testing.

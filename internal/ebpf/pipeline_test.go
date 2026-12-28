@@ -1,9 +1,9 @@
-// Package ebpf provides eBPF program loading and management for S3 traffic tracing.
 package ebpf
 
 import (
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -62,7 +62,7 @@ func TestNewPipelineWithMock(t *testing.T) {
 
 		pipeline, err := NewPipelineWithMock(config)
 		assert.NoError(t, err)
-		assert.Equal(t, uint64(100000), pipeline.minLatencyUs) // 100ms = 100000us
+		assert.Equal(t, uint64(100000), pipeline.Stats().MinLatencyUs) // 100ms = 100000us
 	})
 }
 
@@ -179,7 +179,7 @@ type execOnStopTracer struct {
 	onExec func(pid uint32)
 }
 
-func (m *execOnStopTracer) WatchExec(cb func(pid uint32)) error {
+func (m *execOnStopTracer) WatchExec(cb func(pid uint32), _ func(uint64)) error {
 	m.onExec = cb
 	return nil
 }
@@ -276,7 +276,7 @@ func TestPipelineFilters(t *testing.T) {
 		assert.NoError(t, err)
 		defer pipeline.Stop()
 
-		pipeline.SetTargetPID(12345)
+		require.NoError(t, pipeline.SetTargetPID(12345))
 
 		stats := pipeline.Stats()
 		assert.Equal(t, uint32(12345), stats.TargetPID)
@@ -294,7 +294,7 @@ func TestPipelineFilters(t *testing.T) {
 		assert.NoError(t, err)
 		defer pipeline.Stop()
 
-		pipeline.SetMinLatency(200) // 200ms
+		require.NoError(t, pipeline.SetMinLatency(200)) // 200ms
 
 		stats := pipeline.Stats()
 		assert.Equal(t, uint64(200000), stats.MinLatencyUs) // 200ms = 200000us
@@ -416,27 +416,48 @@ func TestProcessName(t *testing.T) {
 	assert.Equal(t, "thread-name", p.processName(1<<30, "thread-name"), "no such pid")
 }
 
-// BenchmarkPipelineEvent benchmarks event processing through the pipeline.
-func BenchmarkPipelineEvent(b *testing.B) {
-	config := PipelineConfig{
-		Mode:       ProbeModeHTTP,
-		BufferSize: 1000,
-	}
+// benchmarkPipeline starts a pipeline and returns what gives it one request, as
+// the BPF programs report it, and a count of those it dropped.
+func benchmarkPipeline(b *testing.B) (p *Pipeline, inject func(), dropped *atomic.Uint64) {
+	b.Helper()
+	tracer := NewMockTracer()
+	p = NewPipelineWithTracer(tracer, NewMockLibraryFinder(), PipelineConfig{Mode: ProbeModeHTTP, BufferSize: 1000})
+	dropped = new(atomic.Uint64)
+	p.SetDropCallback(func(_ string, n uint64) { dropped.Add(n) })
+	require.NoError(b, p.Start())
+	b.Cleanup(p.Stop)
 
-	pipeline, _ := NewPipelineWithMock(config)
-	_ = pipeline.Start()
-	defer pipeline.Stop()
-
-	mockTracer := pipeline.tracer.(*MockTracer)
-
-	rawEvent := &RawEvent{
-		PID:       12345,
-		LatencyUs: 5000,
-	}
-	copy(rawEvent.Data[:], "GET /bucket/key HTTP/1.1")
-
+	const request = "GET /bucket/key HTTP/1.1\r\nHost: 10.0.0.1:9000\r\nx-amz-date: 20260101T000000Z\r\n\r\n"
+	const response = "HTTP/1.1 200 OK\r\nContent-Length: 1048576\r\n\r\n"
+	raw := &RawEvent{PID: 12345, LatencyUs: 5000, ReqSize: uint32(len(request)), RespSize: uint32(len(response))}
+	copy(raw.Data[:], request)
+	copy(raw.RespData[:], response)
+	b.ReportAllocs()
 	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		mockTracer.InjectEvent(rawEvent)
+	return p, func() { tracer.InjectEvent(raw) }, dropped
+}
+
+// BenchmarkPipelineEvent measures a request from the tracer's callback to the
+// channel's reader. Each is read, and has to have been parsed.
+func BenchmarkPipelineEvent(b *testing.B) {
+	p, inject, dropped := benchmarkPipeline(b)
+	for range b.N {
+		inject()
+		if e := <-p.Events(); e.Bucket != "bucket" || e.StatusCode != 200 || e.ResponseSize != 1<<20 {
+			b.Fatalf("not the request that was sent: %+v", e)
+		}
 	}
+	b.StopTimer()
+	require.Zero(b, dropped.Load())
+}
+
+// BenchmarkPipelineOverload measures the same when nobody reads: what a
+// request costs that is dropped and counted.
+func BenchmarkPipelineOverload(b *testing.B) {
+	p, inject, dropped := benchmarkPipeline(b)
+	for range b.N {
+		inject()
+	}
+	b.StopTimer()
+	require.Equal(b, uint64(b.N), dropped.Load()+uint64(len(p.Events())))
 }

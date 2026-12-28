@@ -4,6 +4,8 @@ import (
 	"debug/elf"
 	"errors"
 	"fmt"
+	"os"
+	"syscall"
 
 	"golang.org/x/arch/x86/x86asm"
 )
@@ -21,12 +23,13 @@ import (
 const (
 	goTLSWrite = "crypto/tls.(*Conn).Write"
 	goTLSRead  = "crypto/tls.(*Conn).Read"
+	goTLSClose = "crypto/tls.(*Conn).Close"
 
 	// goEntryPoint is where a program linked by the Go linker starts.
 	goEntryPoint = "_rt0_amd64_linux"
 )
 
-// goAnchorFuncs are looked up along with the two functions to probe. Their
+// goAnchorFuncs are looked up along with the functions to probe. Their
 // addresses can be known from outside the function table, which settles
 // where the Go code starts when the table itself does not say: the entry
 // point, and the functions every cgo build exports to its C side.
@@ -41,6 +44,7 @@ type GoTLSProbePoints struct {
 	// moves goroutine stacks, and with them the hijacked return address), so
 	// the response is picked up by a plain uprobe on every RET instead.
 	ReadReturns []uint64
+	Close       uint64 // file offset of crypto/tls.(*Conn).Close, or 0
 }
 
 // errNoGoTLS reports a file that is not a Go program using crypto/tls. It is
@@ -57,6 +61,12 @@ var errNoGoTLS = errors.New("not a Go program that uses crypto/tls")
 func analyzeGoTLSBinary(path string) (*GoTLSProbePoints, error) {
 	f, err := elf.Open(path)
 	if err != nil {
+		// That the file cannot be read now says nothing about what is in
+		// it. That it is gone, or no program, does.
+		var failed syscall.Errno
+		if errors.As(err, &failed) && !errors.Is(err, os.ErrNotExist) {
+			return nil, err
+		}
 		return nil, errNoGoTLS
 	}
 	defer f.Close()
@@ -68,7 +78,7 @@ func analyzeGoTLSBinary(path string) (*GoTLSProbePoints, error) {
 	if err != nil {
 		return nil, err
 	}
-	funcs, err := table.lookup(append([]string{goTLSWrite, goTLSRead}, goAnchorFuncs...)...)
+	funcs, err := table.lookup(append([]string{goTLSWrite, goTLSRead, goTLSClose}, goAnchorFuncs...)...)
 	if err != nil {
 		return nil, fmt.Errorf("unreadable Go function table: %w", err)
 	}
@@ -102,7 +112,15 @@ func analyzeGoTLSBinary(path string) (*GoTLSProbePoints, error) {
 		return nil, fmt.Errorf("%s: %w", goTLSRead, err)
 	}
 
-	return &GoTLSProbePoints{Write: writeOff, Read: readOff, ReadReturns: returns}, nil
+	points := &GoTLSProbePoints{Write: writeOff, Read: readOff, ReadReturns: returns}
+	// A program can be traced without this one.
+	if fn, ok := funcs[goTLSClose]; ok {
+		code, offset, err := readFunc(f, textStart+fn.Entry, fn.End-fn.Entry)
+		if err == nil && startsWithStackCheck(code) {
+			points.Close = offset
+		}
+	}
+	return points, nil
 }
 
 // goTextStart returns the address of the start of the Go code, which the
@@ -202,24 +220,39 @@ func readFunc(f *elf.File, addr, size uint64) (code []byte, fileOffset uint64, e
 //	cmp rsp, [r14+0x10]                        small frames
 //	lea r12, [rsp-N] ; cmp r12, [r14+0x10]     large frames
 //
+// Which register the compiler uses for a large frame does not matter, as long
+// as it is one and the same: what is compared has to be the stack pointer.
+//
 // Both functions probed here are big enough to always have it. Finding it
 // confirms two things at once: the address really is the start of a Go
 // function, and R14 holds the goroutine there, which the BPF program relies
 // on to pair a Read's return with its entry.
 func startsWithStackCheck(code []byte) bool {
-	pos := 0
-	for range 2 {
-		inst, err := x86asm.Decode(code[pos:], 64)
-		if err != nil {
-			return false
-		}
-		if inst.Op == x86asm.CMP {
-			bound, ok := inst.Args[1].(x86asm.Mem)
-			return ok && bound.Base == x86asm.R14 && bound.Index == 0 && bound.Disp == 0x10
-		}
-		pos += inst.Len
+	first, err := x86asm.Decode(code, 64)
+	if err != nil {
+		return false
 	}
-	return false
+	if comparesWithStackBound(first, x86asm.RSP) {
+		return true
+	}
+	if first.Op != x86asm.LEA {
+		return false
+	}
+	lowest, isReg := first.Args[0].(x86asm.Reg)
+	from, isMem := first.Args[1].(x86asm.Mem)
+	// The decoder leaves the sign of a 32-bit displacement to its caller.
+	if !isReg || !isMem || from.Base != x86asm.RSP || from.Index != 0 || int32(from.Disp) >= 0 {
+		return false
+	}
+	second, err := x86asm.Decode(code[first.Len:], 64)
+	return err == nil && comparesWithStackBound(second, lowest)
+}
+
+// comparesWithStackBound reports whether inst is cmp reg, [r14+0x10].
+func comparesWithStackBound(inst x86asm.Inst, reg x86asm.Reg) bool {
+	bound, ok := inst.Args[1].(x86asm.Mem)
+	return inst.Op == x86asm.CMP && inst.Args[0] == reg &&
+		ok && bound.Base == x86asm.R14 && bound.Index == 0 && bound.Disp == 0x10
 }
 
 // returnOffsets decodes a whole function and returns the offset of each RET

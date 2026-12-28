@@ -1,4 +1,3 @@
-// Package ebpf provides eBPF program loading and management for S3 traffic tracing.
 package ebpf
 
 import (
@@ -8,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 )
 
@@ -90,7 +90,7 @@ func (f *DefaultLibraryFinder) FindS2N() (string, error) {
 	}
 
 	// Check for system libs2n.so
-	if paths := findViaLdconfig("libs2n"); len(paths) > 0 {
+	if paths := findViaLdconfig("libs2n.so*"); len(paths) > 0 {
 		return paths[0], nil
 	}
 
@@ -435,19 +435,25 @@ func getArchSpecificPaths() []string {
 	return paths
 }
 
-// findLibraryByPattern finds a library in a directory matching a pattern.
+// findLibraryByPattern returns the first file in a directory that matches a
+// pattern.
 func findLibraryByPattern(dir, pattern string) string {
 	matches, err := filepath.Glob(filepath.Join(dir, pattern))
-	if err != nil || len(matches) == 0 {
+	if err != nil {
 		return ""
 	}
-
-	// Return the first match (patterns are ordered by preference)
-	return matches[0]
+	for _, path := range matches {
+		if validateLibraryPath(path) == nil {
+			return path
+		}
+	}
+	return ""
 }
 
-// findViaLdconfig uses ldconfig to find library paths.
-func findViaLdconfig(libName string) []string {
+// findViaLdconfig returns the paths ldconfig knows for a library, without those
+// that lead nowhere: its list is of the time it was last run as root.
+// The pattern is as for parseLdConfigOutput.
+func findViaLdconfig(pattern string) []string {
 	// Try to run ldconfig -p
 	cmd := exec.Command("ldconfig", "-p")
 	output, err := cmd.Output()
@@ -455,31 +461,30 @@ func findViaLdconfig(libName string) []string {
 		return nil
 	}
 
-	return parseLdConfigOutput(string(output), libName)
+	return slices.DeleteFunc(parseLdConfigOutput(string(output), pattern), func(path string) bool {
+		return validateLibraryPath(path) != nil
+	})
 }
 
-// parseLdConfigOutput parses ldconfig -p output to find library paths.
-func parseLdConfigOutput(output, libName string) []string {
+// parseLdConfigOutput finds the paths of a library in what ldconfig -p prints:
+//
+//	libssl.so.3 (libc6,x86-64) => /usr/lib/x86_64-linux-gnu/libssl.so.3
+//
+// The pattern is that of the whole name in front, as for filepath.Match.
+// libssl.so.3 is neither libssl.so.30 nor a library in /opt/libssl.so.3.d.
+func parseLdConfigOutput(output, pattern string) []string {
 	var paths []string
-
-	lines := strings.Split(output, "\n")
-	for _, line := range lines {
-		// Format: "	libssl.so.3 (libc6,x86-64) => /usr/lib/x86_64-linux-gnu/libssl.so.3"
-		if !strings.Contains(line, libName) {
-			continue
+	for line := range strings.Lines(output) {
+		entry, path, ok := strings.Cut(line, " => ")
+		if !ok {
+			continue // a heading
 		}
-
-		parts := strings.Split(line, "=>")
-		if len(parts) != 2 {
-			continue
-		}
-
-		path := strings.TrimSpace(parts[1])
-		if path != "" {
+		name, _, _ := strings.Cut(strings.TrimSpace(entry), " (")
+		path = strings.TrimSpace(path)
+		if matched, err := filepath.Match(pattern, name); err == nil && matched && path != "" {
 			paths = append(paths, path)
 		}
 	}
-
 	return paths
 }
 

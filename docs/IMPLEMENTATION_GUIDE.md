@@ -1,5 +1,10 @@
 # S3Slower: Implementation Guide for Production Readiness
 
+> **This is an old plan, kept for its history.** What it proposes has been done, or
+> was done differently, and the code it shows is not the code that is there. For how
+> S3Slower works read the package comments (`go doc ./internal/ebpf` and the others)
+> and `internal/ebpf/bpf/s3slower.c`; for how to build it, the README.
+
 This document is an exhaustive, step-by-step guide for completing the partially-built
 features in s3slower. It is written so that a fresh engineering session on a Linux
 host can read this guide and implement every change correctly.

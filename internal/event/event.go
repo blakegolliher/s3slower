@@ -1,4 +1,9 @@
-// Package event provides S3 event processing and correlation.
+// Package event turns a captured request and the start of its response into
+// the event that s3slower reports, and queues events between the goroutine
+// that reads them from the kernel and the one that writes them out.
+//
+// Which response belongs to which request was settled before that, by the BPF
+// programs.
 package event
 
 import (
@@ -8,12 +13,19 @@ import (
 	"github.com/s3slower/s3slower/internal/http"
 )
 
-// S3Event represents a captured S3 operation event.
+// S3Event is one request and its response.
+//
+// The pipeline sets the process fields, the latency and, as a first estimate,
+// the sizes, from what the BPF programs sent. ParseFromRaw then fills in the
+// request's side and ParseStatusCode the response's, each of which corrects its
+// size.
 type S3Event struct {
-	// Timing
+	// Timestamp is when userspace received the sample. The latency is
+	// measured by the probes, so time that a sample spent waiting in the
+	// perf ring moves the first and not the second.
 	Timestamp time.Time
 	LatencyUs uint64
-	LatencyMs float64
+	LatencyMs float64 // the same, set with it by SetLatency
 
 	// Process info
 	PID        uint32
@@ -34,12 +46,14 @@ type S3Event struct {
 	Bucket    string
 	Endpoint  string
 
-	// Sizes: payload (body) bytes in each direction. Header bytes are
-	// not counted.
+	// Sizes: payload (body) bytes in each direction. Header bytes are not
+	// counted. They are what the message's own length says, so an upload
+	// the server refused or a download cut short counts in full. Without
+	// a length they are estimates: see ParseFromRaw and ParseStatusCode.
 	RequestSize  uint64
 	ResponseSize uint64
 
-	// Status
+	// StatusCode is 0 if the response's status was not captured.
 	StatusCode int
 	IsError    bool
 
@@ -47,7 +61,25 @@ type S3Event struct {
 	IsS3Traffic bool
 }
 
-// NewS3Event creates a new S3Event from raw BPF event data.
+// ClientName returns what to show as the client: ClientType, or the name of
+// the thread if that was not set.
+func (e *S3Event) ClientName() string {
+	if e.ClientType == "" {
+		return e.Comm
+	}
+	return e.ClientType
+}
+
+// DisplayBytes returns the one size to show for a request where there is room
+// for one: that of the body sent, for an upload, or else that received.
+func (e *S3Event) DisplayBytes() uint64 {
+	if (e.Method == "PUT" || e.Method == "POST") && e.RequestSize > 0 {
+		return e.RequestSize
+	}
+	return e.ResponseSize
+}
+
+// NewS3Event returns an event received now, with nothing else set.
 func NewS3Event() *S3Event {
 	return &S3Event{
 		Timestamp: time.Now(),
@@ -68,13 +100,16 @@ func (e *S3Event) ParseFromRaw(data []byte, endpoints http.Endpoints) {
 	// RequestSize arrives as the size of the write that carried the
 	// request head. Replace it with the body size when known. GET, HEAD
 	// and DELETE never carry a body, and a complete header block without
-	// Content-Length has none either. For a truncated PUT/POST head the
-	// header may simply be past the capture limit, so keep the write size
-	// as a best effort.
+	// a usable Content-Length is counted as having none either. For a
+	// truncated PUT/POST head the header may simply be past the capture
+	// limit, so keep the write size as a best effort. If all of the write
+	// was captured it is the client that sent the head in parts, and none
+	// of this one is body.
 	switch {
 	case req.HasContentLength:
-		e.RequestSize = uint64(req.ContentLength)
-	case req.HeadersComplete || (req.Method != "PUT" && req.Method != "POST"):
+		e.RequestSize = req.ContentLength
+	case req.HeadersComplete, req.Method != "PUT" && req.Method != "POST",
+		e.RequestSize <= uint64(len(data)):
 		e.RequestSize = 0
 	}
 
@@ -94,10 +129,15 @@ func (e *S3Event) ParseFromRaw(data []byte, endpoints http.Endpoints) {
 	}
 }
 
+// earlyMax is how many bytes of a response the BPF program keeps of tiny reads.
+const earlyMax = 16
+
 // ParseStatusCode extracts the status code and payload size from response
 // data, the bytes the response read returned. ResponseSize must already
-// hold that read's byte count. early holds bytes of tiny reads that came
-// before it (see the BPF program's EARLY_RESP_SIZE), or nil.
+// hold that read's byte count. early holds the first bytes of the response if
+// they came before it in tiny reads (see the BPF program's EARLY_RESP_SIZE),
+// or nil. Bytes between early and data are missing if there were more than
+// earlyMax of them.
 func (e *S3Event) ParseStatusCode(data, early []byte) {
 	resp := http.ParseResponse(data)
 	headerLen := resp.HeaderLen
@@ -106,15 +146,17 @@ func (e *S3Event) ParseStatusCode(data, early []byte) {
 	// 100-continue upload one byte at a time. When that response is final
 	// (403, 503 SlowDown) the response read starts at the header lines and
 	// the status is only in early.
-	if resp.StatusCode == 0 && bytes.HasPrefix(early, []byte("HTTP/")) {
+	if resp.StatusCode == 0 && len(early) > 0 {
 		head := make([]byte, 0, len(early)+2+len(data))
-		head = append(append(append(head, early...), "\r\n"...), data...)
-		if r := http.ParseResponse(head); r.StatusCode >= 200 {
+		head = append(head, early...)
+		if len(early) >= earlyMax {
+			// What is missing ends in the status line, or after it.
+			head = append(bytes.TrimRight(head, "\r\n"), "\r\n"...)
+		}
+		before := len(head)
+		if r := http.ParseResponse(append(head, data...)); r.StatusCode >= 200 {
 			resp = r
-			headerLen = 0
-			if r.HeaderLen > len(early)+2 {
-				headerLen = r.HeaderLen - len(early) - 2
-			}
+			headerLen = max(0, r.HeaderLen-before)
 		}
 	}
 
@@ -128,22 +170,28 @@ func (e *S3Event) ParseStatusCode(data, early []byte) {
 	}
 
 	switch {
-	case e.Method == "HEAD":
-		// HEAD carries no body; its Content-Length describes the object.
+	case !hasBody(e.Method, resp.StatusCode):
+		// Such a response can still have a Content-Length. It describes
+		// the object, not anything that was sent.
 		e.ResponseSize = 0
 	case resp.HasContentLength:
 		// The TLS read returns only the first record (e.g. 4096 bytes)
 		// of a larger body; Content-Length has the full payload size.
-		e.ResponseSize = uint64(resp.ContentLength)
-	case headerLen > 0:
-		// No Content-Length (204, chunked): count only the body bytes
-		// that arrived with the head.
-		if uint64(headerLen) < e.ResponseSize {
-			e.ResponseSize -= uint64(headerLen)
-		} else {
-			e.ResponseSize = 0
-		}
+		e.ResponseSize = resp.ContentLength
+	case headerLen > 0 && uint64(headerLen) < e.ResponseSize:
+		// No length (chunked, or up to the end of the connection): an
+		// estimate, the body bytes that arrived with the head.
+		e.ResponseSize -= uint64(headerLen)
+	default:
+		// Nothing says how much of the read was body, or that any was.
+		e.ResponseSize = 0
 	}
+}
+
+// hasBody reports whether a response with this status to a request with this
+// method has a body (RFC 9112, 6.3).
+func hasBody(method string, status int) bool {
+	return method != "HEAD" && status != 204 && status != 304 && (status == 0 || status >= 200)
 }
 
 // SetLatency sets the latency in microseconds and calculates milliseconds.
@@ -152,7 +200,9 @@ func (e *S3Event) SetLatency(latencyUs uint64) {
 	e.LatencyMs = float64(latencyUs) / 1000.0
 }
 
-// EventProcessor handles incoming BPF events and produces S3Events.
+// EventProcessor is the buffer between the goroutine that reads events and the
+// one that reports them. The sender owns it: only it calls Close, once, after
+// its last SendEvent. Sending after that panics.
 type EventProcessor struct {
 	eventChan chan *S3Event
 }
@@ -164,12 +214,14 @@ func NewEventProcessor(bufferSize int) *EventProcessor {
 	}
 }
 
-// Events returns the channel for processed events.
+// Events returns the channel for processed events. It is closed by Close, and
+// the events still in it can be received after that.
 func (p *EventProcessor) Events() <-chan *S3Event {
 	return p.eventChan
 }
 
-// SendEvent sends an event directly to the channel (non-blocking).
+// SendEvent puts an event in the channel. It returns false, without waiting,
+// if the channel is full.
 func (p *EventProcessor) SendEvent(event *S3Event) bool {
 	select {
 	case p.eventChan <- event:
@@ -179,7 +231,7 @@ func (p *EventProcessor) SendEvent(event *S3Event) bool {
 	}
 }
 
-// Close closes the event processor.
+// Close closes the channel.
 func (p *EventProcessor) Close() {
 	close(p.eventChan)
 }

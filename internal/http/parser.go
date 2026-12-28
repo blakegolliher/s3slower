@@ -4,7 +4,6 @@ package http
 import (
 	"bytes"
 	"net"
-	"strconv"
 	"strings"
 )
 
@@ -12,12 +11,14 @@ import (
 type Request struct {
 	Method string
 	Host   string
-	Path   string
+	// Path is the request target. If the capture ends within it, it is as
+	// much as was captured, less a query parameter whose name may be cut.
+	Path string
 
 	// ContentLength is the request body size. For aws-chunked uploads it
 	// is x-amz-decoded-content-length (the object size), not the encoded
 	// wire size. Only meaningful when HasContentLength is set.
-	ContentLength    int
+	ContentLength    uint64
 	HasContentLength bool
 
 	// HeadersComplete reports whether the blank line ending the header
@@ -33,71 +34,51 @@ type Request struct {
 	CopySource bool
 }
 
-// ParseRequest parses a raw (possibly truncated) HTTP request head.
-// Returns a zero Request for invalid or empty input.
+// ParseRequest parses a raw (possibly truncated) HTTP/1.x request head.
+// It returns a zero Request for anything that does not start with one.
 func ParseRequest(raw []byte) Request {
-	var r Request
-	if len(raw) == 0 {
-		return r
-	}
-
-	lines := strings.Split(string(raw), "\r\n")
-
-	// Request line: METHOD PATH VERSION
-	parts := strings.Fields(lines[0])
-	if len(parts) < 2 {
+	h := splitHead(raw)
+	method, target, ok := parseRequestLine(h.start, h.startComplete)
+	if !ok {
 		return Request{}
 	}
-	r.Method = parts[0]
-	r.Path = parts[1]
+	r := Request{Method: string(method), Path: string(target), HeadersComplete: h.complete}
 
-	decodedLength := -1
-	for _, line := range lines[1:] {
-		if line == "" {
-			r.HeadersComplete = true
-			break
-		}
-
-		colonIdx := strings.Index(line, ":")
-		if colonIdx == -1 {
-			continue
-		}
-
-		headerName := strings.ToLower(strings.TrimSpace(line[:colonIdx]))
-		headerValue := strings.TrimSpace(line[colonIdx+1:])
-
-		switch headerName {
-		case "host":
-			r.Host = headerValue
-		case "content-length":
-			if cl, err := strconv.Atoi(headerValue); err == nil {
-				r.ContentLength = cl
-				r.HasContentLength = true
-			}
-		case "x-amz-decoded-content-length":
-			if cl, err := strconv.Atoi(headerValue); err == nil {
-				decodedLength = cl
-			}
-		case "range":
-			r.Range = headerValue
-		case "x-amz-copy-source":
+	var wire, decoded bodyLength
+	for rest := h.fields; len(rest) > 0; {
+		var name, value []byte
+		name, value, rest = nextField(rest)
+		switch {
+		case isField(name, "host"):
+			r.Host = string(value)
+		case isField(name, "content-length"):
+			wire.add(value)
+		case isField(name, "x-amz-decoded-content-length"):
+			decoded.add(value)
+		case isField(name, "range"):
+			r.Range = string(value)
+		case isField(name, "x-amz-copy-source"):
 			r.CopySource = true
 		}
 	}
 
 	// The decoded length wins regardless of header order.
-	if decodedLength >= 0 {
-		r.ContentLength = decodedLength
-		r.HasContentLength = true
+	length := wire
+	if decoded.known {
+		length = decoded
 	}
-
+	r.ContentLength, r.HasContentLength = length.value, length.known
 	return r
 }
 
 // Response holds the parts of an HTTP response head that s3slower uses.
 type Response struct {
-	StatusCode       int
-	ContentLength    int
+	// StatusCode is 0 if no whole, valid status was captured.
+	StatusCode int
+
+	// ContentLength is only meaningful when HasContentLength is set: a
+	// length that is missing, cut short or malformed is not a length of 0.
+	ContentLength    uint64
 	HasContentLength bool
 
 	// HeaderLen is the length of the header block including the final
@@ -105,61 +86,45 @@ type Response struct {
 	HeaderLen int
 }
 
-// ParseResponse parses a raw (possibly truncated) HTTP response head.
-// Returns a zero Response for invalid or empty input.
+// ParseResponse parses a raw (possibly truncated) HTTP/1.x response head.
+// Interim (1xx) responses in front of the final one are passed over; one that
+// nothing follows is returned itself. Anything else gives a zero Response.
 func ParseResponse(raw []byte) Response {
-	var r Response
-	if !bytes.HasPrefix(raw, []byte("HTTP/")) {
-		return r
-	}
-
-	// Status code is the run of digits after the first space.
-	spaceIdx := bytes.IndexByte(raw[5:], ' ')
-	if spaceIdx == -1 {
-		return r
-	}
-	start := 5 + spaceIdx + 1
-	end := start
-	for end < len(raw) && raw[end] >= '0' && raw[end] <= '9' {
-		end++
-	}
-	sc, err := strconv.Atoi(string(raw[start:end]))
-	if err != nil {
-		return r
-	}
-	r.StatusCode = sc
-
-	if idx := bytes.Index(raw, []byte("\r\n\r\n")); idx != -1 {
-		r.HeaderLen = idx + 4
-		// A 1xx interim head followed by the final response in the same
-		// read: report the final response.
-		if sc >= 100 && sc < 200 && bytes.HasPrefix(raw[r.HeaderLen:], []byte("HTTP/")) {
-			final := ParseResponse(raw[r.HeaderLen:])
-			if final.HeaderLen > 0 {
-				final.HeaderLen += r.HeaderLen
-			}
-			return final
+	skipped := 0
+	for {
+		h := splitHead(raw[skipped:])
+		status := parseStatusLine(h.start)
+		if status == 0 {
+			return Response{}
 		}
-	}
-
-	lines := strings.Split(string(raw), "\r\n")
-	for _, line := range lines[1:] {
-		if line == "" {
-			break
-		}
-		colonIdx := strings.Index(line, ":")
-		if colonIdx == -1 {
+		if status < 200 && h.complete && skipped+h.size < len(raw) {
+			skipped += h.size
 			continue
 		}
-		if strings.EqualFold(strings.TrimSpace(line[:colonIdx]), "content-length") {
-			if cl, err := strconv.Atoi(strings.TrimSpace(line[colonIdx+1:])); err == nil {
-				r.ContentLength = cl
-				r.HasContentLength = true
+
+		r := Response{StatusCode: status}
+		if h.complete {
+			r.HeaderLen = skipped + h.size
+		}
+		var length bodyLength
+		chunked := false
+		for rest := h.fields; len(rest) > 0; {
+			var name, value []byte
+			name, value, rest = nextField(rest)
+			switch {
+			case isField(name, "content-length"):
+				length.add(value)
+			case isField(name, "transfer-encoding"):
+				// identity is none, from before RFC 9112 dropped it.
+				chunked = chunked || !bytes.EqualFold(value, []byte("identity"))
 			}
 		}
+		// A transfer encoding overrides the length (RFC 9112, 6.3).
+		if !chunked {
+			r.ContentLength, r.HasContentLength = length.value, length.known
+		}
+		return r
 	}
-
-	return r
 }
 
 // IsIPAddress checks if the given string is an IP address (IPv4 or IPv6),
@@ -173,10 +138,14 @@ func IsIPAddress(s string) bool {
 	return net.ParseIP(strings.Trim(s, "[]")) != nil
 }
 
-// IsLikelyS3Traffic checks whether raw HTTP request data contains AWS S3
-// signature headers (x-amz-*), indicating this is S3 traffic rather than
-// unrelated HTTP traffic (e.g., Prometheus scrapes, Grafana queries).
+// IsLikelyS3Traffic checks whether the head of a raw HTTP request has AWS
+// signature markers (x-amz-*) in its target or its headers, which sets S3
+// apart from unrelated HTTP traffic (Prometheus scrapes, Grafana queries). The
+// body is not looked at: anything can be in there.
 func IsLikelyS3Traffic(data []byte) bool {
+	if h := splitHead(data); h.complete {
+		data = data[:h.size]
+	}
 	lower := bytes.ToLower(data)
 	return bytes.Contains(lower, []byte("x-amz-")) ||
 		bytes.Contains(lower, []byte("aws4-hmac-sha256"))
@@ -257,8 +226,9 @@ func splitPath(target string) (path string, params map[string]bool) {
 		}
 		// What signs a request in its URL is left out: a presigned
 		// request is for what the same request with its signature in
-		// the headers is for.
-		if name := strings.ToLower(kv); !isAuthParam(name) {
+		// the headers is for. So is x-id, the operation's name, which
+		// newer SDKs add to every request.
+		if name := strings.ToLower(kv); name != "x-id" && !isAuthParam(name) {
 			params[name] = true
 		}
 	}
@@ -278,12 +248,13 @@ func isAuthParam(name string) bool {
 	return strings.HasPrefix(name, "x-amz-") || strings.HasPrefix(name, "x-goog-")
 }
 
-// isBucketOnlyPath returns true if the path contains only a bucket name
-// (single path segment with no key). The query string must already be
-// stripped.
+// isBucketOnlyPath reports whether a path-style path, without its query, names
+// a bucket and no key. Only the first slash after the bucket separates the
+// two; any other belongs to the key, so "/b/" is bucket b and "/b//" is the
+// key "/" in it.
 func isBucketOnlyPath(path string) bool {
-	parts := strings.Split(strings.Trim(path, "/"), "/")
-	return len(parts) == 1 && parts[0] != ""
+	bucket, key, _ := strings.Cut(strings.TrimPrefix(path, "/"), "/")
+	return bucket != "" && key == ""
 }
 
 // DetectS3Operation determines the S3 operation from method and target.

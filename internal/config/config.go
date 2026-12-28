@@ -2,7 +2,11 @@
 package config
 
 import (
+	"errors"
 	"fmt"
+	"maps"
+	"math"
+	"net/netip"
 	"os"
 	"sort"
 	"strings"
@@ -19,16 +23,13 @@ const (
 	MatchTypeCmdlineSubstring MatchType = "cmdline_substring"
 )
 
-// ValidMatchTypes is the set of valid match types.
-var ValidMatchTypes = map[MatchType]bool{
-	MatchTypeComm:             true,
-	MatchTypeExeBasename:      true,
-	MatchTypeCmdlineSubstring: true,
-}
-
 // ValidateMatchType checks if a match type is valid.
 func ValidateMatchType(mt string) bool {
-	return ValidMatchTypes[MatchType(mt)]
+	switch MatchType(mt) {
+	case MatchTypeComm, MatchTypeExeBasename, MatchTypeCmdlineSubstring:
+		return true
+	}
+	return false
 }
 
 // TargetConfig represents a single target configuration. Probes attach
@@ -57,6 +58,10 @@ type targetsFileYAML struct {
 	Targets []targetConfigYAML `yaml:"targets"`
 }
 
+// errEmptyFile is returned for a file without any YAML content: nothing, or
+// nothing but blank lines, comments and document markers.
+var errEmptyFile = errors.New("the file is empty")
+
 // LoadTargets loads target configurations from a YAML file.
 func LoadTargets(path string) ([]TargetConfig, error) {
 	if path == "" {
@@ -67,7 +72,10 @@ func LoadTargets(path string) ([]TargetConfig, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to read config file: %w", err)
 	}
+	return parseTargets(data)
+}
 
+func parseTargets(data []byte) ([]TargetConfig, error) {
 	var file targetsFileYAML
 	if err := yaml.Unmarshal(data, &file); err != nil {
 		return nil, fmt.Errorf("failed to parse YAML: %w", err)
@@ -108,11 +116,8 @@ func LoadTargets(path string) ([]TargetConfig, error) {
 			return nil, fmt.Errorf("target %s: invalid match type '%s'", t.ID, t.Match.Type)
 		}
 
-		// Convert label values to strings
-		promLabels := make(map[string]string)
-		for k, v := range t.PromLabels {
-			promLabels[k] = fmt.Sprintf("%v", v)
-		}
+		promLabels := make(map[string]string, len(t.PromLabels)) // not nil, also without labels
+		maps.Copy(promLabels, t.PromLabels)
 
 		targets = append(targets, TargetConfig{
 			ID:         t.ID,
@@ -144,9 +149,12 @@ func CollectExtraLabelKeys(targets []TargetConfig) []string {
 
 // AppConfig represents the main application configuration.
 type AppConfig struct {
-	MinLatencyMs int  `yaml:"min_latency_ms"`
-	PID          int  `yaml:"pid,omitempty"`
-	Debug        bool `yaml:"debug"`
+	// MinLatencyMs is how long a request has to take to be reported. Zero
+	// reports them all.
+	MinLatencyMs int `yaml:"min_latency_ms"`
+	// PID is the one process to trace. Zero, or leaving it out, traces all.
+	PID   int  `yaml:"pid,omitempty"`
+	Debug bool `yaml:"debug"`
 	// PerfBufferKB is the size in KiB of each CPU's kernel perf ring.
 	// Zero, or leaving it out, keeps the built-in default.
 	PerfBufferKB int `yaml:"perf_buffer_kb,omitempty"`
@@ -163,6 +171,12 @@ type AppConfig struct {
 type PrometheusConfig struct {
 	Host Hosts `yaml:"prom_exporter_host"`
 	Port int   `yaml:"prom_exporter_port"`
+
+	// Configured is set if the file has a prometheus section, also one
+	// with nothing in it. Host and Port have their defaults either way,
+	// and do not tell a file that asks for the exporter from one that does
+	// not mention it.
+	Configured bool `yaml:"-"`
 }
 
 // Hosts are the addresses the Prometheus exporter listens on. In the
@@ -173,31 +187,63 @@ type PrometheusConfig struct {
 //	prom_exporter_host: ["127.0.0.1", "10.0.0.5"]
 type Hosts []string
 
-// SplitHosts reads addresses separated by commas, as --host takes them.
-func SplitHosts(s string) Hosts {
+// ParseHosts reads addresses separated by commas, as --host takes them. It
+// fails if there is none: an address that was given and is not one must not
+// end up as the default, which is every interface.
+func ParseHosts(s string) (Hosts, error) {
 	var hosts Hosts
-	for _, host := range strings.Split(s, ",") {
-		if host = strings.TrimSpace(host); host != "" {
-			hosts = append(hosts, host)
+	for _, item := range strings.Split(s, ",") {
+		if item = strings.TrimSpace(item); item == "" {
+			continue
+		}
+		host, err := parseHost(item)
+		if err != nil {
+			return nil, err
+		}
+		hosts = append(hosts, host)
+	}
+	if len(hosts) == 0 {
+		return nil, fmt.Errorf("%q has no address in it", s)
+	}
+	return hosts, nil
+}
+
+// parseHost checks one address: a hostname, an IPv4 address, or an IPv6
+// address, which may be in brackets and is returned without them.
+func parseHost(s string) (string, error) {
+	host := s
+	if strings.ContainsAny(s, "[]") {
+		host = strings.TrimSuffix(strings.TrimPrefix(s, "["), "]")
+		if len(host) != len(s)-2 || !strings.Contains(host, ":") {
+			return "", fmt.Errorf("%q is not an address: brackets go around an IPv6 address", s)
 		}
 	}
-	return hosts
+	if strings.Contains(host, ":") {
+		if _, err := netip.ParseAddr(host); err != nil {
+			return "", fmt.Errorf("%q is not an address (the port is a setting of its own)", s)
+		}
+	}
+	return host, nil
 }
 
 // UnmarshalYAML accepts a string or a list of strings.
 func (h *Hosts) UnmarshalYAML(value *yaml.Node) error {
 	switch value.Kind {
 	case yaml.ScalarNode:
-		*h = SplitHosts(value.Value)
+		hosts, err := ParseHosts(value.Value)
+		if err != nil {
+			return fmt.Errorf("line %d: prom_exporter_host: %w", value.Line, err)
+		}
+		*h = hosts
 		return nil
 	case yaml.SequenceNode:
 		var items []string
 		if err := value.Decode(&items); err != nil {
 			return err
 		}
-		var hosts Hosts
-		for _, item := range items {
-			hosts = append(hosts, SplitHosts(item)...)
+		hosts, err := ParseHosts(strings.Join(items, ","))
+		if err != nil {
+			return fmt.Errorf("line %d: prom_exporter_host: %w", value.Line, err)
 		}
 		*h = hosts
 		return nil
@@ -239,12 +285,67 @@ func LoadAppConfig(path string) (*AppConfig, error) {
 		return nil, fmt.Errorf("failed to read config file: %w", err)
 	}
 
+	return parseAppConfig(data)
+}
+
+func parseAppConfig(data []byte) (*AppConfig, error) {
 	config := DefaultConfig()
 	if err := yaml.Unmarshal(data, config); err != nil {
 		return nil, fmt.Errorf("failed to parse YAML: %w", err)
 	}
-
+	// A section whose settings are all commented out is a null to YAML and
+	// changes nothing in config, but it is there.
+	var sections struct{ Prometheus yaml.Node }
+	if err := yaml.Unmarshal(data, &sections); err != nil {
+		return nil, fmt.Errorf("failed to parse YAML: %w", err)
+	}
+	config.Prometheus.Configured = !sections.Prometheus.IsZero()
+	if err := config.validate(); err != nil {
+		return nil, err
+	}
 	return config, nil
+}
+
+// MaxPID is the largest process ID there can be: the kernel's type for one is
+// a signed 32-bit number.
+const MaxPID = math.MaxInt32
+
+// validate refuses values that would otherwise be ignored or turned into
+// others. A negative PID, say, would trace every process.
+func (c *AppConfig) validate() error {
+	if c.MinLatencyMs < 0 {
+		return fmt.Errorf("min_latency_ms: %d is negative (0 reports every request)", c.MinLatencyMs)
+	}
+	if c.PID < 0 || c.PID > MaxPID {
+		return fmt.Errorf("pid: %d is not a process ID (leave it out, or 0, to trace every process)", c.PID)
+	}
+	// Leaving the address out keeps the default, so this is one without a
+	// value. It must not be taken for every interface.
+	if len(c.Prometheus.Host) == 0 {
+		return errors.New("prom_exporter_host: no address is given (leave the setting out to serve on every interface)")
+	}
+	if c.Prometheus.Port < 0 || c.Prometheus.Port > math.MaxUint16 {
+		return fmt.Errorf("prom_exporter_port: %d is not a port", c.Prometheus.Port)
+	}
+	return nil
+}
+
+// readForReload reads a file that has changed. An empty one is an error: it
+// is what a file looks like while it is being saved, and taking it for one
+// that sets nothing would reset every setting for a moment.
+func readForReload(path string) ([]byte, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var document yaml.Node
+	if err := yaml.Unmarshal(data, &document); err != nil {
+		return nil, fmt.Errorf("failed to parse YAML: %w", err)
+	}
+	if document.IsZero() || len(document.Content) == 1 && document.Content[0].Tag == "!!null" {
+		return nil, errEmptyFile
+	}
+	return data, nil
 }
 
 // DefaultConfig returns the default application configuration.

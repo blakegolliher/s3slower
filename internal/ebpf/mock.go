@@ -1,4 +1,3 @@
-// Package ebpf provides eBPF program loading and management for S3 traffic tracing.
 package ebpf
 
 import (
@@ -21,6 +20,14 @@ type MockTracer struct {
 	onDrop     func(reason string, count uint64)
 	loadErr    error
 	uprobeErr  error
+	filterErr  error
+	execErr    error
+	onExec     func(pid uint32)
+	onExecLoss func(count uint64)
+
+	// calls counts the callbacks under way, which Stop waits for as the
+	// real tracer does.
+	calls sync.WaitGroup
 
 	attachTime    time.Time
 	eventsRecv    uint64
@@ -134,9 +141,46 @@ func (m *MockTracer) AttachGoTLSUprobes(binaryPath string, points *GoTLSProbePoi
 	}, nil
 }
 
-// WatchExec is a no-op in mock mode.
-func (m *MockTracer) WatchExec(callback func(pid uint32)) error {
+// WatchExec keeps the callbacks for InjectExec and InjectExecLoss.
+func (m *MockTracer) WatchExec(onExec func(pid uint32), onLost func(count uint64)) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if m.execErr != nil {
+		return m.execErr
+	}
+	m.onExec, m.onExecLoss = onExec, onLost
 	return nil
+}
+
+// InjectExec reports that a process has started a program, if anyone is
+// watching for that. Test-only.
+func (m *MockTracer) InjectExec(pid uint32) {
+	m.mu.RLock()
+	callback := m.onExec
+	if callback != nil {
+		m.calls.Add(1)
+		defer m.calls.Done()
+	}
+	m.mu.RUnlock()
+	if callback != nil {
+		callback(pid)
+	}
+}
+
+// InjectExecLoss reports that a number of program starts were missed.
+// Test-only.
+func (m *MockTracer) InjectExecLoss(count uint64) {
+	m.mu.RLock()
+	callback := m.onExecLoss
+	if callback != nil {
+		m.calls.Add(1)
+		defer m.calls.Done()
+	}
+	m.mu.RUnlock()
+	if callback != nil {
+		callback(count)
+	}
 }
 
 // DetachAll detaches all mock probes.
@@ -158,13 +202,14 @@ func (m *MockTracer) Start(callback EventCallback) error {
 	return nil
 }
 
-// Stop stops the mock event loop.
+// Stop stops the mock event loop and waits for an event that is being
+// delivered.
 func (m *MockTracer) Stop() {
 	m.mu.Lock()
-	defer m.mu.Unlock()
-
 	m.running = false
-	m.callback = nil
+	m.callback, m.onExec, m.onExecLoss = nil, nil, nil
+	m.mu.Unlock()
+	m.calls.Wait()
 }
 
 // Stats returns mock probe statistics.
@@ -182,19 +227,27 @@ func (m *MockTracer) Stats() ProbeStats {
 }
 
 // SetTargetPID sets the target PID filter.
-func (m *MockTracer) SetTargetPID(pid uint32) {
+func (m *MockTracer) SetTargetPID(pid uint32) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
+	if m.filterErr != nil {
+		return m.filterErr
+	}
 	m.targetPID = pid
+	return nil
 }
 
 // SetMinLatency sets the minimum latency filter.
-func (m *MockTracer) SetMinLatency(latencyUs uint64) {
+func (m *MockTracer) SetMinLatency(latencyUs uint64) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
+	if m.filterErr != nil {
+		return m.filterErr
+	}
 	m.minLatency = latencyUs
+	return nil
 }
 
 // SetDropCallback satisfies the Tracer interface. The mock does not emit
@@ -255,11 +308,13 @@ func (m *MockTracer) InjectEvent(event *RawEvent) {
 	callback := m.callback
 	targetPID := m.targetPID
 	minLatency := m.minLatency
-	m.mu.RUnlock()
-
 	if !running || callback == nil {
+		m.mu.RUnlock()
 		return
 	}
+	m.calls.Add(1) // before Stop can take the lock and start waiting
+	m.mu.RUnlock()
+	defer m.calls.Done()
 
 	// Apply PID filter
 	if targetPID != 0 && event.PID != targetPID {
@@ -293,6 +348,23 @@ func (m *MockTracer) SetUprobeError(err error) {
 	defer m.mu.Unlock()
 
 	m.uprobeErr = err
+}
+
+// SetExecError sets an error to return from WatchExec. Test-only fault injection.
+func (m *MockTracer) SetExecError(err error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	m.execErr = err
+}
+
+// SetFilterError sets an error to return from SetTargetPID and SetMinLatency,
+// or none if it is nil. Test-only fault injection.
+func (m *MockTracer) SetFilterError(err error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	m.filterErr = err
 }
 
 // MockLibraryFinder is a mock implementation of LibraryFinder.

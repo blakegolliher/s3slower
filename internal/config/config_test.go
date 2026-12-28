@@ -1,4 +1,3 @@
-// Package config provides configuration loading and validation.
 package config
 
 import (
@@ -406,7 +405,7 @@ func TestPrometheusHosts(t *testing.T) {
 		{"flow_list", `prom_exporter_host: ["127.0.0.1", "::1"]`, Hosts{"127.0.0.1", "::1"}},
 		{"block_list", "prom_exporter_host:\n    - 127.0.0.1\n    - 10.0.0.5", Hosts{"127.0.0.1", "10.0.0.5"}},
 		{"not_given", `prom_exporter_port: 9100`, Hosts{"::"}},
-		{"empty_keeps_nothing", `prom_exporter_host: ""`, nil},
+		{"in_brackets", `prom_exporter_host: "[::1]"`, Hosts{"::1"}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -426,6 +425,69 @@ func TestPrometheusHosts(t *testing.T) {
 		assert.Contains(t, err.Error(), "prom_exporter_host")
 	})
 
-	assert.Equal(t, Hosts{"::", "127.0.0.1"}, SplitHosts(" :: ,127.0.0.1,, "))
-	assert.Nil(t, SplitHosts(""))
+	// An address that is none is an error, not every interface.
+	for _, content := range []string{
+		``, `null`, `~`, `""`, `" , "`, `[]`, `["", ","]`, `"[::1"`, `"::1]"`, `["127.0.0.1", "[::1"]`, `"[127.0.0.1]"`, `"[]"`,
+		`"127.0.0.1:9100"`, `"[::1]:9100"`, `"http://127.0.0.1"`, `"::g"`,
+	} {
+		_, err := parseAppConfig([]byte("prometheus: {prom_exporter_host: " + content + "}"))
+		if assert.Error(t, err, content) {
+			assert.Contains(t, err.Error(), "prom_exporter_host", content)
+		}
+	}
+
+	for in, want := range map[string]Hosts{
+		" :: ,127.0.0.1,, ":           {"::", "127.0.0.1"},
+		"[fd00::5],metrics.internal":  {"fd00::5", "metrics.internal"},
+		"fe80::1%eth0,::ffff:1.2.3.4": {"fe80::1%eth0", "::ffff:1.2.3.4"},
+	} {
+		got, err := ParseHosts(in)
+		require.NoError(t, err, in)
+		assert.Equal(t, want, got)
+	}
+}
+
+// A file asks for the exporter by having a section for it, whatever is in that.
+func TestPrometheusSectionIsNoticed(t *testing.T) {
+	for content, want := range map[string]PrometheusConfig{
+		"debug: true\n": {Host: Hosts{"::"}, Port: 9000},
+		"prometheus:\n": {Host: Hosts{"::"}, Port: 9000, Configured: true},
+		"prometheus:\n  # prom_exporter_port: 9100\n": {Host: Hosts{"::"}, Port: 9000, Configured: true},
+		"# prometheus:\n":                                 {Host: Hosts{"::"}, Port: 9000},
+		"prometheus: {}":                                  {Host: Hosts{"::"}, Port: 9000, Configured: true},
+		"prometheus: {prom_exporter_port: 9100}":          {Host: Hosts{"::"}, Port: 9100, Configured: true},
+		"prometheus: {prom_exporter_host: 127.0.0.1}":     {Host: Hosts{"127.0.0.1"}, Port: 9000, Configured: true},
+		"prometheus: {prom_exporter_host: [10.0.0.5, a]}": {Host: Hosts{"10.0.0.5", "a"}, Port: 9000, Configured: true},
+	} {
+		got, err := parseAppConfig([]byte(content))
+		require.NoError(t, err, content)
+		assert.Equal(t, want, got.Prometheus, content)
+	}
+}
+
+// A value that cannot be meant is refused, at start and in a reload, where it
+// used to be ignored or taken for another.
+func TestImpossibleValuesAreRefused(t *testing.T) {
+	for content, name := range map[string]string{
+		"min_latency_ms: -1\n":                         "min_latency_ms",
+		"pid: -1\n":                                    "pid",
+		"pid: 4294967296\n":                            "pid", // 0 in 32 bits: every process
+		"pid: 2147483648\n":                            "pid",
+		"prometheus: {prom_exporter_port: -1}\n":       "prom_exporter_port",
+		"prometheus: {prom_exporter_port: 65536}\n":    "prom_exporter_port",
+		"min_latency_ms: 99999999999999999999999\n":    "min_latency_ms",
+		"prometheus: {prom_exporter_port: \"http\"}\n": "http",
+	} {
+		_, err := parseAppConfig([]byte(content))
+		if assert.Error(t, err, content) && name != "min_latency_ms" {
+			assert.Contains(t, err.Error(), name, content)
+		}
+	}
+	for _, content := range []string{
+		"min_latency_ms: 0\npid: 0\n", "pid: 1\n", "pid: 2147483647\n",
+		"prometheus: {prom_exporter_port: 0}\n", "prometheus: {prom_exporter_port: 65535}\n",
+	} {
+		_, err := parseAppConfig([]byte(content))
+		assert.NoError(t, err, content)
+	}
 }

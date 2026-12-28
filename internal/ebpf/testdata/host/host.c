@@ -1,0 +1,289 @@
+// Runs the BPF programs without a kernel.
+//
+// The programs are compiled as they are, on top of small stand-ins for the
+// helpers they call, and called with the registers a probe would find. What
+// they decide is tested here; that the kernel accepts them, and that the
+// probes are where the registers hold this, is not.
+//
+// Commands are read from standard input, one to a line:
+//
+//	time US                         set the clock
+//	config KEY VALUE                set a filter
+//	pending                         print the number of pending requests
+//	OP PID TID CONN [HEX[,HEX...]]  a call on a connection with these bytes
+//
+// CONN is a file descriptor, or the address of a connection. For a call that
+// receives, HEX is what it returns, or -N for a failure. go_read_enter and
+// go_read_return, with a goroutine for TID, are the two halves of go_read.
+// Every line is answered with "event HEX" for each event and "ok".
+#include "s3slower.c"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+// ---- memory of the traced process
+
+// What a program may read. Real memory goes on after a buffer, mostly, so
+// reading too much shows nothing in a trace until the day it faults.
+static struct { const char *start; unsigned long size; } readable[32];
+static int readable_count;
+
+static void allow(const void *start, unsigned long size) {
+    if (readable_count == 32)
+        abort();
+    readable[readable_count].start = start;
+    readable[readable_count++].size = size;
+}
+
+long bpf_probe_read_user(void *dst, __u32 size, const void *src) {
+    for (int i = 0; i < readable_count; i++) {
+        const char *start = readable[i].start;
+        if ((const char *)src >= start && (const char *)src + size <= start + readable[i].size) {
+            memcpy(dst, src, size);
+            return 0;
+        }
+    }
+    memset(dst, 0, size);
+    printf("fault: %u bytes\n", size);
+    return -14;
+}
+
+// ---- maps
+
+struct entry {
+    struct entry *next;
+    void *map;
+    char *key, *value;
+};
+static struct entry *entries;
+
+static struct entry **find(void *map, unsigned long key_size, const void *key) {
+    struct entry **at = &entries;
+    while (*at && ((*at)->map != map || memcmp((*at)->key, key, key_size)))
+        at = &(*at)->next;
+    return at;
+}
+
+static struct entry *add(void *map, unsigned long key_size, unsigned long value_size, const void *key) {
+    struct entry *e = calloc(1, sizeof(*e));
+    e->map = map;
+    e->key = malloc(key_size);
+    e->value = calloc(1, value_size);
+    memcpy(e->key, key, key_size);
+    e->next = entries;
+    return entries = e;
+}
+
+void *host_lookup(void *map, int type, unsigned long key_size, unsigned long value_size, const void *key) {
+    struct entry *e = *find(map, key_size, key);
+    if (!e && (type == BPF_MAP_TYPE_ARRAY || type == BPF_MAP_TYPE_PERCPU_ARRAY))
+        e = add(map, key_size, value_size, key); // all elements of an array exist
+    return e ? e->value : NULL;
+}
+
+long host_update(void *map, int type, unsigned long key_size, unsigned long value_size, const void *key, const void *value) {
+    struct entry *e = *find(map, key_size, key);
+    if (!e)
+        e = add(map, key_size, value_size, key);
+    memcpy(e->value, value, value_size);
+    return 0;
+}
+
+long host_delete(void *map, unsigned long key_size, unsigned long value_size, const void *key) {
+    struct entry **at = find(map, key_size, key), *e = *at;
+    if (!e)
+        return -2;
+    *at = e->next;
+    // A program that uses a value after deleting it is caught by this.
+    memset(e->value, 0xdd, value_size);
+    free(e->value);
+    free(e->key);
+    free(e);
+    return 0;
+}
+
+// ---- the rest of the kernel
+
+static __u64 now_us, pid_tgid;
+
+__u64 bpf_ktime_get_ns(void) { return now_us * 1000; }
+__u64 bpf_get_current_pid_tgid(void) { return pid_tgid; }
+
+long bpf_get_current_comm(void *dst, __u32 size) {
+    memset(dst, 0, size);
+    memcpy(dst, "client", 7);
+    return 0;
+}
+
+long host_output(void *map, const void *data, unsigned long size) {
+    if (map != (void *)&events)
+        return 0;
+    printf("event ");
+    for (unsigned long i = 0; i < size; i++)
+        printf("%02x", ((const unsigned char *)data)[i]);
+    printf("\n");
+    return 0;
+}
+
+// ---- commands
+
+struct bytes { char *start; unsigned long size; };
+
+// parse_hex reads up to max buffers, separated by commas.
+static int parse_hex(const char *s, struct bytes *out, int max) {
+    int n = 0;
+    while (n < max) {
+        unsigned long size = strcspn(s, ",") / 2;
+        out[n].start = malloc(size + 1);
+        out[n].size = size;
+        for (unsigned long i = 0; i < size; i++) {
+            unsigned int byte;
+            sscanf(s + 2 * i, "%2x", &byte);
+            out[n].start[i] = (char)byte;
+        }
+        allow(out[n].start, size);
+        n++;
+        s += 2 * size;
+        if (*s != ',')
+            break;
+        s++;
+    }
+    return n;
+}
+
+typedef int (*program)(struct pt_regs *);
+
+// Calls that take a buffer or a vector as the kernel, or a library, does.
+static const struct call {
+    const char *name;
+    program enter, leave;
+    enum { PLAIN, VECTOR, MESSAGE, SIZE_POINTER } form;
+} calls[] = {
+    {"write", kprobe_sys_write},
+    {"sendto", kprobe_sys_sendto},
+    {"writev", kprobe_sys_writev, NULL, VECTOR},
+    {"sendmsg", kprobe_sys_sendmsg, NULL, MESSAGE},
+    {"read", kprobe_sys_read, kretprobe_sys_read},
+    {"recvfrom", kprobe_sys_recvfrom, kretprobe_sys_recvfrom},
+    {"readv", kprobe_sys_readv, kretprobe_sys_readv, VECTOR},
+    {"recvmsg", kprobe_sys_recvmsg, kretprobe_sys_recvmsg, MESSAGE},
+    {"ssl_write", uprobe_ssl_write},
+    {"ssl_read", uprobe_ssl_read, uretprobe_ssl_read},
+    {"ssl_read_ex", uprobe_ssl_read_ex, uretprobe_ssl_read_ex, SIZE_POINTER},
+    {"gnutls_send", uprobe_gnutls_send},
+    {"gnutls_recv", uprobe_gnutls_recv, uretprobe_gnutls_recv},
+    {"pr_write", uprobe_pr_write},
+    {"pr_read", uprobe_pr_read, uretprobe_pr_read},
+    {"connect", kprobe_sys_connect},
+    {"tls_free", uprobe_tls_free},
+};
+
+static void run_call(const struct call *c, unsigned long conn, const char *arg) {
+    enum { MAX = 16 };
+    struct bytes data[MAX] = {{0}};
+    long result = 0;
+    int n = 0;
+    if (arg[0] == '-') {
+        result = atol(arg);
+        n = parse_hex("0000000000000000", data, 1);
+    } else {
+        n = parse_hex(arg, data, MAX);
+        for (int i = 0; i < n; i++)
+            result += data[i].size;
+    }
+
+    struct user_iovec_t vec[MAX];
+    for (int i = 0; i < n; i++) {
+        vec[i].base = (__u64)(unsigned long)data[i].start;
+        vec[i].len = data[i].size;
+    }
+    struct user_msghdr_t msg = {.iov = (__u64)(unsigned long)vec, .iovlen = n};
+    unsigned long read_bytes = result > 0 ? result : 0;
+    allow(vec, n * sizeof(vec[0]));
+    allow(&msg, sizeof(msg));
+    allow(&read_bytes, sizeof(read_bytes));
+
+    struct pt_regs ctx = {.di = conn, .si = (unsigned long)data[0].start, .dx = data[0].size};
+    switch (c->form) {
+    case PLAIN:
+        break;
+    case VECTOR:
+        ctx.si = (unsigned long)vec;
+        ctx.dx = n;
+        break;
+    case MESSAGE:
+        ctx.si = (unsigned long)&msg;
+        ctx.dx = 0;
+        break;
+    case SIZE_POINTER:
+        ctx.cx = (unsigned long)&read_bytes;
+        break;
+    }
+    c->enter(&ctx);
+    if (!c->leave)
+        return;
+    ctx = (struct pt_regs){.ax = c->form == SIZE_POINTER ? result > 0 : result};
+    c->leave(&ctx);
+}
+
+int main(void) {
+    static char line[1 << 20], arg[1 << 20];
+    // Go reads into buffers that outlive the command that starts the read.
+    static char go_buffer[1 << 16];
+    while (fgets(line, sizeof(line), stdin)) {
+        char op[32] = "";
+        unsigned long pid = 0, tid = 0, conn = 0;
+        arg[0] = 0;
+        sscanf(line, "%31s %lu %lu %lu %s", op, &pid, &tid, &conn, arg);
+        pid_tgid = (__u64)pid << 32 | tid;
+        readable_count = 0;
+
+        if (!strcmp(op, "time")) {
+            now_us = pid;
+        } else if (!strcmp(op, "config")) {
+            __u32 key = pid;
+            __u64 value = tid;
+            bpf_map_update_elem(&config_map, &key, &value, BPF_ANY);
+        } else if (!strcmp(op, "pending")) {
+            int n = 0;
+            for (struct entry *e = entries; e; e = e->next)
+                n += e->map == (void *)&req_map;
+            printf("pending %d\n", n);
+        } else if (!strcmp(op, "sendfile")) {
+            struct pt_regs ctx = {.di = conn, .cx = strtoul(arg, NULL, 10)};
+            kprobe_sys_sendfile(&ctx);
+        } else if (!strcmp(op, "go_write")) {
+            struct bytes data;
+            parse_hex(arg, &data, 1);
+            struct pt_regs ctx = {.ax = conn, .bx = (unsigned long)data.start, .cx = data.size, .r14 = tid};
+            uprobe_go_tls_write(&ctx);
+        } else if (!strcmp(op, "go_close")) {
+            struct pt_regs ctx = {.ax = conn, .r14 = tid};
+            uprobe_go_tls_close(&ctx);
+        } else if (!strcmp(op, "go_read_enter")) {
+            struct pt_regs ctx = {.ax = conn, .bx = (unsigned long)go_buffer, .cx = sizeof(go_buffer), .r14 = tid};
+            uprobe_go_tls_read(&ctx);
+        } else if (!strcmp(op, "go_read_return")) {
+            struct bytes data;
+            parse_hex(arg, &data, 1);
+            memcpy(go_buffer, data.start, data.size);
+            allow(go_buffer, data.size);
+            struct pt_regs ctx = {.ax = arg[0] == '-' ? 0 : data.size, .r14 = tid};
+            uretprobe_go_tls_read(&ctx);
+        } else {
+            const struct call *c = NULL;
+            for (unsigned long i = 0; i < sizeof(calls) / sizeof(calls[0]); i++)
+                if (!strcmp(op, calls[i].name))
+                    c = &calls[i];
+            if (!c) {
+                printf("unknown command %s\n", op);
+                return 1;
+            }
+            run_call(c, conn, arg);
+        }
+        printf("ok\n");
+        fflush(stdout);
+    }
+    return 0;
+}

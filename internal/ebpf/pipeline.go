@@ -1,11 +1,24 @@
-// Package ebpf provides eBPF program loading and management for S3 traffic tracing.
+// Package ebpf attaches probes to system calls, TLS libraries and Go programs,
+// and turns what they capture of requests and responses into S3 events.
+//
+// The BPF programs (bpf/s3slower.c) pair each request with its response and
+// measure the time between them. Userspace works out the operation, the status
+// and the sizes from the first bytes of both, some of which are estimates.
+//
+// Pipeline is what the rest of s3slower uses. It finds what to probe, has a
+// Tracer attach the programs and read their samples, and passes events on. The
+// Tracer is a BPFTracer, or in tests a MockTracer.
+//
+// The package is for Linux on x86-64.
 package ebpf
 
 import (
 	"fmt"
+	"math"
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/s3slower/s3slower/internal/event"
@@ -17,22 +30,34 @@ import (
 // full. Runner wires this to the Prometheus events_dropped_total counter.
 type DropCallback func(reason string, count uint64)
 
-// Pipeline connects the BPF tracer to the event processor.
+// Pipeline connects the BPF tracer to the event processor. It is used once:
+// Stop closes the channel of events, so a pipeline that was stopped cannot be
+// started again.
+//
+// mu guards the fields from running to minLatencyMs. It may be held while the
+// tracer is called, except for Stop, which waits for callbacks that need it.
+// The tracer makes its callbacks without holding a lock of its own.
 type Pipeline struct {
-	mu sync.RWMutex
-
 	tracer    Tracer
 	processor *event.EventProcessor
-	running   bool
-	stopCh    chan struct{}
-	debug     bool
+	debug     atomic.Bool
 
-	onDrop DropCallback
+	mu           sync.RWMutex
+	running      bool
+	used         bool // Start or Stop was called
+	onDrop       DropCallback
+	targetPID    uint32 // the tracer's filters, once started
+	minLatencyMs uint64
+
+	// stopCh ends what the pipeline runs in the background, which Stop then
+	// waits for: the look for programs that were missed or are gone, and
+	// the removal of probes from ones that were rewritten.
+	stopCh   chan struct{}
+	stopOnce sync.Once
+	work     sync.WaitGroup
 
 	// Configuration
 	mode          ProbeMode
-	targetPID     uint32
-	minLatencyUs  uint64
 	libraryPath   string
 	libraryFinder LibraryFinder
 	s3Endpoints   httputil.Endpoints
@@ -42,15 +67,22 @@ type Pipeline struct {
 	// of what is running on the machine it is tested on.
 	procRoot string
 
-	// goTraced holds the Go programs with crypto/tls probes on them and
-	// goSkipped the files found to need none, so that each file is
-	// analysed, attached and reported once. See goprograms.go. They have
-	// their own lock because they are used under mu (the scan in Start),
-	// from the exec watcher's goroutine and from the sweep.
+	// goTraced holds the Go programs with crypto/tls probes on them,
+	// goSkipped the files found to need none, and goFailed the programs
+	// that could not be given theirs and are to be tried again. So each
+	// file is analysed, attached and reported once. See goprograms.go.
+	// They have their own lock because they are used under mu (the scan in
+	// Start), from the exec watcher's goroutine and from the sweep.
 	goMu           sync.Mutex
 	goTraced       map[fileKey]*goProgram
 	goSkipped      map[fileKey]struct{}
+	goFailed       map[fileKey]*goFailure
 	unreadableOnce sync.Once
+
+	goTiming      goTiming
+	goRescan      chan struct{} // holds a request to look through the processes
+	execsMissed   atomic.Uint64
+	execsMissedAt sync.Once // the first time, which is reported
 
 	// procNames caches PID -> process name for client labels.
 	procMu    sync.Mutex
@@ -69,7 +101,8 @@ const (
 )
 
 // SetDropCallback registers a callback invoked on every dropped event.
-// The callback runs on the perf-reader goroutine and must not block.
+// The callback runs on the perf-reader goroutine and must not block or stop
+// the pipeline.
 func (p *Pipeline) SetDropCallback(cb DropCallback) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -78,9 +111,19 @@ func (p *Pipeline) SetDropCallback(cb DropCallback) {
 }
 
 func (p *Pipeline) debugf(format string, args ...interface{}) {
-	if p.debug {
-		fmt.Fprintf(os.Stderr, "[DEBUG] [pipeline] "+format+"\n", args...)
+	if p.debug.Load() {
+		event.Messagef("[DEBUG] [pipeline] "+format, args...)
 	}
+}
+
+// SetDebug turns the pipeline's debug messages on or off.
+func (p *Pipeline) SetDebug(on bool) {
+	p.debug.Store(on)
+}
+
+// Debug reports whether the pipeline prints debug messages.
+func (p *Pipeline) Debug() bool {
+	return p.debug.Load()
 }
 
 // PipelineConfig holds configuration for the pipeline.
@@ -133,21 +176,25 @@ func newPipeline(tracer Tracer, finder LibraryFinder, config PipelineConfig) *Pi
 	if bufferSize <= 0 {
 		bufferSize = defaultBufferSize
 	}
-	return &Pipeline{
+	p := &Pipeline{
 		tracer:        tracer,
 		processor:     event.NewEventProcessor(bufferSize),
 		mode:          config.Mode,
 		targetPID:     config.TargetPID,
-		minLatencyUs:  config.MinLatencyMs * 1000,
+		minLatencyMs:  config.MinLatencyMs,
 		libraryPath:   config.LibraryPath,
 		libraryFinder: finder,
 		s3Endpoints:   config.S3Endpoints,
-		debug:         config.Debug,
 		stopCh:        make(chan struct{}),
+		goTiming:      defaultGoTiming,
+		goRescan:      make(chan struct{}, 1),
 	}
+	p.debug.Store(config.Debug)
+	return p
 }
 
-// Start initializes and starts the pipeline.
+// Start initializes and starts the pipeline. A pipeline can be started once:
+// it cannot if it is running or was stopped, nor if an earlier Start failed.
 func (p *Pipeline) Start() error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -155,15 +202,22 @@ func (p *Pipeline) Start() error {
 	if p.running {
 		return fmt.Errorf("pipeline already running")
 	}
+	if p.used {
+		return fmt.Errorf("pipeline cannot be started again")
+	}
+	p.used = true
 
 	// Load the BPF program
 	if err := p.tracer.Load(); err != nil {
 		return fmt.Errorf("failed to load tracer: %w", err)
 	}
 
-	// Set filters
-	p.tracer.SetTargetPID(p.targetPID)
-	p.tracer.SetMinLatency(p.minLatencyUs)
+	// Set the filters while no probe is on. Without them s3slower would
+	// report more than it was asked to, of processes it was not asked about.
+	if err := p.setFilters(p.targetPID, p.minLatencyMs); err != nil {
+		p.tracer.Close()
+		return err
+	}
 
 	// Attach probes based on mode
 	if err := p.attachProbes(); err != nil {
@@ -171,26 +225,64 @@ func (p *Pipeline) Start() error {
 		return fmt.Errorf("failed to attach probes: %w", err)
 	}
 
+	// In auto or gotls mode (without an explicit path), find the Go programs
+	// too. Being told of every start comes first: a program that is started
+	// while the others are gone through is then found one way or the other.
+	findGo := p.mode == ProbeModeAuto || (p.mode == ProbeModeGoTLS && p.libraryPath == "")
+	scanEvery := p.goTiming.sweep
+	if findGo {
+		if err := p.tracer.WatchExec(p.onExec, p.onExecLoss); err != nil {
+			scanEvery = p.goTiming.poll
+			event.Messagef("warning: cannot tell when programs are started: %v. Go programs are looked for every %s, "+
+				"and those that are gone by then are not traced", err, scanEvery)
+		}
+		p.scanGoTLS()
+	}
+
 	// Start event reading
 	if err := p.tracer.Start(p.handleEvent); err != nil {
-		p.tracer.DetachAll()
+		// Its callbacks do not need p.mu before they are given events.
+		p.tracer.Stop()
+		p.work.Wait()
 		p.tracer.Close()
 		return fmt.Errorf("failed to start tracer: %w", err)
 	}
-
 	p.running = true
-	p.stopCh = make(chan struct{})
 
-	// In auto or gotls mode (without an explicit path), watch for new
-	// process starts so Go TLS binaries are discovered instantly.
-	if p.mode == ProbeModeAuto || (p.mode == ProbeModeGoTLS && p.libraryPath == "") {
-		if err := p.tracer.WatchExec(p.onExec); err != nil {
-			fmt.Fprintf(os.Stderr, "warning: exec watcher unavailable, Go TLS auto-discovery disabled: %v\n", err)
-		}
-		go p.watchGoPrograms(p.stopCh)
+	if findGo {
+		p.work.Add(1)
+		go func() {
+			defer p.work.Done()
+			p.watchGoPrograms(p.stopCh, scanEvery)
+		}()
 	}
-
 	return nil
+}
+
+// setFilters tells the tracer what to capture.
+func (p *Pipeline) setFilters(pid uint32, minLatencyMs uint64) error {
+	latencyUs, err := LatencyUs(minLatencyMs)
+	if err != nil {
+		return err
+	}
+	if err := p.tracer.SetTargetPID(pid); err != nil {
+		return fmt.Errorf("failed to set the process filter: %w", err)
+	}
+	if err := p.tracer.SetMinLatency(latencyUs); err != nil {
+		return fmt.Errorf("failed to set the minimum latency: %w", err)
+	}
+	return nil
+}
+
+// LatencyUs converts a minimum latency from milliseconds, as it is set, to
+// microseconds, as the BPF programs compare it. It fails if there is no such
+// number of microseconds.
+func LatencyUs(ms uint64) (uint64, error) {
+	const usPerMs = 1000
+	if ms > math.MaxUint64/usPerMs {
+		return 0, fmt.Errorf("a minimum latency of %d ms is too large", ms)
+	}
+	return ms * usPerMs, nil
 }
 
 // attachOlderOpenSSL attaches to the versions of OpenSSL that are installed
@@ -203,12 +295,13 @@ func (p *Pipeline) attachOlderOpenSSL(newest string) {
 		}
 		p.debugf("Also tracing OpenSSL in %s", path)
 		if err := p.tracer.AttachUprobes(path, ProbeModeOpenSSL); err != nil {
-			fmt.Fprintf(os.Stderr, "warning: failed to attach %s uprobes to %s: %v\n", ProbeModeOpenSSL, path, err)
+			event.Messagef("warning: failed to attach %s uprobes to %s: %v", ProbeModeOpenSSL, path, err)
 		}
 	}
 }
 
-// attachProbes attaches the appropriate probes based on mode.
+// attachProbes attaches the appropriate probes based on mode, except for those
+// of Go programs that have to be found first.
 func (p *Pipeline) attachProbes() error {
 	p.debugf("Attaching probes in mode: %s", p.mode)
 	switch p.mode {
@@ -242,10 +335,7 @@ func (p *Pipeline) attachProbes() error {
 		if p.libraryPath != "" {
 			return p.tracer.AttachUprobes(p.libraryPath, ProbeModeGoTLS)
 		}
-		// What is installed or running now; the exec watcher (started in
-		// Start()) picks up programs that are started later.
-		p.scanGoTLS()
-		return nil
+		return nil // Start finds the programs
 
 	case ProbeModeAuto:
 		// Try to attach all available probes
@@ -259,7 +349,7 @@ func (p *Pipeline) attachProbes() error {
 		for mode, path := range libs {
 			if err := p.tracer.AttachUprobes(path, mode); err != nil {
 				// Log but don't fail - some libraries may not be available
-				fmt.Fprintf(os.Stderr, "warning: failed to attach %s uprobes to %s: %v\n", mode, path, err)
+				event.Messagef("warning: failed to attach %s uprobes to %s: %v", mode, path, err)
 			}
 		}
 		if newest, ok := libs[ProbeModeOpenSSL]; ok {
@@ -270,23 +360,33 @@ func (p *Pipeline) attachProbes() error {
 		for _, binPath := range p.libraryFinder.FindStaticBinaries() {
 			p.debugf("Found statically-linked SSL binary: %s", binPath)
 			if err := p.tracer.AttachUprobes(binPath, ProbeModeOpenSSL); err != nil {
-				fmt.Fprintf(os.Stderr, "warning: failed to attach uprobes to %s: %v\n", binPath, err)
+				event.Messagef("warning: failed to attach uprobes to %s: %v", binPath, err)
 			}
 		}
 
-		// Go programs with crypto/tls that are installed or running now;
-		// the exec watcher (started in Start()) picks up those started
-		// later.
-		p.scanGoTLS()
-		return nil
+		return nil // Start finds the Go programs with crypto/tls
 
 	default:
 		return fmt.Errorf("unsupported probe mode: %s", p.mode)
 	}
 }
 
-// handleEvent processes a raw event from the BPF tracer.
+// handleEvent makes an event of a sample from the BPF programs, which have paired
+// the request with its response and measured the latency. Its time stamp is the
+// present. The sizes are at first those of the one write and the one read that
+// were captured; ParseFromRaw and ParseStatusCode replace them with those of the
+// bodies where the heads tell.
 func (p *Pipeline) handleEvent(raw *RawEvent) {
+	p.mu.RLock()
+	targetPID, onDrop := p.targetPID, p.onDrop
+	p.mu.RUnlock()
+
+	// The BPF programs see to this. It is checked again because what is at
+	// stake is the requests of a process nobody asked about.
+	if targetPID != 0 && raw.PID != targetPID {
+		return
+	}
+
 	// Convert raw event to S3Event
 	s3event := event.NewS3Event()
 
@@ -307,12 +407,14 @@ func (p *Pipeline) handleEvent(raw *RawEvent) {
 	s3event.ParseStatusCode(raw.RespData[:min(int(raw.RespSize), len(raw.RespData))],
 		raw.EarlyResp[:min(int(raw.EarlyLen), len(raw.EarlyResp))])
 
+	if raw.IsPartial != 0 {
+		p.debugf("the start of a response was missed: pid=%d connection=%#x read=%d bytes, status unknown", raw.PID, raw.FD, raw.RespSize)
+	}
+
 	// Send to processor (non-blocking). If the buffer is full we drop and
 	// account for it so the drop is observable, not silent.
-	if !p.processor.SendEvent(s3event) {
-		if p.onDrop != nil {
-			p.onDrop("channel_full", 1)
-		}
+	if !p.processor.SendEvent(s3event) && onDrop != nil {
+		onDrop("channel_full", 1)
 	}
 }
 
@@ -378,27 +480,33 @@ func knownClient(name string) string {
 	return ""
 }
 
-// Stop stops the pipeline.
+// Stop stops the pipeline and waits for everything it runs, a callback that is
+// under way included. The channel of events is closed after the last of them.
+// Calling it again, or on a pipeline that is not running, does nothing.
 func (p *Pipeline) Stop() {
-	p.mu.Lock()
-	if !p.running {
+	p.stopOnce.Do(func() {
+		p.mu.Lock()
+		wasRunning := p.running
+		p.running = false
+		p.used = true
 		p.mu.Unlock()
-		return
-	}
-	close(p.stopCh)
-	p.running = false
-	p.mu.Unlock()
+		if !wasRunning {
+			return
+		}
 
-	// Not under p.mu: tracer.Stop() waits for the reader goroutines, whose
-	// callbacks run pipeline code. One that needed the lock would never
-	// finish.
-	p.tracer.Stop()
-	p.tracer.DetachAll()
-	p.tracer.Close()
-	p.processor.Close()
+		// Not under p.mu: tracer.Stop() waits for the reader goroutines,
+		// whose callbacks run pipeline code. One that needed the lock would
+		// never finish. Once they are done nothing adds to p.work.
+		close(p.stopCh)
+		p.tracer.Stop()
+		p.work.Wait()
+		p.tracer.Close() // takes the probes off as well
+		p.processor.Close()
+	})
 }
 
-// Events returns the channel of processed events.
+// Events returns the channel of processed events. It is closed by Stop, once
+// nothing sends to it any more.
 func (p *Pipeline) Events() <-chan *event.S3Event {
 	return p.processor.Events()
 }
@@ -407,11 +515,14 @@ func (p *Pipeline) Events() <-chan *event.S3Event {
 func (p *Pipeline) Stats() PipelineStats {
 	tracerStats := p.tracer.Stats()
 
+	p.mu.RLock()
+	defer p.mu.RUnlock()
 	return PipelineStats{
 		TracerStats:  tracerStats,
 		Mode:         p.mode,
 		TargetPID:    p.targetPID,
-		MinLatencyUs: p.minLatencyUs,
+		MinLatencyUs: p.minLatencyMs * 1000,
+		ExecsMissed:  p.execsMissed.Load(),
 		Running:      p.running,
 	}
 }
@@ -423,22 +534,38 @@ type PipelineStats struct {
 	TargetPID    uint32
 	MinLatencyUs uint64
 	Running      bool
+
+	// ExecsMissed counts the program starts that went unreported. They are
+	// not requests, so they are no part of TracerStats.EventsDropped.
+	ExecsMissed uint64
 }
 
-// SetTargetPID updates the target PID filter.
-func (p *Pipeline) SetTargetPID(pid uint32) {
+// SetTargetPID updates the target PID filter of a running pipeline. If it
+// fails the filter is what it was.
+func (p *Pipeline) SetTargetPID(pid uint32) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
+	if err := p.tracer.SetTargetPID(pid); err != nil {
+		return fmt.Errorf("failed to set the process filter: %w", err)
+	}
 	p.targetPID = pid
-	p.tracer.SetTargetPID(pid)
+	return nil
 }
 
-// SetMinLatency updates the minimum latency filter.
-func (p *Pipeline) SetMinLatency(latencyMs uint64) {
+// SetMinLatency updates the minimum latency filter of a running pipeline. If
+// it fails the filter is what it was.
+func (p *Pipeline) SetMinLatency(latencyMs uint64) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
-	p.minLatencyUs = latencyMs * 1000
-	p.tracer.SetMinLatency(p.minLatencyUs)
+	latencyUs, err := LatencyUs(latencyMs)
+	if err != nil {
+		return err
+	}
+	if err := p.tracer.SetMinLatency(latencyUs); err != nil {
+		return fmt.Errorf("failed to set the minimum latency: %w", err)
+	}
+	p.minLatencyMs = latencyMs
+	return nil
 }

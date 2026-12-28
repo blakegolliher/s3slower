@@ -34,6 +34,9 @@ debug: false
 # http://<host>:<port>/metrics. There is no authentication, so listen only
 # where the metrics may be read.
 #
+# This section turns the exporter on, as --prometheus does; without either
+# there is none. --prometheus=false turns it off whatever is written here.
+#
 # prom_exporter_host is one address or a list of them:
 #   "::"                         every interface, IPv4 and IPv6 (the default)
 #   "0.0.0.0"                    every interface, IPv4 only

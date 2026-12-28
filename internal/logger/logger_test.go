@@ -1,9 +1,10 @@
-// Package logger provides rotating file logging tests.
 package logger
 
 import (
 	"os"
 	"path/filepath"
+	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -72,17 +73,11 @@ func TestNewRotatingLogger(t *testing.T) {
 	})
 
 	t.Run("fails_on_invalid_directory", func(t *testing.T) {
-		cfg := Config{
-			Dir: "/root/cannot_create_here_without_permission",
-		}
+		file := filepath.Join(t.TempDir(), "file")
+		require.NoError(t, os.WriteFile(file, nil, 0o600))
 
-		logger, err := NewRotatingLogger(cfg)
-		if err == nil {
-			// If we're running as root, this might succeed
-			logger.Close()
-			t.Skip("running as root, cannot test permission error")
-		}
-		assert.Error(t, err)
+		_, err := NewRotatingLogger(Config{Dir: filepath.Join(file, "logs")})
+		assert.ErrorIs(t, err, syscall.ENOTDIR)
 	})
 }
 
@@ -239,6 +234,9 @@ func TestLogRotation(t *testing.T) {
 		require.NoError(t, err)
 		defer logger.Close()
 
+		clock := time.Now()
+		logger.now = func() time.Time { clock = clock.Add(time.Second); return clock }
+
 		// Override max size to a very small value for testing
 		// Each log line is ~130 bytes
 		logger.maxSize = 100
@@ -255,9 +253,6 @@ func TestLogRotation(t *testing.T) {
 		}
 		err = logger.WriteEvent(evt)
 		require.NoError(t, err)
-
-		// Wait 1 second for new timestamp
-		time.Sleep(1 * time.Second)
 
 		// Write second event - this triggers rotation
 		evt.Timestamp = time.Now()
@@ -285,10 +280,12 @@ func TestLogRotation(t *testing.T) {
 		require.NoError(t, err)
 		defer logger.Close()
 
+		clock := time.Now()
+		logger.now = func() time.Time { clock = clock.Add(time.Second); return clock }
+
 		// Override max size to trigger rotation on each write
 		logger.maxSize = 100
 
-		// Write events with 1-second delays to trigger 4 rotations
 		for i := 0; i < 4; i++ {
 			evt := &event.S3Event{
 				Timestamp:    time.Now(),
@@ -298,18 +295,15 @@ func TestLogRotation(t *testing.T) {
 				LatencyMs:    100.0,
 				Path:         "/bucket/file.json",
 			}
-			_ = logger.WriteEvent(evt)
-			if i < 3 {
-				time.Sleep(1 * time.Second)
-			}
+			require.NoError(t, logger.WriteEvent(evt))
 		}
 
 		logger.Sync()
 
-		// Should have at most maxBackups + 1 log files (2 + 1 = 3)
+		// The active file and maxBackups closed ones.
 		matches, err := filepath.Glob(filepath.Join(tmpDir, "test_*.log"))
 		require.NoError(t, err)
-		assert.LessOrEqual(t, len(matches), 3, "should keep only maxBackups logs")
+		assert.Len(t, matches, 3, "should keep only maxBackups logs")
 	})
 }
 
@@ -583,4 +577,17 @@ func TestLogLineOfAPresignedRequest(t *testing.T) {
 	for _, secret := range []string{signature, "AKIAIOSFODNN7EXAMPLE", "FwoGZXIvYXdzEXAMPLE", "X-Amz-", "?"} {
 		assert.NotContains(t, string(content), secret)
 	}
+}
+
+// One request is one line of the log, whatever it says.
+func TestOneLinePerEvent(t *testing.T) {
+	l, err := NewRotatingLogger(Config{Dir: t.TempDir()})
+	require.NoError(t, err)
+	defer l.Close()
+	line := l.formatEvent(&event.S3Event{
+		Comm: "a\nb", Method: "GET\t\x1b", Bucket: "b\nc", Endpoint: "h\x1b[2J", Path: "/b/k\r\nx\xff", Range: "bytes=0-1\n",
+	})
+	assert.Equal(t, 1, strings.Count(line, "\n"))
+	assert.True(t, strings.HasSuffix(line, "| /b/k\\r\\nx\\xff [bytes=0-1\\n]\n"), line)
+	assert.NotContains(t, line, "\x1b")
 }

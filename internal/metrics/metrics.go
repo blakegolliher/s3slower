@@ -2,16 +2,14 @@
 package metrics
 
 import (
-	"errors"
 	"fmt"
-	"net"
-	"net/http"
+	"maps"
+	"slices"
 	"strconv"
-	"sync"
-	"time"
+	"strings"
+	"unicode/utf8"
 
 	"github.com/prometheus/client_golang/prometheus"
-	"github.com/prometheus/client_golang/prometheus/promhttp"
 )
 
 // Metrics holds all Prometheus metrics for s3slower.
@@ -37,6 +35,10 @@ const (
 	// DropReasonChannelFull — the userspace pipeline channel was full and
 	// the event was discarded rather than block the perf reader.
 	DropReasonChannelFull = "channel_full"
+
+	// DropReasonMalformed is for a sample that is not what the BPF programs
+	// send. There is no way for that to happen short of a defect.
+	DropReasonMalformed = "malformed"
 )
 
 // LatencyBucketsMs are the request-duration histogram bounds. They start
@@ -57,24 +59,41 @@ var CoreLabels = []string{"comm", "s3_operation"}
 var OptionalLabels = []string{"bucket", "endpoint"}
 
 // IsReservedLabel reports whether name is used by s3slower's own metrics
-// (core, optional or status labels) and so cannot be a target prom_label.
+// (core, optional or status labels, and the "le" of a histogram's buckets)
+// and so cannot be a target prom_label.
 func IsReservedLabel(name string) bool {
-	for _, l := range CoreLabels {
-		if l == name {
-			return true
-		}
-	}
-	return name == "status_code" || IsOptionalLabel(name)
+	return name == "status_code" || name == "le" ||
+		slices.Contains(CoreLabels, name) || IsOptionalLabel(name)
 }
 
 // IsOptionalLabel returns true if name is a recognised optional label.
 func IsOptionalLabel(name string) bool {
-	for _, l := range OptionalLabels {
-		if l == name {
-			return true
+	return slices.Contains(OptionalLabels, name)
+}
+
+// validateLabels checks the labels to be added to the core ones. The client
+// library accepts some that it only panics over at the first observation.
+func validateLabels(optionalLabels, extraLabels []string) error {
+	seen := make(map[string]bool)
+	for _, name := range optionalLabels {
+		if !IsOptionalLabel(name) {
+			return fmt.Errorf("unknown optional label %q (valid: %v)", name, OptionalLabels)
 		}
+		if seen[name] {
+			return fmt.Errorf("label %q is given twice", name)
+		}
+		seen[name] = true
 	}
-	return false
+	for _, name := range extraLabels {
+		if IsReservedLabel(name) {
+			return fmt.Errorf("label %q is reserved", name)
+		}
+		if seen[name] {
+			return fmt.Errorf("label %q is given twice", name)
+		}
+		seen[name] = true
+	}
+	return nil
 }
 
 // responseStatusLabels returns the label set for ResponseStatusTotal.
@@ -191,7 +210,10 @@ func (m *Metrics) RecordDrop(reason string, count uint64) {
 // RecordRequest records a single S3 request. The `labels` map must
 // contain every label the request vectors were registered with;
 // RecordRequest derives ResponseStatusTotal's narrower label set from it.
-func (m *Metrics) RecordRequest(labels prometheus.Labels, durationMs float64, reqBytes, respBytes int64, isError bool, statusCode int) {
+//
+// The sizes are unsigned because a counter panics when it is told to go down.
+func (m *Metrics) RecordRequest(labels prometheus.Labels, durationMs float64, reqBytes, respBytes uint64, isError bool, statusCode int) {
+	labels = validText(labels)
 	m.RequestsTotal.With(labels).Inc()
 	m.RequestDurationMs.With(labels).Observe(durationMs)
 	m.RequestBytesTotal.With(labels).Add(float64(reqBytes))
@@ -213,153 +235,22 @@ func (m *Metrics) RecordRequest(labels prometheus.Labels, durationMs float64, re
 	}
 }
 
-// Exporter serves the metrics over HTTP, on one address or several.
-type Exporter struct {
-	metrics  *Metrics
-	registry *prometheus.Registry
-	addrs    []string
-
-	mu        sync.Mutex
-	listeners []net.Listener
-	servers   []*http.Server
-}
-
-// NewExporter creates a Prometheus exporter for the given host:port
-// addresses. Nothing is listened on until Listen or Start.
-func NewExporter(addrs []string, optionalLabels, extraLabels []string) (*Exporter, error) {
-	if len(addrs) == 0 {
-		return nil, errors.New("no address to serve the metrics on")
-	}
-	reg := prometheus.NewRegistry()
-	metrics := New(optionalLabels, extraLabels)
-	if err := metrics.Register(reg); err != nil {
-		return nil, fmt.Errorf("failed to register metrics: %w", err)
-	}
-
-	return &Exporter{
-		metrics:  metrics,
-		registry: reg,
-		addrs:    append([]string(nil), addrs...),
-	}, nil
-}
-
-// Metrics returns the metrics instance.
-func (e *Exporter) Metrics() *Metrics {
-	return e.metrics
-}
-
-// Listen binds every address, or none: if one cannot be bound the others
-// are released and the error names it. It is separate from Serve so that
-// a port already in use is found before tracing starts, not afterwards in
-// a goroutine nobody is waiting for.
-func (e *Exporter) Listen() error {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if len(e.listeners) > 0 {
-		return nil
-	}
-	var listeners []net.Listener
-	for _, addr := range e.addrs {
-		l, err := net.Listen("tcp", addr)
-		if err != nil {
-			for _, open := range listeners {
-				open.Close()
-			}
-			return fmt.Errorf("cannot listen on %s: %w", addr, err)
+// validText returns labels with values that are valid UTF-8, as the client
+// library insists on. They come from process names, which the kernel cuts at
+// 15 bytes whatever is there, and from requests, which can hold anything.
+func validText(labels prometheus.Labels) prometheus.Labels {
+	var fixed prometheus.Labels // the caller's map is not ours to change
+	for name, value := range labels {
+		if utf8.ValidString(value) {
+			continue
 		}
-		listeners = append(listeners, l)
-	}
-	e.listeners = listeners
-	return nil
-}
-
-// Addrs returns the addresses being listened on, as bound: with the port
-// the system chose where 0 was asked for. Before Listen it is the
-// addresses as given.
-func (e *Exporter) Addrs() []string {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if len(e.listeners) == 0 {
-		return append([]string(nil), e.addrs...)
-	}
-	addrs := make([]string, 0, len(e.listeners))
-	for _, l := range e.listeners {
-		addrs = append(addrs, l.Addr().String())
-	}
-	return addrs
-}
-
-// Serve answers requests on every address Listen bound, until Stop. It
-// returns nil after Stop and the first error otherwise.
-func (e *Exporter) Serve() error {
-	mux := http.NewServeMux()
-	mux.Handle("/metrics", promhttp.HandlerFor(e.registry, promhttp.HandlerOpts{}))
-	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-		w.Write([]byte("OK"))
-	})
-
-	e.mu.Lock()
-	listeners := e.listeners
-	servers := make([]*http.Server, len(listeners))
-	for i := range listeners {
-		servers[i] = &http.Server{
-			Handler:      mux,
-			ReadTimeout:  10 * time.Second,
-			WriteTimeout: 10 * time.Second,
+		if fixed == nil {
+			fixed = maps.Clone(labels)
 		}
+		fixed[name] = strings.ToValidUTF8(value, "\uFFFD")
 	}
-	e.servers = servers
-	e.mu.Unlock()
-	if len(listeners) == 0 {
-		return errors.New("metrics exporter is not listening")
+	if fixed == nil {
+		return labels
 	}
-
-	errs := make(chan error, len(listeners))
-	for i, l := range listeners {
-		go func(server *http.Server, l net.Listener) {
-			errs <- server.Serve(l)
-		}(servers[i], l)
-	}
-	var first error
-	for range listeners {
-		if err := <-errs; err != nil && !errors.Is(err, http.ErrServerClosed) && first == nil {
-			first = err
-			// One address failing takes the others down with it: an
-			// exporter that answers on half of what was asked for is
-			// harder to notice than one that does not answer.
-			e.Stop()
-		}
-	}
-	return first
-}
-
-// Start listens and serves; it returns when the exporter is stopped.
-func (e *Exporter) Start() error {
-	if err := e.Listen(); err != nil {
-		return err
-	}
-	return e.Serve()
-}
-
-// Stop stops serving and releases every address.
-func (e *Exporter) Stop() error {
-	e.mu.Lock()
-	servers, listeners := e.servers, e.listeners
-	e.servers, e.listeners = nil, nil
-	e.mu.Unlock()
-
-	var first error
-	for _, server := range servers {
-		if err := server.Close(); err != nil && first == nil {
-			first = err
-		}
-	}
-	// Listeners that were bound and never served.
-	if len(servers) == 0 {
-		for _, l := range listeners {
-			l.Close()
-		}
-	}
-	return first
+	return fixed
 }

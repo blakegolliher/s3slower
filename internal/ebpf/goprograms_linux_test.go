@@ -2,11 +2,13 @@ package ebpf
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -313,6 +315,33 @@ func TestRewrittenProgramGetsNewProbes(t *testing.T) {
 	assert.Equal(t, 1, tracer.detached(), "the rewritten program is at its path")
 }
 
+// Probes that are being removed in the background are waited for when the
+// pipeline stops: the tracer they belong to is closed right after.
+func TestStopWaitsForProbesBeingRemoved(t *testing.T) {
+	built := buildGo(t, tlsClientSource, false, "-ldflags=-s -w")
+	path := filepath.Join(t.TempDir(), "tool")
+	copyFile(t, built, path)
+
+	tracer := &countingTracer{MockTracer: NewMockTracer()}
+	pipeline := newPipeline(tracer, NewMockLibraryFinder(), PipelineConfig{Mode: ProbeModeAuto})
+	require.NoError(t, pipeline.Start())
+	pipeline.traceGoBinary(path)
+	require.Equal(t, 1, tracer.attached())
+	release := make(chan struct{})
+	for _, prog := range pipeline.goTraced {
+		detach := prog.detach
+		prog.detach = func() { <-release; detach() }
+	}
+	later := time.Now().Add(time.Hour)
+	require.NoError(t, os.Chtimes(path, later, later))
+	pipeline.traceGoBinary(path)
+	require.Equal(t, 2, tracer.attached())
+
+	time.AfterFunc(20*time.Millisecond, func() { close(release) })
+	pipeline.Stop()
+	assert.Equal(t, 1, tracer.detached())
+}
+
 // A program whose modification time changes while a process runs it is still
 // the program that process is running.
 func TestTouchedProgramKeepsItsProbesWhileRunning(t *testing.T) {
@@ -406,4 +435,34 @@ func TestSkippedFilesAreBounded(t *testing.T) {
 	}
 	_, latest := pipeline.goSkipped[fileKey{ino: maxGoSkipped * 2}]
 	assert.True(t, latest)
+}
+
+// Any user can give a program such a name.
+func TestMessagesShowProgramNamesAsText(t *testing.T) {
+	p := newPipeline(NewMockTracer(), NewMockLibraryFinder(), PipelineConfig{Mode: ProbeModeAuto, Debug: true})
+	p.goTiming.retry = time.Hour
+	stderr := captureStderr(t, func() {
+		p.goMu.Lock()
+		defer p.goMu.Unlock()
+		p.retryGoFile(fileKey{}, "/tmp/x\x1b[2J\ny", errors.New("no"))
+		p.retryGoFile(fileKey{}, "/tmp/x\x1b[2J\ny", errors.New("no"))
+	})
+	assert.Contains(t, stderr, `HTTPS requests from /tmp/x\x1b[2J\ny are not traced for now`)
+	assert.NotContains(t, stderr, "\x1b")
+	assert.Equal(t, 2, strings.Count(stderr, "\n"), stderr)
+}
+
+// A program that cannot be read now may be read later. A directory stands for
+// it here: reading that is an error of the system's, not of what is in it.
+func TestUnreadableProgramIsTriedAgain(t *testing.T) {
+	p, tracer := newProcPipeline(t)
+	p.goTiming.retry = time.Hour
+	dir, err := os.Open(t.TempDir())
+	require.NoError(t, err)
+	defer dir.Close()
+	stderr := captureStderr(t, func() { p.traceFile(dir, "/bin/program") })
+	assert.Contains(t, stderr, "HTTPS requests from /bin/program are not traced for now")
+	assert.Len(t, p.goFailed, 1)
+	assert.Empty(t, p.goSkipped)
+	assert.Zero(t, tracer.attached())
 }

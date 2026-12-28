@@ -5,6 +5,7 @@ import (
 	"debug/elf"
 	"debug/gosym"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -94,6 +95,33 @@ func symbolTableProbePoints(t *testing.T, path string) (write, read, readSize ui
 		}
 	}
 	return write, read, readSize, write != 0 && read != 0
+}
+
+// The function that ends a connection is found as well, in the same places.
+func TestAnalyzeGoTLSBinaryFindsClose(t *testing.T) {
+	self, err := os.Executable()
+	require.NoError(t, err)
+	points, err := analyzeGoTLSBinary(self)
+	require.NoError(t, err)
+	require.NotZero(t, points.Close)
+
+	f, err := elf.Open(self)
+	require.NoError(t, err)
+	defer f.Close()
+	symbols, err := f.Symbols()
+	if errors.Is(err, elf.ErrNoSymbols) {
+		t.Skip("this test program is stripped")
+	}
+	require.NoError(t, err)
+	for _, s := range symbols {
+		if s.Name != goTLSClose {
+			continue
+		}
+		text := f.Section(".text")
+		assert.Equal(t, s.Value-text.Addr+text.Offset, points.Close)
+		return
+	}
+	t.Fatal(goTLSClose + " is not in the symbol table")
 }
 
 func hasSymbolTable(t *testing.T, path string) bool {
@@ -265,6 +293,13 @@ func TestStartsWithStackCheck(t *testing.T) {
 		{"C prologue", []byte{0x55, 0x48, 0x89, 0xe5, 0x48, 0x83, 0xec, 0x20}, false},
 		{"compares with another field of the goroutine", []byte{0x49, 0x3b, 0x66, 0x18}, false},
 		{"compares through another register", []byte{0x49, 0x3b, 0x67, 0x10}, false},
+		{"compares another register than the stack pointer", []byte{0x49, 0x3b, 0x46, 0x10}, false},
+		{"large frame, another scratch register", []byte{0x4c, 0x8d, 0x6c, 0x24, 0xb8, 0x4d, 0x3b, 0x6e, 0x10}, true},
+		{"compares another register than it computed", []byte{0x4c, 0x8d, 0x64, 0x24, 0xb8, 0x4d, 0x3b, 0x6e, 0x10}, false},
+		{"computes from another register than the stack pointer", []byte{0x4c, 0x8d, 0x65, 0xb8, 0x4d, 0x3b, 0x66, 0x10}, false},
+		{"computes an address above the stack pointer", []byte{0x4c, 0x8d, 0x64, 0x24, 0x48, 0x4d, 0x3b, 0x66, 0x10}, false},
+		{"another instruction before the comparison", []byte{0x90, 0x49, 0x3b, 0x66, 0x10}, false},
+		{"cut off after the address", []byte{0x4c, 0x8d, 0x64, 0x24, 0xb8}, false},
 		{"check comes too late", []byte{0x90, 0x90, 0x49, 0x3b, 0x66, 0x10}, false},
 		{"padding", []byte{0xcc, 0xcc, 0xcc, 0xcc}, false},
 		{"empty", nil, false},

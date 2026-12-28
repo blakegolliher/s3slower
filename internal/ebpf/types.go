@@ -1,4 +1,3 @@
-// Package ebpf provides eBPF program loading and management for S3 traffic tracing.
 package ebpf
 
 import (
@@ -47,7 +46,7 @@ type RawEvent struct {
 	ReqSize         uint32
 	RespSize        uint32
 	ActualRespBytes uint32
-	IsPartial       uint8
+	IsPartial       uint8 // the start of the response was not seen, nor its status
 	ClientType      uint8
 	EarlyLen        uint8 // bytes of EarlyResp in use
 	_               uint8 // padding
@@ -103,24 +102,32 @@ type Tracer interface {
 	DetachAll() error
 
 	// WatchExec attaches a tracepoint on process execution and calls
-	// the callback with the PID of each newly started process. Used
-	// for dynamic Go TLS binary discovery.
-	WatchExec(callback func(pid uint32)) error
+	// onExec with the PID of each newly started process. Used for dynamic
+	// Go TLS binary discovery. onLost is called with the number of starts
+	// that went unreported, if the kernel had no room for them. It can be
+	// called before Start; the callbacks come from one goroutine, until
+	// Stop returns.
+	WatchExec(onExec func(pid uint32), onLost func(count uint64)) error
 
 	// Start begins reading events from the perf buffer.
 	Start(callback EventCallback) error
 
-	// Stop stops reading events.
+	// Stop stops reading events and waits for the callbacks under way. It
+	// can be called whether or not Start was.
 	Stop()
 
 	// Stats returns current probe statistics.
 	Stats() ProbeStats
 
-	// SetTargetPID sets the target PID filter.
-	SetTargetPID(pid uint32)
+	// SetTargetPID limits what is captured to one process, or to none in
+	// particular if pid is 0. On an error the filter is what it was. The
+	// programs have to be loaded, and capture everything until this is
+	// called.
+	SetTargetPID(pid uint32) error
 
-	// SetMinLatency sets the minimum latency filter.
-	SetMinLatency(latencyUs uint64)
+	// SetMinLatency sets how long a request has to take to be captured. The
+	// rest is as for SetTargetPID.
+	SetMinLatency(latencyUs uint64) error
 
 	// SetDropCallback registers a callback invoked whenever the perf ring
 	// reports lost samples. Called from the perf-reader goroutine and must
