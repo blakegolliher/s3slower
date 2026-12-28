@@ -42,7 +42,7 @@ LOGDIR ?= /var/log/s3slower
 BUILD_DIR := build
 DIST_DIR := dist
 
-.PHONY: all build test test-race test-cover test-clients test-install test-privileged \
+.PHONY: all build test test-race test-cover test-clients test-validator test-install test-privileged \
         test-validate test-stress lint fmt fmt-check vet tidy deps \
         rpm deb packages install uninstall clean generate version dev ci help \
         monitoring-up monitoring-down monitoring-logs dashboard demo-boto3 demo-awscli
@@ -69,15 +69,19 @@ test-race:
 test-clients:
 	cd validation_test/runtimes/clients/go && go vet . && go test -race .
 
+# Test what make test-validate checks the metrics with
+test-validator:
+	python3 validation_test/test_validate_prometheus.py
+
 # Install to a temporary directory, twice, and uninstall again
 test-install: build
 	packaging/test_install.sh
 
 # Ask this machine's kernel whether it takes the BPF programs, and watch real
-# clients with them. Requires root, and Python for some of the clients: the
-# output lists what ran and what was skipped.
+# clients with them, and s3slower end. Requires root, and Python for some of the
+# clients: the output lists what ran and what was skipped.
 test-privileged:
-	go test -count=1 -exec sudo -run 'TestKernelAcceptsPrograms|TestLive$$' -v ./internal/ebpf
+	go test -count=1 -exec sudo -run 'TestKernelAcceptsPrograms|TestLive' -v ./internal/ebpf ./cmd/s3slower
 
 # Run E2E validation tests (requires root, S3 endpoint, AWS credentials)
 test-validate: build
@@ -190,7 +194,7 @@ packages: rpm deb
 # installed then. The paths are written into the unit and the configuration, so
 # they have to be plain ones.
 install:
-	@case '$(PREFIX)$(SYSCONFDIR)$(STATEDIR)$(LOGDIR)' in *[!A-Za-z0-9/._+@:,=-]*) \
+	@case '$(value PREFIX)$(value SYSCONFDIR)$(value STATEDIR)$(value LOGDIR)' in *[!A-Za-z0-9/._+@:,=-]*) \
 		echo "PREFIX, SYSCONFDIR, STATEDIR and LOGDIR can have letters, digits and / . _ + @ : , = - in them"; exit 1;; esac
 	@if command -v go > /dev/null; then $(MAKE) --no-print-directory build; \
 	elif [ -x $(BUILD_DIR)/$(BINARY_NAME) ]; then echo "no go in the PATH: installing $(BUILD_DIR)/$(BINARY_NAME) as it is"; \
@@ -201,7 +205,7 @@ install:
 	sed -e 's|/usr/bin/$(BINARY_NAME)|$(PREFIX)/bin/$(BINARY_NAME)|' -e 's|/etc/s3slower/|$(SYSCONFDIR)/s3slower/|' \
 		-e 's|/var/lib/s3slower|$(STATEDIR)|' systemd/s3slower.service > "$(DESTDIR)$(UNITDIR)/s3slower.service"
 	chmod 644 "$(DESTDIR)$(UNITDIR)/s3slower.service"
-	@if [ -e "$(DESTDIR)$(SYSCONFDIR)/s3slower/s3slower.yaml" ]; then \
+	@if [ -e "$(DESTDIR)$(SYSCONFDIR)/s3slower/s3slower.yaml" ] || [ -L "$(DESTDIR)$(SYSCONFDIR)/s3slower/s3slower.yaml" ]; then \
 		echo "kept $(DESTDIR)$(SYSCONFDIR)/s3slower/s3slower.yaml; the default is s3slower.yaml here"; \
 	else \
 		install -d "$(DESTDIR)$(SYSCONFDIR)/s3slower" && \
@@ -235,7 +239,7 @@ version:
 dev: deps fmt lint test build
 
 # CI pipeline. It changes no file that is checked in.
-ci: deps fmt-check vet lint test-race test-cover test-clients build test-install
+ci: deps fmt-check vet lint test-race test-cover test-clients test-validator build test-install
 
 # Help
 help:
@@ -252,6 +256,7 @@ help:
 	@echo "  test-race     Run tests with race detection"
 	@echo "  test-cover    Run tests with coverage report"
 	@echo "  test-clients  Test the Go client of the runtime tests"
+	@echo "  test-validator Test the check of the metrics in test-validate"
 	@echo "  test-install  Test make install in a temporary directory"
 	@echo "  test-privileged Test the BPF programs on this kernel (requires root)"
 	@echo "  test-validate Run E2E validation (requires root + S3)"

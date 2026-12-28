@@ -574,3 +574,38 @@ func TestCloseKeepsALogOfTheHeadingsSize(t *testing.T) {
 	require.NoError(t, l.Close())
 	assert.FileExists(t, path)
 }
+
+// Instances that start in the same second each have a log of their own, also
+// where no lock keeps them apart. They would remove it from under each other.
+func TestInstancesOfOneSecond(t *testing.T) {
+	for name, locks := range map[string]bool{"with_locks": true, "without_locks": false} {
+		t.Run(name, func(t *testing.T) {
+			if !locks {
+				flock = func(int, int) error { return syscall.ENOLCK }
+				defer func() { flock = syscall.Flock }()
+			}
+			dir := t.TempDir()
+			first, _ := newTestLogger(t, dir, "s3slower", 5)
+			require.NoError(t, first.WriteHeader())
+			path := first.currentFile.Name()
+
+			second, _ := newTestLogger(t, dir, "s3slower", 5)
+			second.now = func() time.Time {
+				started := strings.TrimPrefix(filepath.Base(path), "s3slower_")[:len(timestampLayout)]
+				at, err := time.ParseInLocation(timestampLayout, started, time.Local)
+				require.NoError(t, err)
+				return at
+			}
+			require.NoError(t, second.currentFile.Close())
+			var err error
+			second.currentFile, second.currentSize, err = second.openNewFile()
+			require.NoError(t, err)
+			assert.NotEqual(t, path, second.currentFile.Name())
+			require.NoError(t, second.WriteHeader())
+			require.NoError(t, second.Close()) // it has seen no request
+
+			require.NoError(t, first.WriteEvent(event.NewS3Event()))
+			assert.FileExists(t, path)
+		})
+	}
+}

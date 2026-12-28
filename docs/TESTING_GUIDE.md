@@ -5,8 +5,8 @@
 >
 > | Command | What it tests | Needs |
 > |---|---|---|
-> | `make ci` | everything that needs no root: formatting, vet, lint, the tests with the race detector, the runtime tests' Go client, a build, an install in a temporary directory | Linux on x86-64, a C compiler |
-> | `make test-privileged` | that this kernel takes the BPF programs, and what they report of real clients over HTTP, OpenSSL and Go's TLS | root, Python for some clients |
+> | `make ci` | everything that needs no root: formatting, vet, lint, the tests with the race detector, the runtime tests' Go client, the check of the metrics in `make test-validate`, a build, an install in a temporary directory | Linux on x86-64, a C compiler, Python 3 |
+> | `make test-privileged` | that this kernel takes the BPF programs, what they report of real clients over HTTP, OpenSSL and Go's TLS, and that s3slower ends when it is told to | root, Python for some clients |
 > | [`validation_test/runtimes`](../validation_test/runtimes/README.md) | the S3 clients of Java, Node.js, Rust, Go, Python and the command line | root, an S3 endpoint |
 > | `make test-validate`, `make test-stress` | a whole run against S3 | root, an S3 endpoint |
 

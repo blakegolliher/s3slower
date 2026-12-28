@@ -34,6 +34,10 @@ RestartSec=10
 StartLimitInterval=600
 StartLimitBurst=5
 
+# s3slower ends within a minute. With many Go programs being traced it needs
+# some of that to remove its probes, and the default can be as low as 45 s.
+TimeoutStopSec=90
+
 # Security hardening (where possible with eBPF requirements).
 # ProtectHome and PrivateTmp do not keep Go programs under /home or /tmp from
 # being traced: s3slower reads a program through the process running it

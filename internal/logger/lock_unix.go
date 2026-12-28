@@ -11,9 +11,11 @@ import (
 // claim marks an open log as being written, for other instances to see, and
 // reports whether it was free. The mark is an advisory lock, which goes away
 // with the file's last descriptor however the process ends. On a filesystem
-// without locks every file is free, as it was before there was a mark.
-func claim(f *os.File) bool {
-	return !errors.Is(tryLock(f, syscall.LOCK_EX), syscall.EWOULDBLOCK)
+// without locks every file is free, but not for certain.
+func claim(f *os.File) (free, certain bool) {
+	err := tryLock(f, syscall.LOCK_EX)
+	free = !errors.Is(err, syscall.EWOULDBLOCK)
+	return free, !free || err == nil
 }
 
 // inUse reports whether an instance has claimed the log at path. It asks for

@@ -134,17 +134,24 @@ func NewRotatingLogger(cfg Config) (*RotatingLogger, error) {
 
 // openNewFile opens a log file named for the current second. A file of that
 // name that is already full, or that another instance is writing, is passed
-// over for one with a numeric suffix.
+// over for one with a numeric suffix. So is any where there are no locks to
+// tell: two instances with one log would remove it from under each other.
 func (l *RotatingLogger) openNewFile() (*os.File, int64, error) {
 	base := l.prefix + "_" + l.now().Format(timestampLayout)
 	for suffix := 0; suffix <= maxSuffix; suffix++ {
 		path := filepath.Join(l.dir, fileName(base, suffix))
-		f, err := l.open(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, fileMode)
+		const flags = os.O_CREATE | os.O_WRONLY | os.O_APPEND
+		f, err := l.open(path, flags|os.O_EXCL, fileMode)
+		existed := errors.Is(err, os.ErrExist)
+		if existed {
+			f, err = l.open(path, flags, fileMode)
+		}
 		if err != nil {
 			return nil, 0, fmt.Errorf("failed to open log file: %w", err)
 		}
 		// Until it was claimed another instance could remove it.
-		if !claim(f) || !isAt(f, path) {
+		free, certain := claim(f)
+		if !free || existed && !certain || !isAt(f, path) {
 			f.Close()
 			continue
 		}
