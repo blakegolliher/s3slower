@@ -2,6 +2,8 @@ package terminal
 
 import (
 	"bytes"
+	"fmt"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -337,4 +339,19 @@ func TestTopViewNoteAfterADelay(t *testing.T) {
 	screen := v.render(time.Now())
 	assert.Contains(t, screen, "- : more than 20000 requests from one redraw to the next")
 	assert.NotContains(t, screen, "in a second")
+}
+
+// Clients are process names, of which there can be any number. A screen that
+// is longer than the terminal shows only its end.
+func TestTopShowsTheBusiestClients(t *testing.T) {
+	v := newTopView()
+	for i := range 1000 {
+		v.add(topEvent(http.OpGetObject, "client"+strconv.Itoa(i), 1, 0, 10, false))
+	}
+	v.add(topEvent(http.OpGetObject, "client777", 1, 0, 10, false))
+	v.tick()
+	out := v.render(time.Now())
+	assert.Equal(t, maxTopRows, strings.Count(out, "\nclient"))
+	assert.Regexp(t, `ERR%\nclient777 `, out, "it has the most requests")
+	assert.Contains(t, out, fmt.Sprintf("\n  and %d more\n", 1000-maxTopRows))
 }

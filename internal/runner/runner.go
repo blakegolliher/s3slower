@@ -267,6 +267,10 @@ func New(cfg Config) (_ *Runner, err error) {
 		}
 	}
 
+	if cfg.FileSettings != nil {
+		warnUnknownSettings(cfg.FileSettings)
+	}
+
 	// Set up config watcher for hot-reload. What the caller has read from a
 	// pipe, as with --config <(...), cannot be read again.
 	configPath := cfg.ConfigPath
@@ -277,7 +281,7 @@ func New(cfg Config) (_ *Runner, err error) {
 		cw, err := config.NewConfigWatcher(configPath, cfg.TargetsPath)
 		if err != nil {
 			// Not fatal: it is used once it has been corrected.
-			fmt.Fprintf(os.Stderr, "warning: going on without a config file: %v\n", err)
+			fmt.Fprintf(os.Stderr, "warning: not used until it has been corrected: %v\n", err)
 		}
 		r.configWatcher = cw
 		cw.OnAppConfigChange(r.handleAppConfigChange)

@@ -62,13 +62,19 @@ prometheus:
 
 # File driver
 # Stores captured S3 operations to a local log file with rotation.
+#
+# samples_path is not the name of one file: each log has the time it was begun
+# in its name, as /var/log/s3slower/s3slower_<date>_<time>.log. The last part
+# of the path is what the names begin with, also if it has no extension:
+# /data/s3logs writes /data/s3logs_<date>_<time>.log.
 file:
-  samples_path: /var/log/s3slower/s3slower.log  # Path to the log file
-  max_backups: 5                                 # Maximum number of backups to retain
-  max_size_mb: 100                               # Maximum file size in MB before rollover
+  samples_path: /var/log/s3slower/s3slower.log  # Directory and beginning of the name
+  max_backups: 5                                 # Old logs to keep (0 is the default, 5)
+  max_size_mb: 100                               # Size in MB at which a new log is begun
 
 # Screen driver
-# Outputs statistics directly to the console (when running in foreground).
+# Each request is also a line on standard output, unless s3slower is started
+# with --output none. For the service that is the journal.
 screen:
   table_format: true    # Display statistics in a tabular format
   max_url_length: 50    # Truncate URLs longer than this in table output

@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"regexp"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -134,7 +135,7 @@ targets:
 	t.Run("file_not_found", func(t *testing.T) {
 		_, err := LoadTargets("/nonexistent/path/config.yml")
 		assert.Error(t, err)
-		assert.Contains(t, err.Error(), "failed to read config file")
+		assert.EqualError(t, err, "open /nonexistent/path/config.yml: no such file or directory")
 	})
 
 	t.Run("empty_path", func(t *testing.T) {
@@ -490,4 +491,36 @@ func TestImpossibleValuesAreRefused(t *testing.T) {
 		_, err := parseAppConfig([]byte(content))
 		assert.NoError(t, err, content)
 	}
+}
+
+// A misspelled setting has its default, which looks like it is not working.
+func TestUnknownSettings(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "s3slower.yaml")
+	for content, want := range map[string][]string{
+		"prometheus: {port: 9100}\ndebug: true\nfoo: 1\n": {
+			"line 1: field port is not a setting", "line 3: field foo is not a setting",
+		},
+		"min_latency_ms: 5\nfile: {max_backups: 2}\n": nil,
+		"# nothing\n": nil,
+		"":            nil,
+	} {
+		require.NoError(t, os.WriteFile(path, []byte(content), 0o600))
+		cfg, err := LoadAppConfig(path)
+		require.NoError(t, err, "s3slower starts all the same: %q", content)
+		assert.Equal(t, want, cfg.Unknown, "%q", content)
+	}
+
+	// The file that is shipped has none, also with the examples in it.
+	shipped, err := os.ReadFile("../../s3slower.yaml")
+	require.NoError(t, err)
+	cfg, err := parseAppConfig(shipped)
+	require.NoError(t, err)
+	assert.Empty(t, cfg.Unknown)
+	examples := regexp.MustCompile(`(?m)^# ( *- [a-z0-9.]+| *[a-z_0-9]+:(?: \d+)?)$`).ReplaceAll(shipped, []byte("$1"))
+	cfg, err = parseAppConfig(examples)
+	require.NoError(t, err, "%s", examples)
+	assert.Empty(t, cfg.Unknown)
+	assert.Equal(t, []string{"bucket", "endpoint"}, cfg.Metrics.Labels)
+	assert.Equal(t, []string{"s3.example.com"}, cfg.S3Endpoints)
+	assert.Equal(t, 1234, cfg.PID)
 }

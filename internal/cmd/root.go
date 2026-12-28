@@ -96,12 +96,15 @@ to enable metrics collection.`,
 			if opts.configFile != "" {
 				var err error
 				if file, err = config.LoadAppConfig(opts.configFile); err != nil {
-					return fmt.Errorf("failed to load config: %w", err)
+					return fmt.Errorf("config file: %w", err)
 				}
 			}
 			cfg, err := opts.resolve(file)
 			if err != nil {
 				return err
+			}
+			if !cfg.EnablePrometheus && (opts.given("port") || opts.given("host")) {
+				cmd.PrintErrln("warning: --port and --host do nothing without --prometheus")
 			}
 			return trace(cmd.Context(), cfg)
 		},
@@ -131,9 +134,6 @@ The tracer will automatically detect the TLS library used.`,
 			if err != nil {
 				return err
 			}
-			// The logs there are most likely the service's, which may
-			// have been told to keep more of them.
-			cfg.LogOwnBackups = true
 			return trace(cmd.Context(), cfg)
 		},
 	}

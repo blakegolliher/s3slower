@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"cmp"
+	"errors"
 	"fmt"
 	"math"
 	"path/filepath"
@@ -73,7 +74,7 @@ func (o *options) addRunFlags(cmd *cobra.Command) {
 	flags.StringSliceVar(&o.watchProcs, "watch", nil, "Only report these process names or client labels (e.g., python3,aws,boto3)")
 	flags.IntVar(&o.logMaxSizeMB, "log-max-size", 100, "Max log size in MB before rotation")
 	flags.BoolVar(&o.debug, "debug", false, "Enable debug output")
-	flags.StringVar(&o.outputFormat, "output", "table", "Output format: table, simple, json, top (live per-operation summary)")
+	flags.StringVar(&o.outputFormat, "output", "table", "Output format: table, simple, json, top (live per-operation summary), none")
 }
 
 // addAttachFlags registers the flags that only attach has.
@@ -88,6 +89,10 @@ func (o *options) resolve(file *config.AppConfig) (runner.Config, error) {
 	cfg := runner.DefaultConfig()
 	if file != nil {
 		applyFile(&cfg, file)
+	} else {
+		// The logs that are there are most likely the service's, whose
+		// config file may say to keep more of them.
+		cfg.LogOwnBackups = true
 	}
 	cfg.ConfigPath = o.configFile
 	cfg.TargetsPath = o.targetsFile
@@ -149,10 +154,13 @@ func splitSamplesPath(path string) (dir, prefix string) {
 // applyFlags applies the flags that were given and checks their values.
 func (o *options) applyFlags(cfg *runner.Config) error {
 	if o.given("output") {
-		if _, ok := terminal.ParseOutputMode(o.outputFormat); !ok {
-			return fmt.Errorf("invalid --output %q (valid: table, simple, json, top)", o.outputFormat)
+		if o.outputFormat == "none" {
+			cfg.EnableTerminal = false
+		} else if _, ok := terminal.ParseOutputMode(o.outputFormat); ok {
+			cfg.OutputFormat = o.outputFormat
+		} else {
+			return fmt.Errorf("invalid --output %q (valid: table, simple, json, top, none)", o.outputFormat)
 		}
-		cfg.OutputFormat = o.outputFormat
 	}
 	if o.given("mode") {
 		if _, ok := ebpf.ParseProbeMode(o.mode); !ok {
@@ -210,7 +218,14 @@ func (o *options) applyFlags(cfg *runner.Config) error {
 		cfg.LogDir = cmp.Or(o.logDir, runner.DefaultConfig().LogDir)
 	}
 	if o.given("log-max-size") {
+		if o.logMaxSizeMB < 1 || o.logMaxSizeMB > config.MaxLogSizeMB {
+			return fmt.Errorf("invalid --log-max-size %d (valid: 1 to %d)", o.logMaxSizeMB, config.MaxLogSizeMB)
+		}
 		cfg.LogMaxSizeMB = o.logMaxSizeMB
+	}
+
+	if !cfg.EnableTerminal && !cfg.EnableLogging && !cfg.EnablePrometheus {
+		return errors.New("nowhere to report requests to: --output none and --no-log need --prometheus")
 	}
 	return nil
 }

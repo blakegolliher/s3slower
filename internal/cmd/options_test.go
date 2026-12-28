@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -71,6 +72,9 @@ func TestSettingsFromFileAndFlags(t *testing.T) {
 				c.Debug, c.OutputFormat = true, "json"
 			}},
 		{name: "no_log", args: []string{"--no-log"}, want: func(c *runner.Config) { c.EnableLogging = false }},
+		{name: "log_only", args: []string{"--output", "none"}, want: func(c *runner.Config) { c.EnableTerminal = false }},
+		{name: "metrics_only", args: []string{"--output", "none", "--no-log", "--prometheus"},
+			want: func(c *runner.Config) { c.EnableTerminal, c.EnableLogging, c.EnablePrometheus = false, false, true }},
 		{name: "port_alone_serves_nothing", args: []string{"--port", "9100"},
 			want: func(c *runner.Config) { c.PrometheusPort = 9100 }},
 
@@ -135,6 +139,9 @@ screen: {table_format: false, max_url_length: 80}
 			got.ConfigPath, got.FileSettings = "", nil
 
 			want := runner.DefaultConfig()
+			// Without a config file the logs in the directory are most likely
+			// the service's, which may have been told to keep more of them.
+			want.LogOwnBackups = tc.yaml == ""
 			tc.want(&want)
 			assert.Equal(t, want, got)
 		})
@@ -153,7 +160,7 @@ func TestRunAndAttachAgree(t *testing.T) {
 		require.NoError(t, err, args)
 		assert.Equal(t, uint32(42), attach.TargetPID)
 		assert.True(t, attach.LogOwnBackups)
-		attach.TargetPID, attach.LogOwnBackups = 0, false
+		attach.TargetPID = 0
 		assert.Equal(t, run, attach, args)
 	}
 }
@@ -184,14 +191,51 @@ func TestCommandLinesThatAreRefused(t *testing.T) {
 		{args: []string{"attach", "--pid", "0"}, want: "invalid --pid 0"},
 		{args: []string{"attach", "--pid", "-5"}, want: "invalid --pid -5"},
 		{args: []string{"attach", "--pid", "4294967296"}, want: "invalid --pid 4294967296"},
-		{yaml: "pid: 4294967296", args: []string{"run"}, want: "failed to load config: pid"},
-		{yaml: "{{{", args: []string{"run"}, want: "failed to load config"},
+		{yaml: "pid: 4294967296", args: []string{"run"}, want: "s3slower.yaml: pid"},
+		{yaml: "{{{", args: []string{"run"}, want: "config file: /"},
+		{args: []string{"run", "--log-max-size", "0"}, want: "invalid --log-max-size 0 (valid: 1 to 1048576)"},
+		{args: []string{"run", "--log-max-size", "-5"}, want: "invalid --log-max-size -5"},
+		{args: []string{"run", "--log-max-size", "9000000000000"}, want: "invalid --log-max-size 9000000000000"},
+		{yaml: "file: {max_size_mb: -1}", args: []string{"run"}, want: "file.max_size_mb: -1"},
+		{yaml: "file: {max_size_mb: 9000000000000}", args: []string{"run"}, want: "file.max_size_mb: 9000000000000"},
+		{yaml: "file: {max_backups: -1}", args: []string{"run"}, want: "file.max_backups: -1"},
+		{args: []string{"run", "--output", "none", "--no-log"}, want: "nowhere to report requests to"},
+		{args: []string{"attach", "--pid", "1", "--output", "none"}, want: "unknown flag"},
 		{args: []string{"run", "--config", "/nonexistent.yaml"}, want: "/nonexistent.yaml"},
 	} {
 		_, err := execute(t, tc.yaml, tc.args...)
 		if assert.Error(t, err, tc.args) {
 			assert.Contains(t, err.Error(), tc.want, tc.args)
 		}
+	}
+}
+
+// A port or an address without the exporter is a mistake that would otherwise
+// show only when something tries to scrape it.
+func TestExporterFlagsWithoutTheExporter(t *testing.T) {
+	const warning = "warning: --port and --host do nothing without --prometheus"
+	for _, tc := range []struct {
+		yaml string
+		args []string
+		warn bool
+	}{
+		{args: []string{"run", "--port", "9100"}, warn: true},
+		{args: []string{"run", "--host", "127.0.0.1"}, warn: true},
+		{args: []string{"run", "--port", "9100", "--prometheus"}},
+		{args: []string{"run", "--port", "9100"}, yaml: "prometheus: {prom_exporter_port: 9000}"},
+		{args: []string{"run"}},
+	} {
+		var stderr bytes.Buffer
+		root := newRootCommand(func(context.Context, runner.Config) error { return nil }, "", "", "")
+		if tc.yaml != "" {
+			path := filepath.Join(t.TempDir(), "s3slower.yaml")
+			require.NoError(t, os.WriteFile(path, []byte(tc.yaml), 0o600))
+			tc.args = append(tc.args, "--config", path)
+		}
+		root.SetArgs(tc.args)
+		root.SetErr(&stderr)
+		require.NoError(t, root.Execute())
+		assert.Equal(t, tc.warn, strings.Contains(stderr.String(), warning), "%v: %q", tc.args, &stderr)
 	}
 }
 

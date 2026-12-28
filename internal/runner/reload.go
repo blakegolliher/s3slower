@@ -47,6 +47,10 @@ func (r *Runner) handleAppConfigChange(cfg *config.AppConfig) {
 		fmt.Fprintf(os.Stderr, "Debug mode: %v\n", cfg.Debug)
 	}
 
+	if prev == nil || !slices.Equal(prev.Unknown, cfg.Unknown) {
+		warnUnknownSettings(cfg)
+	}
+
 	// Warn about changes that cannot be hot-reloaded.
 	if prev != nil {
 		warnStatic := func(section string) {
@@ -78,6 +82,12 @@ func (r *Runner) handleAppConfigChange(cfg *config.AppConfig) {
 	r.mu.Lock()
 	r.lastAppCfg = &applied
 	r.mu.Unlock()
+}
+
+func warnUnknownSettings(cfg *config.AppConfig) {
+	for _, what := range cfg.Unknown {
+		fmt.Fprintf(os.Stderr, "warning: config file: %s\n", what)
+	}
 }
 
 // setMinLatency changes the minimum latency. The filter runs in the kernel, so
