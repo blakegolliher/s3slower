@@ -63,7 +63,7 @@
 - A sample from the kernel that cannot be read is counted, as `s3slower_events_dropped_total{reason="malformed"}`, where it was passed over without a word. An error of the kernel's buffer that repeats is printed once a minute, not ten times a second.
 - Changing `metrics.labels` or `s3_endpoints` in the config file of a running S3Slower had no effect and was not mentioned. As for the other settings of that kind, it now says that a restart is needed.
 - Stopping S3Slower printed `Prometheus server error: http: Server closed`.
-- **`make install` installed a service that could not start.** The unit ran `/usr/bin/s3slower`, the program was put in `/usr/local/bin`, and the unit's working directory was not made. The unit now names the place the program is in (`PREFIX`, `/usr/local` unless set), and `DESTDIR` is there for a staged install. Installing again no longer replaces `/etc/s3slower/s3slower.yaml`, a path that cannot be written into these files is refused, and `make uninstall` leaves it and the logs. The packages were not affected.
+- **`make install` installed a service that could not start.** The unit ran `/usr/bin/s3slower`, the program was put in `/usr/local/bin`, and the unit's working directory was not made. The unit now names the place the program is in (`PREFIX`, `/usr/local` unless set), and `DESTDIR` is there for a staged install. Installing again no longer replaces `/etc/s3slower/s3slower.yaml`, and `make uninstall` leaves it and the logs. A path that cannot be written into these files is refused, and so is one with a `make` variable in it, such as `PREFIX='$(HOME)/s3slower'`; what the shell expands is fine. The packages were not affected.
 
 ### Documentation
 
