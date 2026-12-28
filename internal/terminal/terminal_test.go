@@ -365,3 +365,19 @@ func TestTopViewReportsAFailedRedraw(t *testing.T) {
 	v.outErr = io.ErrShortWrite
 	assert.ErrorIs(t, v.add(&event.S3Event{}), io.ErrShortWrite)
 }
+
+// JSON takes a terminal's 8-bit control characters as they are: U+009B does
+// what the escape character and a bracket do.
+func TestJSONHasNoControlCharacters(t *testing.T) {
+	var out bytes.Buffer
+	key := "/b/a\u009b2J\x7f\x1b[2J\u0080é\u00a0\u4f60"
+	require.NoError(t, NewWriter(&out, OutputModeJSON, 0).WriteEvent(&event.S3Event{Path: key, Method: "GET"}))
+	line := strings.TrimSuffix(out.String(), "\n")
+	assert.False(t, strings.ContainsFunc(line, unicode.IsControl), "%q", line)
+	assert.Contains(t, line, `\u009b2J\u007f`)
+	assert.Contains(t, line, "é\u00a0\u4f60")
+
+	var decoded map[string]any
+	require.NoError(t, json.Unmarshal([]byte(line), &decoded))
+	assert.Equal(t, key, decoded["path"], "it is still the same key")
+}

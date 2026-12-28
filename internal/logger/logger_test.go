@@ -591,3 +591,17 @@ func TestOneLinePerEvent(t *testing.T) {
 	assert.True(t, strings.HasSuffix(line, "| /b/k\\r\\nx\\xff [bytes=0-1\\n]\n"), line)
 	assert.NotContains(t, line, "\x1b")
 }
+
+// The columns are split at "|", so one within a value would be one more.
+func TestValuesDoNotAddColumns(t *testing.T) {
+	l := &RotatingLogger{}
+	line := l.formatEvent(&event.S3Event{
+		ClientType: "a|b", Method: "GET", Operation: "GET_OBJECT", Bucket: "c | d", Endpoint: "h|", Path: "/c | d/k|1",
+	})
+	columns := strings.SplitN(line, " | ", 10)
+	require.Len(t, columns, 10)
+	assert.Equal(t, `a\x7cb`, strings.TrimSpace(columns[1]))
+	assert.Equal(t, `c \x7c d`, strings.TrimSpace(columns[5]))
+	assert.Equal(t, `h\x7c`, strings.TrimSpace(columns[6]))
+	assert.Equal(t, "/c | d/k|1\n", columns[9], "the last column is all that is left, and as it is")
+}

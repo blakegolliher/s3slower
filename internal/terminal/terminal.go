@@ -9,6 +9,7 @@ import (
 	"os"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/s3slower/s3slower/internal/event"
@@ -304,7 +305,25 @@ func (w *Writer) writeJSONEvent(e *event.S3Event) error {
 	if err != nil {
 		return err
 	}
-	return w.write(string(data) + "\n")
+	return w.write(escapeControls(string(data)) + "\n")
+}
+
+// escapeControls returns a JSON text with the control characters from U+007F
+// on, which JSON allows in a string, written like the others. There are
+// terminals that act on them.
+func escapeControls(text string) string {
+	if !strings.ContainsFunc(text, unicode.IsControl) {
+		return text
+	}
+	var b strings.Builder
+	for _, r := range text {
+		if unicode.IsControl(r) {
+			fmt.Fprintf(&b, `\u%04x`, r)
+		} else {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
 }
 
 // abbreviateOp returns a shortened (at most 8 characters) operation name
