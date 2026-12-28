@@ -52,6 +52,8 @@ func TestLiveEnd(t *testing.T) {
 			require.NoError(t, err)
 			require.NoError(t, child.Start())
 			defer func() { _ = child.Process.Kill() }()
+			// The reads below have no other limit: they end with the child.
+			defer time.AfterFunc(time.Minute, func() { _ = child.Process.Kill() }).Stop()
 			messages := bufio.NewReader(said)
 			for line := ""; !strings.Contains(line, "tracer started"); {
 				line, err = messages.ReadString('\n')

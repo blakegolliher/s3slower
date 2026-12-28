@@ -200,6 +200,16 @@ func (e *S3Event) SetLatency(latencyUs uint64) {
 	e.LatencyMs = float64(latencyUs) / 1000.0
 }
 
+// Why an event was dropped before it could be reported: the values of the
+// label "reason" of s3slower_events_dropped_total.
+const (
+	DropPerfLost    = "perf_lost"    // the kernel's buffer was full
+	DropChannelFull = "channel_full" // the EventProcessor was
+	// DropMalformed is for a sample that is not what the BPF programs send.
+	// There is no way for that to happen short of a defect.
+	DropMalformed = "malformed"
+)
+
 // EventProcessor is the buffer between the goroutine that reads events and the
 // one that reports them. The sender owns it: only it calls Close, once, after
 // its last SendEvent. Sending after that panics.

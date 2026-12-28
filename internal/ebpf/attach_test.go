@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"strings"
 	"testing"
 
@@ -119,7 +120,7 @@ func TestProbesGoOnInWholeGroups(t *testing.T) {
 // and not a start with nothing to show.
 func TestProbesWithoutResponsesAreAnError(t *testing.T) {
 	kernel := &fakeKernel{refuse: func(_ int, p probe) error {
-		if p.ret || p.exitOf != "" {
+		if p.ret || p.syscall != "" {
 			return errors.New("no return probes")
 		}
 		return nil
@@ -130,11 +131,11 @@ func TestProbesWithoutResponsesAreAnError(t *testing.T) {
 	assert.ErrorIs(t, err, errNoResponses)
 	assert.Empty(t, kernel.on)
 	assert.Empty(t, tracer.links)
-	assert.Contains(t, stderr, "kretprobe_read_exit to __sys_recvfrom or sys_recvfrom: no return probes")
+	assert.Contains(t, stderr, "kretprobe_sys_recvfrom to __sys_recvfrom: no return probes")
 
 	// One way of receiving is enough.
 	kernel.refuse = func(_ int, p probe) error {
-		if p.ret || p.exitOf != "" && p.exitOf != "recvfrom" {
+		if p.ret || p.syscall != "" && p.syscall != "sys_exit_recvfrom" {
 			return errors.New("refused")
 		}
 		return nil
@@ -150,8 +151,8 @@ func TestKretprobesAreTheSecondBest(t *testing.T) {
 	for name, tracepoints := range map[string]bool{"with_tracepoints": true, "without_tracepoints": false} {
 		t.Run(name, func(t *testing.T) {
 			kernel := &fakeKernel{refuse: func(_ int, p probe) error {
-				if p.exitOf != "" && !tracepoints {
-					return errors.New("no tracefs")
+				if p.syscall != "" && !tracepoints {
+					return fmt.Errorf("no tracefs: %w", os.ErrNotExist)
 				}
 				return nil
 			}}
@@ -160,7 +161,7 @@ func TestKretprobesAreTheSecondBest(t *testing.T) {
 			stderr := captureStderr(t, func() { err = tracer.attach(syscallProbes, kernel.attach) })
 			require.NoError(t, err)
 			for _, call := range []string{"read", "recvfrom", "readv", "recvmsg"} {
-				assert.Equal(t, tracepoints, kernel.on["tracepoint_read_exit to the return of "+call] == 1, call)
+				assert.Equal(t, tracepoints, kernel.on["tracepoint_exit_"+call+" to sys_exit_"+call] == 1, call)
 			}
 			slow := 0
 			for name := range kernel.on {
@@ -186,7 +187,7 @@ func TestKretprobesAreTheSecondBest(t *testing.T) {
 func TestMissingFunctionsAreNotReported(t *testing.T) {
 	for _, reason := range []error{link.ErrNoSymbol, errors.New("refused")} {
 		kernel := &fakeKernel{refuse: func(_ int, p probe) error {
-			if p.symbols[0] == "SSL_read_ex" {
+			if p.symbol == "SSL_read_ex" {
 				return fmt.Errorf("SSL_read_ex: %w", reason)
 			}
 			return nil
@@ -197,6 +198,35 @@ func TestMissingFunctionsAreNotReported(t *testing.T) {
 		})
 		require.NoError(t, err)
 		assert.Equal(t, reason != link.ErrNoSymbol, stderr != "", stderr)
+	}
+}
+
+// Not every kernel runs 32-bit programs, or needs to. Another function that is
+// not there, or a probe that is refused, is something to know about.
+func TestWhatAKernelNeedNotHave(t *testing.T) {
+	refused := errors.New("refused")
+	absent := fmt.Errorf("not found: %w", os.ErrNotExist)
+	for _, tc := range []struct {
+		symbol string
+		err    error
+		warned bool
+	}{
+		{"__ia32_sys_read", absent, false},
+		{"__ia32_compat_sys_recvfrom", absent, false},
+		{"__ia32_compat_sys_socketcall", absent, false},
+		{"__ia32_compat_sys_socketcall", refused, true},
+		{"do_writev", absent, true},
+	} {
+		kernel := &fakeKernel{refuse: func(_ int, p probe) error {
+			if p.symbol == tc.symbol {
+				return tc.err
+			}
+			return nil
+		}}
+		var err error
+		stderr := captureStderr(t, func() { _, err = attachGroups(syscallProbes, kernel.attach) })
+		require.NoError(t, err)
+		assert.Equal(t, tc.warned, stderr != "", "%s %v: %q", tc.symbol, tc.err, stderr)
 	}
 }
 
@@ -263,7 +293,7 @@ func TestLibraryProbesSeeConnectionsEnd(t *testing.T) {
 		for _, group := range libraryProbes(mode) {
 			if group.probes[0].program == "uprobe_tls_free" {
 				assert.True(t, group.optional, "%v is of use without it", mode)
-				found = append(found, group.probes[0].symbols...)
+				found = append(found, group.probes[0].symbol)
 			}
 		}
 		assert.Equal(t, []string{function}, found, "%v", mode)

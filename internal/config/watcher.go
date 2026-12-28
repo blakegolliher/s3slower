@@ -68,7 +68,7 @@ func NewConfigWatcher(configPath, targetsPath string) (*ConfigWatcher, error) {
 		cw.configFile = watch(configPath)
 		cfg, err := loadAppConfigAtStart(configPath)
 		if err != nil {
-			problems = append(problems, fmt.Errorf("failed to load app config %s: %w", configPath, err))
+			problems = append(problems, fmt.Errorf("config file: %w", err))
 		}
 		cw.appConfig = cfg
 	}
@@ -76,7 +76,7 @@ func NewConfigWatcher(configPath, targetsPath string) (*ConfigWatcher, error) {
 		cw.targetsFile = watch(targetsPath)
 		targets, err := LoadTargets(targetsPath)
 		if err != nil {
-			problems = append(problems, fmt.Errorf("failed to load targets %s: %w", targetsPath, err))
+			problems = append(problems, fmt.Errorf("targets file: %w", err))
 		}
 		cw.targets = targets
 	}
@@ -87,14 +87,10 @@ func NewConfigWatcher(configPath, targetsPath string) (*ConfigWatcher, error) {
 // empty. It may be just being saved, and is looked at again later. Most callers
 // have read it before, and what they read is not to be undone.
 func loadAppConfigAtStart(path string) (*AppConfig, error) {
-	data, err := readForReload(path)
-	if errors.Is(err, errEmptyFile) {
+	if _, err := readForReload(path); errors.Is(err, errEmptyFile) {
 		return nil, nil
 	}
-	if err != nil {
-		return nil, err
-	}
-	return parseAppConfig(data)
+	return LoadAppConfig(path)
 }
 
 // Start begins watching for file changes. Calling it again has no effect.

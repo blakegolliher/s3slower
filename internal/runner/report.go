@@ -2,12 +2,13 @@ package runner
 
 import (
 	"fmt"
+	"net/netip"
 	"os"
+	"slices"
 
 	"github.com/s3slower/s3slower/internal/ebpf"
 	"github.com/s3slower/s3slower/internal/event"
 	httputil "github.com/s3slower/s3slower/internal/http"
-	"github.com/s3slower/s3slower/internal/metrics"
 )
 
 // handleEvent reports a request, unless a filter leaves it out. It returns an
@@ -81,6 +82,22 @@ func (r *Runner) recordMetrics(evt *event.S3Event) {
 	)
 }
 
+// hostServices are addresses that lead to services of the host a program runs
+// on, besides those that are link-local: instance metadata over IPv6 on EC2,
+// and the agent of an Azure machine.
+var hostServices = []netip.Prefix{
+	netip.MustParsePrefix("fd00:ec2::/32"),
+	netip.MustParsePrefix("168.63.129.16/32"),
+}
+
+// mayBeStorage reports whether an S3 server of somebody's own can be at addr.
+func mayBeStorage(addr netip.Addr) bool {
+	if addr.IsLoopback() || addr.IsUnspecified() || addr.IsLinkLocalUnicast() {
+		return false
+	}
+	return !slices.ContainsFunc(hostServices, func(p netip.Prefix) bool { return p.Contains(addr) })
+}
+
 // isLikelyS3Event tells requests for S3 from other HTTP.
 //
 // The first 2048 bytes of a request are captured. If those have the host of an
@@ -93,6 +110,11 @@ func (r *Runner) recordMetrics(evt *event.S3Event) {
 // another machine by IP address, as requests to S3 storage of one's own often
 // do and those to package mirrors and web services hardly ever.
 func (r *Runner) isLikelyS3Event(evt *event.S3Event) bool {
+	// Without its host, which was beyond the capture, the bucket of a request
+	// is not known either.
+	if evt.Endpoint == "" {
+		return false
+	}
 	if evt.IsS3Traffic {
 		return true
 	}
@@ -100,14 +122,12 @@ func (r *Runner) isLikelyS3Event(evt *event.S3Event) bool {
 	if evt.Operation == "UNKNOWN" {
 		return false
 	}
-	if evt.Endpoint == "" {
-		return false
-	}
 	// Prometheus, Grafana and health checks on this machine.
 	if r.isLocalEndpoint(evt.Endpoint) {
 		return false
 	}
-	return httputil.IsIPAddress(evt.Endpoint)
+	addr, ok := httputil.ParseIPAddress(evt.Endpoint)
+	return ok && mayBeStorage(addr)
 }
 
 // recordDrop is told about every event that was lost before it could be
@@ -118,7 +138,7 @@ func (r *Runner) recordDrop(reason string, count uint64) {
 	if r.metrics != nil {
 		r.metrics.RecordDrop(reason, count)
 	}
-	if reason != metrics.DropReasonPerfLost || count == 0 {
+	if reason != event.DropPerfLost || count == 0 {
 		return
 	}
 	r.lostWarning.Do(func() {

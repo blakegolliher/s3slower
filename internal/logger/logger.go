@@ -247,16 +247,22 @@ func (l *RotatingLogger) formatEvent(e *event.S3Event) string {
 	}
 	return fmt.Sprintf(logLineFormat,
 		e.Timestamp.Format("2006-01-02 15:04:05.000"),
-		event.Printable(e.ClientName()),
+		column(e.ClientName()),
 		string(e.Operation),
 		status,
-		event.Printable(e.Method),
-		event.Printable(e.Bucket),
-		event.Printable(e.Endpoint),
+		column(e.Method),
+		column(e.Bucket),
+		column(e.Endpoint),
 		e.DisplayBytes(),
 		fmt.Sprintf("%.2f", e.LatencyMs),
 		event.Printable(key),
 	)
+}
+
+// column returns s as a value between two others. The key, which is last, can
+// have a "|" in it.
+func column(s string) string {
+	return strings.ReplaceAll(event.Printable(s), "|", `\x7c`)
 }
 
 // heading is what a log begins with.

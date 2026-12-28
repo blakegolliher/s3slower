@@ -47,7 +47,7 @@ func targetsYAML(comm, team string) string {
 func requestsByTeam(t *testing.T, reg *prometheus.Registry) map[string]float64 {
 	t.Helper()
 	families, err := reg.Gather()
-	require.NoError(t, err)
+	assert.NoError(t, err) // require would end the goroutine of an Eventually
 	teams := map[string]float64{}
 	for _, f := range families {
 		if f.GetName() != "s3slower_requests_total" {
@@ -200,7 +200,8 @@ func TestTargetsFileCorrectedAfterTheStart(t *testing.T) {
 	stderr := captureStderr(t, func() { r, err = New(cfg) })
 	require.NoError(t, err)
 	defer r.Close()
-	assert.Contains(t, stderr, targets)
+	assert.Contains(t, stderr, "targets file: "+targets+": ")
+	assert.NotContains(t, stderr, "config file")
 	tracer, _, stop := startRunner(t, r)
 
 	replaceFile(t, targets, targetsYAML(ownComm(t), "a"))
@@ -361,6 +362,28 @@ func TestReloadNamesSettingsThatNeedARestart(t *testing.T) {
 		assert.Equal(t, "warning: "+section+" settings changed in config file; restart s3slower to apply\n", stderr)
 		assert.Empty(t, captureStderr(t, func() { r.handleAppConfigChange(&edited) }), "the same file again")
 	}
+}
+
+// A setting that there is none of is named at the start, and when an edit
+// brings another.
+func TestUnknownSettingsAreNamed(t *testing.T) {
+	const port, foo = "line 1: field port is not a setting", "line 2: field foo is not a setting"
+	cfg := DefaultConfig()
+	cfg.EnableLogging = false
+	cfg.FileSettings = &config.AppConfig{Unknown: []string{port}}
+	var r *Runner
+	stderr := captureStderr(t, func() {
+		var err error
+		r, err = New(cfg)
+		require.NoError(t, err)
+	})
+	defer r.Close()
+	assert.Equal(t, "warning: config file: "+port+"\n", stderr)
+
+	r.lastAppCfg = cfg.FileSettings
+	same, more := *cfg.FileSettings, config.AppConfig{Unknown: []string{port, foo}}
+	assert.Empty(t, captureStderr(t, func() { r.handleAppConfigChange(&same) }))
+	assert.Contains(t, captureStderr(t, func() { r.handleAppConfigChange(&more) }), foo)
 }
 
 // The file was edited between the two times it is read.

@@ -2,6 +2,7 @@
 package config
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"maps"
@@ -62,7 +63,8 @@ type targetsFileYAML struct {
 // nothing but blank lines, comments and document markers.
 var errEmptyFile = errors.New("the file is empty")
 
-// LoadTargets loads target configurations from a YAML file.
+// LoadTargets loads target configurations from a YAML file. An error names the
+// file.
 func LoadTargets(path string) ([]TargetConfig, error) {
 	if path == "" {
 		return nil, fmt.Errorf("empty config path")
@@ -70,9 +72,13 @@ func LoadTargets(path string) ([]TargetConfig, error) {
 
 	data, err := os.ReadFile(path)
 	if err != nil {
-		return nil, fmt.Errorf("failed to read config file: %w", err)
+		return nil, err
 	}
-	return parseTargets(data)
+	targets, err := parseTargets(data)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	return targets, nil
 }
 
 func parseTargets(data []byte) ([]TargetConfig, error) {
@@ -84,18 +90,18 @@ func parseTargets(data []byte) ([]TargetConfig, error) {
 	// Handle case where file is not a proper structure
 	if file.Targets == nil {
 		// Try to see if it's a list at root level
-		var raw interface{}
+		var raw any
 		if err := yaml.Unmarshal(data, &raw); err != nil {
 			return nil, fmt.Errorf("failed to parse YAML: %w", err)
 		}
 
 		// If it's a slice, it's invalid
-		if _, ok := raw.([]interface{}); ok {
+		if _, ok := raw.([]any); ok {
 			return nil, fmt.Errorf("invalid config: expected object with 'targets' key, got list")
 		}
 
 		// If it's a map without targets key
-		if m, ok := raw.(map[string]interface{}); ok {
+		if m, ok := raw.(map[string]any); ok {
 			if _, hasTargets := m["targets"]; !hasTargets {
 				return nil, fmt.Errorf("invalid config: missing 'targets' key")
 			}
@@ -109,11 +115,11 @@ func parseTargets(data []byte) ([]TargetConfig, error) {
 		}
 
 		if t.Match.Type == "" || t.Match.Value == "" {
-			return nil, fmt.Errorf("target %s: missing 'match.type' or 'match.value'", t.ID)
+			return nil, fmt.Errorf("target %q: missing 'match.type' or 'match.value'", t.ID)
 		}
 
 		if !ValidateMatchType(t.Match.Type) {
-			return nil, fmt.Errorf("target %s: invalid match type '%s'", t.ID, t.Match.Type)
+			return nil, fmt.Errorf("target %q: invalid match type %q", t.ID, t.Match.Type)
 		}
 
 		promLabels := make(map[string]string, len(t.PromLabels)) // not nil, also without labels
@@ -165,6 +171,10 @@ type AppConfig struct {
 	Metrics     MetricsConfig    `yaml:"metrics"`
 	File        FileConfig       `yaml:"file"`
 	Screen      ScreenConfig     `yaml:"screen"`
+
+	// Unknown says of each setting in the file that there is none of that
+	// name, and in which line it is.
+	Unknown []string `yaml:"-"`
 }
 
 // PrometheusConfig holds Prometheus exporter settings.
@@ -274,7 +284,8 @@ type ScreenConfig struct {
 	MaxURLLength int  `yaml:"max_url_length"`
 }
 
-// LoadAppConfig loads application configuration from a YAML file.
+// LoadAppConfig loads application configuration from a YAML file. An error
+// names the file.
 func LoadAppConfig(path string) (*AppConfig, error) {
 	if path == "" {
 		return DefaultConfig(), nil
@@ -282,10 +293,13 @@ func LoadAppConfig(path string) (*AppConfig, error) {
 
 	data, err := os.ReadFile(path)
 	if err != nil {
-		return nil, fmt.Errorf("failed to read config file: %w", err)
+		return nil, err
 	}
-
-	return parseAppConfig(data)
+	config, err := parseAppConfig(data)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	return config, nil
 }
 
 func parseAppConfig(data []byte) (*AppConfig, error) {
@@ -300,11 +314,32 @@ func parseAppConfig(data []byte) (*AppConfig, error) {
 		return nil, fmt.Errorf("failed to parse YAML: %w", err)
 	}
 	config.Prometheus.Configured = !sections.Prometheus.IsZero()
+	config.Unknown = unknownSettings(data)
 	if err := config.validate(); err != nil {
 		return nil, err
 	}
 	return config, nil
 }
+
+// unknownSettings returns what AppConfig.Unknown is for a file that parses.
+func unknownSettings(data []byte) []string {
+	decoder := yaml.NewDecoder(bytes.NewReader(data))
+	decoder.KnownFields(true)
+	var mistakes *yaml.TypeError
+	if !errors.As(decoder.Decode(DefaultConfig()), &mistakes) {
+		return nil
+	}
+	var unknown []string
+	for _, mistake := range mistakes.Errors {
+		// "line 3: field port not found in type config.PrometheusConfig"
+		what, _, _ := strings.Cut(mistake, " not found in type ")
+		unknown = append(unknown, what+" is not a setting")
+	}
+	return unknown
+}
+
+// MaxLogSizeMB is the largest size a log can be given, 1 TiB.
+const MaxLogSizeMB = 1 << 20
 
 // MaxPID is the largest process ID there can be: the kernel's type for one is
 // a signed 32-bit number.
@@ -326,6 +361,12 @@ func (c *AppConfig) validate() error {
 	}
 	if c.Prometheus.Port < 0 || c.Prometheus.Port > math.MaxUint16 {
 		return fmt.Errorf("prom_exporter_port: %d is not a port", c.Prometheus.Port)
+	}
+	if c.File.MaxSizeMB < 0 || c.File.MaxSizeMB > MaxLogSizeMB {
+		return fmt.Errorf("file.max_size_mb: %d is not a size (1 to %d, or 0 for the default)", c.File.MaxSizeMB, MaxLogSizeMB)
+	}
+	if c.File.MaxBackups < 0 {
+		return fmt.Errorf("file.max_backups: %d is negative (0 is the default)", c.File.MaxBackups)
 	}
 	return nil
 }

@@ -225,6 +225,10 @@ func sortRows(m map[string]*agg) []row {
 	return rows
 }
 
+// maxTopRows is how many rows a table has at most, those with the most
+// requests. There are fewer operations than that.
+const maxTopRows = 30
+
 func writeTable(b *strings.Builder, title string, rows []row, secs float64, totals map[string]uint64) {
 	fmt.Fprintf(b, "%-18s %8s %10s %10s %9s %9s %9s %9s %6s", title,
 		"REQ/S", "READ/S", "WRITE/S", "AVG SIZE", "P50 ms", "P99 ms", "MAX ms", "ERR%")
@@ -232,7 +236,7 @@ func writeTable(b *strings.Builder, title string, rows []row, secs float64, tota
 		fmt.Fprintf(b, " %9s", "TOTAL")
 	}
 	b.WriteString("\n")
-	for _, r := range rows {
+	for _, r := range rows[:min(len(rows), maxTopRows)] {
 		a := r.a
 		if a.complete() {
 			sort.Float64s(a.lat)
@@ -251,8 +255,11 @@ func writeTable(b *strings.Builder, title string, rows []row, secs float64, tota
 		}
 		b.WriteString("\n")
 	}
-	if len(rows) == 0 {
+	switch {
+	case len(rows) == 0:
 		b.WriteString("  (no requests in window)\n")
+	case len(rows) > maxTopRows:
+		fmt.Fprintf(b, "  and %d more\n", len(rows)-maxTopRows)
 	}
 }
 

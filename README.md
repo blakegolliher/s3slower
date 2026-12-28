@@ -37,7 +37,7 @@ sudo journalctl -u s3slower -f
 curl -s http://localhost:9000/metrics | grep s3slower
 ```
 
-That's it. S3Slower is now tracing every S3 request on the host and exposing metrics on port 9000.
+That's it. S3Slower is now tracing S3 requests on the host and exposing metrics on port 9000. Until the first request, `s3slower_events_dropped_total` is all there is.
 
 ## Configure
 
@@ -52,10 +52,12 @@ prometheus:
   prom_exporter_host: "::"    # Address(es) to serve the metrics on (see below)
   prom_exporter_port: 9000
 file:
-  samples_path: /var/log/s3slower/s3slower.log
-  max_backups: 5
-  max_size_mb: 100
+  samples_path: /var/log/s3slower/s3slower.log   # Directory, and what the logs' names begin with
+  max_backups: 5              # Old logs to keep
+  max_size_mb: 100            # Size at which a new log is begun
 ```
+
+s3slower prints a warning at start about a setting it does not know, such as a misspelled one.
 
 ### Perf buffer
 
@@ -110,7 +112,9 @@ If an address or the port cannot be had, s3slower says which and does not start;
 
 ### Request log
 
-Besides the metrics, S3Slower writes one line per request to `/var/log/s3slower/` (`file.samples_path`; `--no-log` turns it off). The log names the buckets and keys of every user's requests on the host, so its files are created for root and root's group only (mode 0640), and so is the directory when S3Slower or the package creates it (0750).
+Besides the metrics, S3Slower writes one line per request to `/var/log/s3slower/` (`--no-log` turns it off). Each log has the time it was begun in its name, `s3slower_<date>_<time>.log`. `file.samples_path` gives the directory and what the names begin with: with `/data/requests.log`, or `/data/requests`, they are `/data/requests_<date>_<time>.log`.
+
+The log names the buckets and keys of every user's requests on the host, so its files are created for root and root's group only (mode 0640), and so is the directory when S3Slower or the package creates it (0750). Under systemd the same requests are in the journal too, as what S3Slower prints; add `--output none` to `ExecStart` if they should not be.
 
 Of a request's query string, the log and every other output keep only S3's own parameters: the listed prefix, the part number, the upload and version IDs and the like. Everything else is dropped, which includes all that a presigned URL adds: its signature, access key ID and session token.
 
@@ -139,19 +143,29 @@ metrics:
 
 Enable them only if your Prometheus can handle the cardinality of your bucket count. Dashboards that previously used a `hostname` label should switch to `instance`.
 
+Since a client is a process name, and anybody can choose one, there are at most 10,000 different sets of labels. Clients that are new after that, and buckets and endpoints where those labels are on, are counted as `other`, and s3slower prints a warning. The operation, and the labels of your targets, are kept.
+
 **Operations.** `s3_operation` is one of:
 
 | Data | Multipart | Metadata | Bucket |
 |------|-----------|----------|--------|
 | `GET_OBJECT`, `GET_OBJECT_RANGE`, `PUT_OBJECT`, `COPY_OBJECT` | `MPU_CREATE`, `MPU_PART`, `MPU_COMPLETE`, `MPU_ABORT`, `MPU_LIST`, `MPU_LIST_PARTS` | `HEAD_OBJECT`, `OBJECT_CONFIG`, `LIST_PREFIX`, `LIST_OBJECTS`, `LIST_BUCKETS`, `DELETE_OBJECT`, `DELETE_OBJECTS` (batch) | `CREATE_BUCKET`, `DELETE_BUCKET`, `HEAD_BUCKET`, `BUCKET_CONFIG` |
 
-A GET with a `Range` header (or a 206 response) is `GET_OBJECT_RANGE`. The operation is that of the bucket and key wherever the bucket was named; see [Bucket in the hostname](#bucket-in-the-hostname) for endpoints of your own. `OBJECT_CONFIG` is a request about an object's settings and not its data: its tags, ACL, retention, legal hold or attributes, or a request to restore it; `BUCKET_CONFIG` is the same for a bucket (`?location`, `?versioning`, `?lifecycle`, ...). A key may end in a slash, as "folder" markers do: a GET of one is a `GET_OBJECT`.
+A GET with a `Range` header (or a 206 response) is `GET_OBJECT_RANGE`. The operation is that of the bucket and key wherever the bucket was named; see [Bucket in the hostname](#bucket-in-the-hostname) for endpoints of your own. `OBJECT_CONFIG` is a request about an object's settings and not its data: its tags, ACL, retention, legal hold or attributes, or a request to restore it; `BUCKET_CONFIG` is the same for a bucket (`?location`, `?versioning`, `?lifecycle`, ...). A key may end in a slash, as "folder" markers do: a GET of one is a `GET_OBJECT`. A request to S3 that is none of these, such as a `POST` of a form, is `UNKNOWN`.
 
 **What latency means.** For GETs, latency is time to first byte: from the request leaving the client to the first bytes of the response. For PUTs and multipart parts it runs from the request head to the response, so it includes uploading the body; an interim `100 Continue` is not taken for the response. Time the client spends before it writes the request or after it reads the response is not included, so a client's own timing of the same request can read higher. Only HTTP/1.1 is parsed. Byte counters count payload (bodies), not HTTP headers. Two approximations: responses sent with chunked encoding count only the body bytes that arrive with the response head, and a PUT/POST whose request head is larger than the 2 KB capture with no visible Content-Length reports the size of the write that carried the head.
 
-**What is not seen.** A request is recognised from its first 2048 bytes. One whose request line and `Host` header do not fit in them is not reported, and not counted as dropped: that takes a very long key (S3 allows 1024 bytes, and each non-ASCII byte is three characters on the wire), or a presigned URL that carries a long session token and a long key. A client that sends plain HTTP through `io_uring` is not seen either.
+**What is taken for S3.** A request to a hostname of AWS S3 or of one of your `s3_endpoints`, and one to any other host if it has `x-amz-` headers or parameters, as signed requests do; but not a request to another AWS service. Without those marks, a request that looks like an S3 operation is reported if it goes to an IP address, as unsigned requests to storage of your own often do. So an HTTP service that is not S3 and is used by its IP address can show up. Addresses of the host itself, link-local ones (`169.254.169.254` and other metadata services) and those of the clouds' own agents are left out.
 
-Over plain HTTP, a 32-bit program is seen if it sends with `write` or `send` and receives with `read` or `recv`, but not if it uses `writev`, `sendmsg`, `readv` or `recvmsg`. Its responses can be missed on a host where many threads of 32-bit programs wait for input at once: the kernel follows only so many of their calls at a time, twice as many as there are CPUs and at least 10. The same goes for all programs where s3slower cannot use the kernel's tracepoints, as in a container without `/sys/kernel/tracing`; it says so at start. A request whose response is missed is not reported, and not counted as dropped. HTTPS is not affected.
+**What is not seen.** A request is recognised from its first 2048 bytes. One whose request line and `Host` header do not fit in them is not reported, and not counted as dropped: that takes a very long key (S3 allows 1024 bytes, and each non-ASCII byte is three characters on the wire), or a presigned URL that carries a long session token and a long key.
+
+There is also a limit to how many requests can be waiting for their response at once on a host, 10,240 at most: past it some are not reported, and not counted as dropped. In a test on 128 CPUs none of 4,000 was lost, and half of 9,000 were.
+
+Over plain HTTP, a client is not seen that uses `io_uring`, `sendmmsg`, `recvmmsg`, `pwritev2` or `preadv2`, and neither is an x32 program (32-bit pointers on x86-64). With TLS done by the kernel (kTLS, which OpenSSL uses where a program asks for it), the status and the latency can be missing or wrong.
+
+Over plain HTTP, a 32-bit program is seen if it sends with `write` or `send` and receives with `read` or `recv`, but not if it uses `writev`, `sendmsg`, `readv` or `recvmsg`. Its responses can be missed on a host where many threads of 32-bit programs wait for input at once: the kernel follows only so many of their calls at a time, once or twice as many as there are CPUs. The same goes for all programs where s3slower cannot use the kernel's tracepoints, as in a container without `/sys/kernel/tracing`; it says so at start. A request whose response is missed is not reported, and not counted as dropped. HTTPS is not affected.
+
+**What it costs.** The time s3slower adds to the calls of every program on the host, measured on Linux 5.14 with 128 CPUs: to a `read` 65 ns, to a `write` 40, to a `close` 30, and to any other system call 4. To a write and a read over TLS together it adds 1.5 µs. The kernel handles the probes on TLS libraries one at a time for the whole host before Linux 6.10, so it is more where many processes are in TLS calls at once: 14 µs with 64 of them that did nothing else, which left room for four million such pairs a second.
 
 ### Which clients are traced
 
@@ -229,14 +243,40 @@ boto3                  73.2     11.6MB     57.5MB   944.0kB      8.18    433.51 
 awscli                  4.0     26.8MB         0B     6.7MB      4.15     15.74     15.74    5.0
 ```
 
-Output formats: `--output table` (default), `top`, `simple`, `json`.
+Output formats: `--output table` (default), `top`, `simple`, `json`, and `none` for the log and the metrics alone. `top` shows the 30 clients with the most requests.
+
+### Labels of your own
+
+A targets file (`--targets FILE`) adds labels to the metrics of the processes it describes:
+
+```yaml
+targets:
+  - id: training              # a name for messages
+    match:
+      type: cmdline_substring # what the command line contains,
+      value: train.py
+    prom_labels:
+      team: research
+  - id: backup
+    match:
+      type: exe_basename      # the name of the program file (or of the process),
+      value: rclone
+    prom_labels:
+      team: ops
+  - id: gateway
+    match:
+      type: comm              # or the name of the process, of which the kernel keeps 15 characters
+      value: s3-gateway
+```
+
+The first target that matches a process counts. Every metric but `s3slower_response_status_total` and `s3slower_events_dropped_total` gets all of the labels, which are empty where no target sets them. Processes are looked at once a second, so the first requests of a new one can be without. The file is read again when it is saved; a label that no target had at start needs a restart. Targets do not restrict what is reported: that is what `--watch` is for.
 
 ## CLI Reference
 
 | Flag | Description | Default |
 |------|-------------|---------|
 | `-C, --config` | Config file path | - |
-| `-T, --targets` | Targets file (hot-reloaded; `targets: []` removes all of them) | - |
+| `-T, --targets` | [Targets file](#labels-of-your-own) (hot-reloaded; `targets: []` removes all of them) | - |
 | `--prometheus` | Enable Prometheus exporter; a `prometheus` section in the config file does as well, unless this is `--prometheus=false` | false |
 | `-p, --port` | Prometheus port | 9000 |
 | `--host` | Address(es) to serve Prometheus metrics on, separated by commas | `::` (every interface) |
@@ -244,8 +284,9 @@ Output formats: `--output table` (default), `top`, `simple`, `json`.
 | `--watch` | Only report these process names or client labels (e.g. `python3,aws,boto3`) | - |
 | `--mode` | Probe mode: auto, http, openssl, gnutls, nss, s2n, gotls | auto |
 | `--library` | The TLS library or Go program to trace, with a `--mode` other than auto and http | found by itself |
-| `--output` | Output format: table, top, simple, json | table |
+| `--output` | Output format: table, top, simple, json, none | table |
 | `--log-dir` | Log directory | /var/log/s3slower |
+| `--log-max-size` | Size in MB at which a new log is begun | 100 |
 | `--no-log` | Disable file logging | false |
 | `--perf-buffer-kb` | Kernel perf buffer per CPU, in KiB; raise it if events are lost | 512 |
 | `--s3-endpoints` | Your own S3 endpoints that carry the bucket in the hostname (e.g. `s3.example.com`) | - |
@@ -253,7 +294,7 @@ Output formats: `--output table` (default), `top`, `simple`, `json`.
 
 ## Requirements
 
-- Linux kernel 5.6 or later, x86-64
+- Linux kernel 5.6 or later, x86-64. Tested on 25 releases from 5.6 to 7.4, and on the kernels of Rocky Linux 9 and 10 and Debian 12 and 13.
 - Root privileges (eBPF and uprobe attachment)
 - Go clients: built with Go 1.17 or later for x86-64. A symbol table is not needed.
 
@@ -267,4 +308,4 @@ make test
 make rpm        # or: make deb
 ```
 
-After changing `internal/ebpf/bpf/s3slower.c`, regenerate the BPF object with `make generate` (needs `clang`, `llvm-strip` or a GNU `strip` that knows BPF objects (`BPF_STRIP=strip`), and kernel headers that ship libbpf: `kernel-devel` on RHEL-family, `linux-headers-$(uname -r)` on Debian/Ubuntu; override the location with `KERNEL_SRC=...`). Then ask a kernel whether it takes the programs, and watch real clients with them; both need root, on a test machine: `go test -exec sudo -run 'TestKernelAcceptsPrograms|TestLive' -v ./internal/ebpf`.
+After changing `internal/ebpf/bpf/s3slower.c`, regenerate the BPF object with `make generate` (needs `clang`, `llvm-strip` or a GNU `strip` that knows BPF objects (`BPF_STRIP=strip`), and kernel headers that ship libbpf: `kernel-devel` on RHEL-family, `linux-headers-$(uname -r)` on Debian/Ubuntu; override the location with `KERNEL_SRC=...`). Then ask a kernel whether it takes the programs, and watch real clients with them, as root and on a test machine: `make test-privileged`. Kernels differ in what they take, those of distributions too: `make test-kernels` asks others in virtual machines (needs Docker and KVM).

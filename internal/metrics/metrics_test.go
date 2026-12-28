@@ -3,8 +3,11 @@ package metrics
 import (
 	"errors"
 	"io"
+	"maps"
 	"net"
 	"net/http"
+	"os"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -13,6 +16,8 @@ import (
 	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/s3slower/s3slower/internal/event"
 )
 
 // TestNew tests the New function.
@@ -64,9 +69,19 @@ func TestRegister(t *testing.T) {
 }
 
 // gather returns the samples of a metrics instance as "name{labels}" with
-// their values, a histogram as its _count and _sum. A series that was only
-// looked up, and never recorded, shows as one with the value 0.
+// their values, a histogram as its _count and _sum, less the counters of
+// dropped events. A series that was only looked up, and never recorded, shows
+// as one with the value 0.
 func gather(t *testing.T, m *Metrics) map[string]float64 {
+	t.Helper()
+	samples := gatherAll(t, m)
+	maps.DeleteFunc(samples, func(name string, _ float64) bool {
+		return strings.HasPrefix(name, "s3slower_events_dropped_total")
+	})
+	return samples
+}
+
+func gatherAll(t *testing.T, m *Metrics) map[string]float64 {
 	t.Helper()
 	reg := prometheus.NewRegistry()
 	require.NoError(t, m.Register(reg))
@@ -103,13 +118,14 @@ func TestRecordRequest(t *testing.T) {
 		const set = "{comm=aws,s3_operation=GET_OBJECT}"
 		assert.Equal(t, map[string]float64{
 			"s3slower_requests_total" + set:                                           2,
+			"s3slower_request_errors_total" + set:                                     0,
 			"s3slower_request_duration_ms_count" + set:                                2,
 			"s3slower_request_duration_ms_sum" + set:                                  110,
 			"s3slower_request_bytes_total" + set:                                      1024,
 			"s3slower_response_bytes_total" + set:                                     2048 + 6<<30,
 			"s3slower_response_status_total{s3_operation=GET_OBJECT,status_code=200}": 1,
 			"s3slower_response_status_total{s3_operation=GET_OBJECT,status_code=206}": 1,
-		}, gather(t, m), "no request failed, so there is no error series")
+		}, gather(t, m), "the errors are there from the first request, or the first error would be no increase")
 	})
 
 	t.Run("optional_and_extra_labels_and_an_error", func(t *testing.T) {
@@ -140,16 +156,114 @@ func TestRecordRequest(t *testing.T) {
 	})
 }
 
-// A label value that is not UTF-8 is exported as far as it can be. The bytes
-// are the client's; the caller's map is left as it was.
+// A label value is readable text whatever the client has put there. The
+// client library takes nothing that is not UTF-8, and leaves an escape
+// character for the terminal of whoever looks at the page.
 func TestRecordRequestWithInvalidText(t *testing.T) {
 	m := New([]string{"bucket", "endpoint"}, nil)
 	labels := prometheus.Labels{
-		"comm": "worker\xe2", "s3_operation": "GET_OBJECT", "bucket": "\xff\xfe", "endpoint": "ключ",
+		"comm": "worker\xe2", "s3_operation": "GET_OBJECT", "bucket": "\x1b[2J\n", "endpoint": "ключ",
 	}
 	assert.NotPanics(t, func() { m.RecordRequest(labels, 1, 0, 0, false, 200) })
-	assert.Equal(t, "worker\xe2", labels["comm"])
-	assert.Equal(t, 1.0, gather(t, m)["s3slower_requests_total{bucket=\uFFFD,comm=worker\uFFFD,endpoint=ключ,s3_operation=GET_OBJECT}"])
+	assert.Equal(t, "worker\xe2", labels["comm"], "the caller's map is left as it was")
+	assert.Equal(t, 1.0, gather(t, m)[`s3slower_requests_total{bucket=\x1b[2J\n,comm=worker\xe2,endpoint=ключ,s3_operation=GET_OBJECT}`])
+}
+
+// Anybody can start a program under any name, and every name is a series of
+// some twenty-five lines that is there until s3slower ends.
+func TestLabelSetsAreBounded(t *testing.T) {
+	r, w, err := os.Pipe()
+	require.NoError(t, err)
+	stderr := os.Stderr
+	os.Stderr = w
+	defer func() { os.Stderr = stderr }()
+
+	m := New([]string{"bucket"}, []string{"team"})
+	m.maxLabelSets = 3
+	record := func(comm, bucket, operation, team string) {
+		m.RecordRequest(prometheus.Labels{"comm": comm, "bucket": bucket, "s3_operation": operation, "team": team}, 1, 0, 0, false, 200)
+	}
+	for i := range 50 {
+		record("client"+strconv.Itoa(i), "b"+strconv.Itoa(i), "GET_OBJECT", "")
+	}
+	record("client50", "b", "PUT_OBJECT", "") // what is bounded anyway is kept
+	record("client51", "b", "PUT_OBJECT", "a")
+	record("client1", "b1", "GET_OBJECT", "") // and so is one that is known
+
+	requests, statuses := map[string]float64{}, map[string]float64{}
+	for name, value := range gather(t, m) {
+		if set, ok := strings.CutPrefix(name, "s3slower_requests_total"); ok {
+			requests[set] = value
+		}
+		if set, ok := strings.CutPrefix(name, "s3slower_response_status_total"); ok {
+			statuses[set] = value
+		}
+	}
+	assert.Equal(t, map[string]float64{
+		"{bucket=b0,comm=client0,s3_operation=GET_OBJECT,team=}":   1,
+		"{bucket=b1,comm=client1,s3_operation=GET_OBJECT,team=}":   2,
+		"{bucket=b2,comm=client2,s3_operation=GET_OBJECT,team=}":   1,
+		"{bucket=other,comm=other,s3_operation=GET_OBJECT,team=}":  47,
+		"{bucket=other,comm=other,s3_operation=PUT_OBJECT,team=}":  1,
+		"{bucket=other,comm=other,s3_operation=PUT_OBJECT,team=a}": 1,
+	}, requests)
+	assert.Equal(t, map[string]float64{
+		"{bucket=b0,s3_operation=GET_OBJECT,status_code=200}":    1,
+		"{bucket=b1,s3_operation=GET_OBJECT,status_code=200}":    2,
+		"{bucket=b2,s3_operation=GET_OBJECT,status_code=200}":    1,
+		"{bucket=other,s3_operation=GET_OBJECT,status_code=200}": 47,
+		"{bucket=other,s3_operation=PUT_OBJECT,status_code=200}": 2,
+	}, statuses)
+
+	require.NoError(t, w.Close())
+	said, err := io.ReadAll(r)
+	require.NoError(t, err)
+	assert.Equal(t, 1, strings.Count(string(said), "\n"), "%s", said)
+	assert.Contains(t, string(said), `"other"`)
+}
+
+// Prometheus sees no increase in a counter that begins with its first event.
+func TestDropsAreCountedFromZero(t *testing.T) {
+	samples := gatherAll(t, New(nil, nil))
+	assert.Equal(t, map[string]float64{
+		"s3slower_events_dropped_total{reason=perf_lost}":    0,
+		"s3slower_events_dropped_total{reason=channel_full}": 0,
+		"s3slower_events_dropped_total{reason=malformed}":    0,
+	}, samples)
+}
+
+// Each scrape gathers everything anew. Those of many at once are refused, and
+// not all kept in memory.
+func TestScrapesAtOnceAreBounded(t *testing.T) {
+	exp, err := NewExporter([]string{"127.0.0.1:0"}, nil, nil)
+	require.NoError(t, err)
+	hold := make(chan struct{})
+	require.NoError(t, exp.registry.Register(prometheus.NewGaugeFunc(
+		prometheus.GaugeOpts{Name: "slow"}, func() float64 { <-hold; return 0 })))
+	require.NoError(t, exp.Listen())
+	go func() { _ = exp.Serve() }()
+	defer exp.Stop()
+
+	statuses := make(chan int, 3*maxScrapes)
+	client := http.Client{Timeout: 5 * time.Second}
+	for range 3 * maxScrapes {
+		go func() {
+			resp, err := client.Get("http://" + exp.Addrs()[0] + "/metrics")
+			if err != nil {
+				statuses <- 0
+				return
+			}
+			defer resp.Body.Close()
+			statuses <- resp.StatusCode
+		}()
+	}
+	for range 2 * maxScrapes { // these do not wait for the others
+		assert.Equal(t, http.StatusServiceUnavailable, <-statuses)
+	}
+	close(hold)
+	for range maxScrapes {
+		assert.Equal(t, http.StatusOK, <-statuses)
+	}
 }
 
 // What would only panic at the first request is refused at start instead.
@@ -173,10 +287,10 @@ func TestNewExporterChecksLabels(t *testing.T) {
 func TestRecordDrop(t *testing.T) {
 	m := New(nil, nil)
 
-	m.RecordDrop(DropReasonPerfLost, 3)
-	m.RecordDrop(DropReasonChannelFull, 7)
+	m.RecordDrop(event.DropPerfLost, 3)
+	m.RecordDrop(event.DropChannelFull, 7)
 	// A zero count must not touch the counter.
-	m.RecordDrop(DropReasonPerfLost, 0)
+	m.RecordDrop(event.DropPerfLost, 0)
 
 	assertCounter := func(reason string, want float64) {
 		t.Helper()
@@ -184,8 +298,8 @@ func TestRecordDrop(t *testing.T) {
 		require.NoError(t, m.EventsDroppedTotal.WithLabelValues(reason).Write(&out))
 		assert.Equal(t, want, out.GetCounter().GetValue())
 	}
-	assertCounter(DropReasonPerfLost, 3)
-	assertCounter(DropReasonChannelFull, 7)
+	assertCounter(event.DropPerfLost, 3)
+	assertCounter(event.DropChannelFull, 7)
 }
 
 // TestExporter tests the Exporter struct.

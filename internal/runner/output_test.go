@@ -38,7 +38,7 @@ func (w *flakyWriter) Write(p []byte) (int, error) {
 
 func s3Event() *event.S3Event {
 	return &event.S3Event{Timestamp: time.Now(), Comm: "aws", ClientType: "awscli", Method: "GET",
-		Operation: "GET_OBJECT", Bucket: "b", Path: "/b/k", IsS3Traffic: true, StatusCode: 200, LatencyMs: 5}
+		Operation: "GET_OBJECT", Bucket: "b", Path: "/b/k", Endpoint: "s3.example.com", IsS3Traffic: true, StatusCode: 200, LatencyMs: 5}
 }
 
 func TestOutputHealth(t *testing.T) {

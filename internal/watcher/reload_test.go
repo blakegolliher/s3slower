@@ -21,6 +21,7 @@ type fakeProc struct {
 }
 
 func newFakeProc(t *testing.T) fakeProc {
+	t.Helper()
 	// Files that are not processes, as the real one has.
 	p := fakeProc{t, t.TempDir()}
 	require.NoError(t, os.WriteFile(filepath.Join(p.root, "12"), nil, 0o600))

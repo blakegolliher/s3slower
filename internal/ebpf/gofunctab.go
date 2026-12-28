@@ -7,7 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"sort"
+	"slices"
 )
 
 // Reading a Go binary's tables.
@@ -20,6 +20,27 @@ import (
 
 // tableBlock is how much of a table is held in memory at once.
 const tableBlock = 64 << 10
+
+// maxTableSize is the largest table that is read, some ten times as large as
+// those of the largest programs. A file that is mostly holes can have one of
+// any size and take up no space.
+const maxTableSize = 512 << 20
+
+// tableIn returns the size of the table in section s, or an error if it is
+// not one that can be read in place. s may be nil.
+func tableIn(s *elf.Section) (int64, error) {
+	switch {
+	case s == nil || s.Type == elf.SHT_NOBITS:
+		return 0, errNoTable
+	case s.ReaderAt == nil: // debug/elf would need to unpack all of it
+		return 0, errors.New("compressed")
+	case s.Size > maxTableSize:
+		return 0, fmt.Errorf("implausible size of %d bytes", s.Size)
+	}
+	return int64(s.Size), nil
+}
+
+var errNoTable = errors.New("no table")
 
 // A function table starts with a version magic, two zero bytes, the
 // instruction size quantum (1 on x86) and the pointer size (8).
@@ -134,6 +155,7 @@ func (t *funcTable) lookup(names ...string) (map[string]goFunc, error) {
 	// two windows moving forward read the table once.
 	index, records := newWindow(t.r, t.size), newWindow(t.r, t.size)
 	seen := make(map[string]int)
+	previous := uint64(0)
 	for i := uint64(0); i < t.nfunc; i++ {
 		// This function's entry, its record, and the next entry: its end.
 		e, err := index.at(t.index+int64(i)*int64(2*size), 3*size)
@@ -141,9 +163,10 @@ func (t *funcTable) lookup(names ...string) (map[string]goFunc, error) {
 			return nil, err
 		}
 		entry, record, end := field(e), field(e[size:]), field(e[2*size:])
-		if record > uint64(t.size) || end < entry {
+		if record < previous || record > uint64(t.size) || end < entry {
 			return nil, errors.New("malformed Go function table")
 		}
+		previous = record
 		// A record starts with the entry again, then the name's offset.
 		nameOffset, err := records.at(t.index+int64(record)+int64(size), 4)
 		if err != nil {
@@ -168,10 +191,14 @@ func goFuncTable(f *elf.File) (*funcTable, error) {
 	// Go 1.26 put it with the relocated read-only data instead.
 	for _, name := range []string{".gopclntab", ".data.rel.ro.gopclntab"} {
 		s := f.Section(name)
-		if s == nil || s.Type == elf.SHT_NOBITS {
+		size, err := tableIn(s)
+		if errors.Is(err, errNoTable) {
 			continue
 		}
-		t, err := openFuncTable(s, int64(s.Size))
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", name, err)
+		}
+		t, err := openFuncTable(s, size)
 		if errors.Is(err, errNotFuncTable) {
 			continue
 		}
@@ -185,21 +212,39 @@ func goFuncTable(f *elf.File) (*funcTable, error) {
 	// Go 1.26 have no section for it at all: it sits somewhere in
 	// .data.rel.ro, and only a Go binary has a .go.buildinfo section.
 	s := f.Section(".data.rel.ro")
-	if s == nil || s.Type == elf.SHT_NOBITS || f.Section(".go.buildinfo") == nil {
+	size, err := tableIn(s)
+	if errors.Is(err, errNoTable) || f.Section(".go.buildinfo") == nil {
 		return nil, errNoGoTLS
 	}
-	var candidates []int64
-	magics := [][]byte{funcTableGo120, funcTableGo118, funcTableGo116}
-	err := scan(s, 0, int64(s.Size), magics, func(_ int, offset int64) {
-		candidates = append(candidates, offset)
-	})
-	if err != nil {
+	var t *funcTable
+	if err == nil {
+		t, err = findFuncTable(s, size)
+	}
+	if err != nil && !errors.Is(err, errNoGoTLS) {
 		return nil, fmt.Errorf(".data.rel.ro: %w", err)
 	}
-	sort.Slice(candidates, func(i, j int) bool { return candidates[i] < candidates[j] })
+	return t, err
+}
+
+// findFuncTable looks for a function table in the first size bytes of r, and
+// returns errNoGoTLS if there is none.
+func findFuncTable(r io.ReaderAt, size int64) (*funcTable, error) {
+	// How a table starts is not found elsewhere but by chance.
+	const maxCandidates = 16
+	var candidates []int64
+	magics := [][]byte{funcTableGo120, funcTableGo118, funcTableGo116}
+	err := scan(r, 0, size, magics, func(_ int, offset int64) {
+		if len(candidates) < maxCandidates {
+			candidates = append(candidates, offset)
+		}
+	})
+	if err != nil {
+		return nil, err
+	}
+	slices.Sort(candidates)
 	for _, offset := range candidates {
-		rest := int64(s.Size) - offset
-		if t, err := openFuncTable(io.NewSectionReader(s, offset, rest), rest); err == nil {
+		rest := size - offset
+		if t, err := openFuncTable(io.NewSectionReader(r, offset, rest), rest); err == nil {
 			return t, nil
 		}
 	}
@@ -217,19 +262,24 @@ func namedSymbols(f *elf.File, names []string) []elf.Symbol {
 		if s.Entsize != elf.Sym64Size || int(s.Link) >= len(f.Sections) {
 			continue
 		}
-		strtab := f.Sections[s.Link]
-		if strtab.Type != elf.SHT_STRTAB {
+		size, err := tableIn(s)
+		if err != nil {
 			continue
 		}
-		nameOffsets, err := findStrings(strtab, 0, int64(strtab.Size), names)
+		strtab := f.Sections[s.Link]
+		strtabSize, err := tableIn(strtab)
+		if err != nil || strtab.Type != elf.SHT_STRTAB {
+			continue
+		}
+		nameOffsets, err := findStrings(strtab, 0, strtabSize, names)
 		if err != nil || len(nameOffsets) == 0 {
 			continue
 		}
 
 		// Elf64_Sym: name offset (4 bytes), info (1), other (1), section
 		// (2), value (8), size (8).
-		w := newWindow(s, int64(s.Size))
-		for off := int64(0); off+elf.Sym64Size <= int64(s.Size); off += elf.Sym64Size {
+		w := newWindow(s, size)
+		for off := int64(0); off+elf.Sym64Size <= size; off += elf.Sym64Size {
 			sym, err := w.at(off, elf.Sym64Size)
 			if err != nil {
 				break

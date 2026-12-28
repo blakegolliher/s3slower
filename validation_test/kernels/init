@@ -1,0 +1,16 @@
+#!/bin/busybox sh
+# The first and only program in the VM: runs the tests and turns it off.
+/bin/busybox --install -s /bin
+export PATH=/bin TMPDIR=/tmp HOME=/tmp
+mount -t proc proc /proc
+mount -t sysfs sys /sys
+mount -t devtmpfs dev /dev
+mount -t tmpfs tmp /tmp
+mount -t tracefs trace /sys/kernel/tracing 2>/dev/null
+mount -t debugfs debug /sys/kernel/debug
+ip link set lo up
+echo "== kernel $(uname -r), preemption: $(cat /sys/kernel/debug/sched/preempt 2>/dev/null || uname -v)"
+cd /tests
+sh ./command
+echo "exit status $?"
+poweroff -f

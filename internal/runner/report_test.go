@@ -108,6 +108,6 @@ func TestReservedTargetLabelsDoNotPanic(t *testing.T) {
 
 	assert.NotPanics(t, func() {
 		r.handleEvent(&event.S3Event{PID: 7, Comm: "aws", ClientType: "awscli", Method: "GET",
-			Operation: "GET_OBJECT", Bucket: "b", Path: "/b/k", IsS3Traffic: true, StatusCode: 200})
+			Operation: "GET_OBJECT", Bucket: "b", Path: "/b/k", Endpoint: "s3.example.com", IsS3Traffic: true, StatusCode: 200})
 	})
 }
