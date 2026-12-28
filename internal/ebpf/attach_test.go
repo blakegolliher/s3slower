@@ -63,7 +63,7 @@ func TestProbesGoOnInWholeGroups(t *testing.T) {
 	for name, groups := range probeSets() {
 		total := 0
 		for _, g := range groups {
-			total += len(g.probes)
+			total += len(g.probes) + len(g.otherwise)
 		}
 		for refused := 0; refused <= total; refused++ {
 			t.Run(fmt.Sprintf("%s_%d", name, refused), func(t *testing.T) {
@@ -94,6 +94,12 @@ func TestProbesGoOnInWholeGroups(t *testing.T) {
 					for _, p := range g.probes {
 						inGroup += kernel.on[p.String()]
 					}
+					if g.otherwise != nil && inGroup < len(g.probes) {
+						inGroup = 0
+						for _, p := range g.otherwise {
+							inGroup += kernel.on[p.String()]
+						}
+					}
 					on += inGroup
 					if g.optional {
 						assert.Contains(t, []int{0, len(g.probes)}, inGroup, "half of %v", g.probes)
@@ -113,7 +119,7 @@ func TestProbesGoOnInWholeGroups(t *testing.T) {
 // and not a start with nothing to show.
 func TestProbesWithoutResponsesAreAnError(t *testing.T) {
 	kernel := &fakeKernel{refuse: func(_ int, p probe) error {
-		if p.ret {
+		if p.ret || p.exitOf != "" {
 			return errors.New("no return probes")
 		}
 		return nil
@@ -124,17 +130,55 @@ func TestProbesWithoutResponsesAreAnError(t *testing.T) {
 	assert.ErrorIs(t, err, errNoResponses)
 	assert.Empty(t, kernel.on)
 	assert.Empty(t, tracer.links)
-	assert.Contains(t, stderr, "kretprobe_sys_recvfrom to __sys_recvfrom or sys_recvfrom: no return probes")
+	assert.Contains(t, stderr, "kretprobe_read_exit to __sys_recvfrom or sys_recvfrom: no return probes")
 
 	// One way of receiving is enough.
 	kernel.refuse = func(_ int, p probe) error {
-		if p.ret && p.program != "kretprobe_sys_recvfrom" {
+		if p.ret || p.exitOf != "" && p.exitOf != "recvfrom" {
 			return errors.New("refused")
 		}
 		return nil
 	}
 	captureStderr(t, func() { err = tracer.attach(syscallProbes, kernel.attach) })
 	assert.NoError(t, err)
+}
+
+// Without tracepoints responses are still seen, if not all, and that is said
+// once. With them, no kretprobe is on a function that 64-bit programs use: it
+// makes all threads of the host that read wait for each other.
+func TestKretprobesAreTheSecondBest(t *testing.T) {
+	for name, tracepoints := range map[string]bool{"with_tracepoints": true, "without_tracepoints": false} {
+		t.Run(name, func(t *testing.T) {
+			kernel := &fakeKernel{refuse: func(_ int, p probe) error {
+				if p.exitOf != "" && !tracepoints {
+					return errors.New("no tracefs")
+				}
+				return nil
+			}}
+			tracer := &BPFTracer{}
+			var err error
+			stderr := captureStderr(t, func() { err = tracer.attach(syscallProbes, kernel.attach) })
+			require.NoError(t, err)
+			for _, call := range []string{"read", "recvfrom", "readv", "recvmsg"} {
+				assert.Equal(t, tracepoints, kernel.on["tracepoint_read_exit to the return of "+call] == 1, call)
+			}
+			slow := 0
+			for name := range kernel.on {
+				if strings.HasPrefix(name, "kretprobe") && !strings.Contains(name, " __ia32_") {
+					slow++
+				}
+			}
+			if tracepoints {
+				assert.Zero(t, slow)
+				assert.Empty(t, stderr)
+			} else {
+				assert.Equal(t, 4, slow)
+				assert.Equal(t, 1, strings.Count(stderr, "\n"), stderr)
+				assert.Contains(t, stderr, "responses over plain HTTP can be missed")
+				assert.Contains(t, stderr, "no tracefs")
+			}
+		})
+	}
 }
 
 // An older library lacks some functions, which is nothing to report. One that

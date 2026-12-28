@@ -104,6 +104,7 @@ var transports = []transport{
 	{"http_sendto", "sendto", "recvfrom", "connect"},
 	{"http_vectors", "writev", "readv", "connect"},
 	{"http_messages", "sendmsg", "recvmsg", "connect"},
+	{"http_of_32_bits", "sendto", "recvfrom_32", "connect"},
 	{"openssl", "ssl_write", "ssl_read", "tls_free"},
 	{"openssl_ex", "ssl_write", "ssl_read_ex", "tls_free"},
 	{"gnutls", "gnutls_send", "gnutls_recv", "tls_free"},
