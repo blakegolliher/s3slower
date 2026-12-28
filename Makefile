@@ -18,7 +18,7 @@ VERSION := $(shell cat version.txt 2>/dev/null || echo "0.1.0")
 COMMIT := $(shell git rev-parse --short HEAD 2>/dev/null || echo "unknown")
 BUILD_DATE := $(shell date -u +"%Y-%m-%dT%H:%M:%SZ")
 BUILD_TS := $(shell date -u +"%Y%m%d%H%M%S")
-GOBIN := $(shell go env GOPATH)/bin
+GOBIN := $(shell go env GOPATH 2>/dev/null)/bin
 NFPM := $(GOBIN)/nfpm
 
 # Go build flags
@@ -187,8 +187,11 @@ packages: rpm deb
 
 # Install binary, unit and configuration. A configuration that is there stays.
 # Under sudo there is often no Go in the PATH: what was built before is
-# installed then.
+# installed then. The paths are written into the unit and the configuration, so
+# they have to be plain ones.
 install:
+	@case '$(PREFIX)$(SYSCONFDIR)$(STATEDIR)$(LOGDIR)' in *[!A-Za-z0-9/._+@:,=-]*) \
+		echo "PREFIX, SYSCONFDIR, STATEDIR and LOGDIR can have letters, digits and / . _ + @ : , = - in them"; exit 1;; esac
 	@if command -v go > /dev/null; then $(MAKE) --no-print-directory build; \
 	elif [ -x $(BUILD_DIR)/$(BINARY_NAME) ]; then echo "no go in the PATH: installing $(BUILD_DIR)/$(BINARY_NAME) as it is"; \
 	else echo "no go in the PATH, and nothing built: run make build first"; exit 1; fi
@@ -202,8 +205,10 @@ install:
 		echo "kept $(DESTDIR)$(SYSCONFDIR)/s3slower/s3slower.yaml; the default is s3slower.yaml here"; \
 	else \
 		install -d "$(DESTDIR)$(SYSCONFDIR)/s3slower" && \
-		sed -e 's|/var/log/s3slower/|$(LOGDIR)/|' s3slower.yaml > "$(DESTDIR)$(SYSCONFDIR)/s3slower/s3slower.yaml" && \
-		chmod 644 "$(DESTDIR)$(SYSCONFDIR)/s3slower/s3slower.yaml"; \
+		{ sed -e 's|/var/log/s3slower/|$(LOGDIR)/|' s3slower.yaml > "$(DESTDIR)$(SYSCONFDIR)/s3slower/s3slower.yaml.new" && \
+		chmod 644 "$(DESTDIR)$(SYSCONFDIR)/s3slower/s3slower.yaml.new" && \
+		mv "$(DESTDIR)$(SYSCONFDIR)/s3slower/s3slower.yaml.new" "$(DESTDIR)$(SYSCONFDIR)/s3slower/s3slower.yaml" || \
+		{ rm -f "$(DESTDIR)$(SYSCONFDIR)/s3slower/s3slower.yaml.new"; exit 1; }; }; \
 	fi
 	@[ -n "$(DESTDIR)" ] || echo "To start it: systemctl daemon-reload && systemctl enable --now s3slower"
 

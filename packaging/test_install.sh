@@ -6,6 +6,7 @@ cd "$(dirname "$0")/.."
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 failed=0
+rm -f build/s3slower # with Go there, install builds it
 check() { # check <what> <command...>
     what=$1
     shift
@@ -36,10 +37,33 @@ for prefix in /usr/local /opt/s3slower; do
     logs=/srv/logs/s3slower
 done
 
+# An install that fails must not leave half a configuration, which the next one
+# would keep. sed takes some of these for more than a path, and so does systemd.
+rm -rf "${stage:?}/etc"
+prefix=/usr/local
+config=$stage/etc/s3slower/s3slower.yaml
+for logs in '/srv/a|b' '/srv/a&b' '/srv/a\b' '/srv/a b' '/srv/%h'; do
+    check "LOGDIR=$logs is refused" sh -c '! "$@" 2> /dev/null' - "${MAKE:-make}" -s install DESTDIR="$stage" PREFIX="$prefix" LOGDIR="$logs"
+    check "LOGDIR=$logs leaves no configuration" test ! -e "$config"
+done
+tools=$(mktemp -d)
+trap 'rm -rf "$stage" "$tools"' EXIT
+cat > "$tools/sed" << END
+#!/bin/sh
+case "\$*" in *s3slower.yaml) head -c 100 s3slower.yaml; exit 1;; esac # the disk is full
+exec "$(command -v sed)" "\$@"
+END
+chmod 755 "$tools/sed"
+logs=/var/log/s3slower
+check "a configuration that cannot be written is an error" sh -c '! PATH=$1:$PATH "$2" -s install DESTDIR="$3" > /dev/null 2>&1' - "$tools" "${MAKE:-make}" "$stage"
+check "and is not left behind" test ! -e "$config"
+to install
+check "the next install puts it there" grep -q '^ *samples_path: */var/log/s3slower/' "$config"
+
 # What sudo does on many systems: the PATH of root has no Go in it.
 bare=$(mktemp -d)
-trap 'rm -rf "$stage" "$bare"' EXIT
-for tool in sh make install sed chmod cat date dirname mkdir rm; do
+trap 'rm -rf "$stage" "$tools" "$bare"' EXIT
+for tool in sh make install sed chmod cat date dirname mkdir mv rm; do
     ln -s "$(command -v "$tool")" "$bare/$tool"
 done
 without_go() { PATH=$bare "$bare/make" --no-print-directory install DESTDIR="$stage" PREFIX=/usr/local > /dev/null 2>&1; }
