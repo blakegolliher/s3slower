@@ -190,7 +190,7 @@ packages: rpm deb
 # installed then. The paths are written into the unit and the configuration, so
 # they have to be plain ones.
 install:
-	@case '$(PREFIX)$(SYSCONFDIR)$(STATEDIR)$(LOGDIR)' in *[!A-Za-z0-9/._+@:,=-]*) \
+	@case '$(value PREFIX)$(value SYSCONFDIR)$(value STATEDIR)$(value LOGDIR)' in *[!A-Za-z0-9/._+@:,=-]*) \
 		echo "PREFIX, SYSCONFDIR, STATEDIR and LOGDIR can have letters, digits and / . _ + @ : , = - in them"; exit 1;; esac
 	@if command -v go > /dev/null; then $(MAKE) --no-print-directory build; \
 	elif [ -x $(BUILD_DIR)/$(BINARY_NAME) ]; then echo "no go in the PATH: installing $(BUILD_DIR)/$(BINARY_NAME) as it is"; \
@@ -201,7 +201,7 @@ install:
 	sed -e 's|/usr/bin/$(BINARY_NAME)|$(PREFIX)/bin/$(BINARY_NAME)|' -e 's|/etc/s3slower/|$(SYSCONFDIR)/s3slower/|' \
 		-e 's|/var/lib/s3slower|$(STATEDIR)|' systemd/s3slower.service > "$(DESTDIR)$(UNITDIR)/s3slower.service"
 	chmod 644 "$(DESTDIR)$(UNITDIR)/s3slower.service"
-	@if [ -e "$(DESTDIR)$(SYSCONFDIR)/s3slower/s3slower.yaml" ]; then \
+	@if [ -e "$(DESTDIR)$(SYSCONFDIR)/s3slower/s3slower.yaml" ] || [ -L "$(DESTDIR)$(SYSCONFDIR)/s3slower/s3slower.yaml" ]; then \
 		echo "kept $(DESTDIR)$(SYSCONFDIR)/s3slower/s3slower.yaml; the default is s3slower.yaml here"; \
 	else \
 		install -d "$(DESTDIR)$(SYSCONFDIR)/s3slower" && \
