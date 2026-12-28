@@ -157,8 +157,12 @@ func trace(ctx context.Context, cfg runner.Config) error {
 // endWait is how long s3slower has to end in order once it is told to. The
 // kernel takes about 40 ms to remove a probe, so with many Go programs being
 // traced (18 s for 40 of them) nothing is wrong when it takes long. It is less
-// than the 90 s systemd waits.
+// than systemd waits (TimeoutStopSec in the unit).
 const endWait = time.Minute
+
+// sameSignal is for how long after a signal another is taken for the same one.
+// timeout(1), for example, sends it to the process and to the group it is in.
+const sameSignal = 500 * time.Millisecond
 
 // untilInterrupted runs f with a context that SIGINT and SIGTERM end. After
 // one of them the process has at most wait left, and a second ends it at once.
@@ -169,14 +173,37 @@ const endWait = time.Minute
 // message, here or on the way out. The kernel takes the probes away with the
 // process, and what the request log was given is in its file.
 func untilInterrupted(ctx context.Context, wait time.Duration, f func(context.Context) error) error {
-	ctx, restore := signal.NotifyContext(ctx, syscall.SIGINT, syscall.SIGTERM)
-	defer restore()
-	disarm := context.AfterFunc(ctx, func() {
-		restore()
-		time.Sleep(wait)
-		os.Exit(1)
-	})
-	err := f(ctx)
-	disarm() // of no effect after a signal
-	return err
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	ended := make(chan struct{})
+	defer close(ended)
+
+	// They are not left to what the system does with them: SIGINT is ignored
+	// in what a script has started in the background.
+	signals := make(chan os.Signal, 1)
+	signal.Notify(signals, syscall.SIGINT, syscall.SIGTERM)
+	go func() {
+		select {
+		case <-ended:
+			signal.Stop(signals)
+			return
+		case <-signals:
+		}
+		told := time.Now()
+		cancel()
+		timeUp := time.After(wait)
+		for {
+			select {
+			case <-signals:
+				if time.Since(told) > sameSignal {
+					os.Exit(1)
+				}
+			case <-timeUp:
+				go fmt.Fprintf(os.Stderr, "s3slower could not end in order in %v\n", wait)
+				time.Sleep(100 * time.Millisecond) // standard error may be stuck, too
+				os.Exit(1)
+			}
+		}
+	}()
+	return f(ctx)
 }

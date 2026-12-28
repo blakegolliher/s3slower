@@ -74,10 +74,10 @@ test-install: build
 	packaging/test_install.sh
 
 # Ask this machine's kernel whether it takes the BPF programs, and watch real
-# clients with them. Requires root, and Python for some of the clients: the
-# output lists what ran and what was skipped.
+# clients with them, and s3slower end. Requires root, and Python for some of the
+# clients: the output lists what ran and what was skipped.
 test-privileged:
-	go test -count=1 -exec sudo -run 'TestKernelAcceptsPrograms|TestLive$$' -v ./internal/ebpf
+	go test -count=1 -exec sudo -run 'TestKernelAcceptsPrograms|TestLive' -v ./internal/ebpf ./cmd/s3slower
 
 # Run E2E validation tests (requires root, S3 endpoint, AWS credentials)
 test-validate: build

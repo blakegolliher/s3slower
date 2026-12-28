@@ -2,9 +2,12 @@ package cmd
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"os"
 	"os/exec"
+	"regexp"
+	"strconv"
 	"syscall"
 	"testing"
 	"time"
@@ -31,6 +34,7 @@ func TestInterruptedChild(t *testing.T) {
 		switch does {
 		case "end in order":
 			<-ctx.Done()
+			time.Sleep(300 * time.Millisecond) // the probes are being removed
 		case "print to a stuck terminal":
 			for {
 				if _, err := os.Stdout.Write(make([]byte, 4096)); err != nil {
@@ -50,21 +54,31 @@ func TestInterruptedChild(t *testing.T) {
 func TestEndsWhenInterrupted(t *testing.T) {
 	const long = time.Minute
 	for name, tc := range map[string]struct {
-		does   string
-		wait   time.Duration
-		signal syscall.Signal
-		again  bool // the signal is sent until the child has ended
-		want   string
+		does    string
+		wait    time.Duration
+		signal  syscall.Signal
+		times   int           // that it is sent
+		every   time.Duration // between them
+		ignored bool          // SIGINT is, at the start
+		want    string
 	}{
-		"SIGTERM":       {"end in order", long, syscall.SIGTERM, false, "exit status 0"},
-		"Ctrl-C":        {"end in order", long, syscall.SIGINT, false, "exit status 0"},
-		"stuck":         {"print to a stuck terminal", 500 * time.Millisecond, syscall.SIGTERM, false, "exit status 1"},
-		"stuck, twice":  {"print to a stuck terminal", long, syscall.SIGINT, true, "signal: interrupt"},
-		"not a request": {"end by itself", 300 * time.Millisecond, 0, false, "exit status 0"},
+		"SIGTERM": {"end in order", long, syscall.SIGTERM, 1, 0, false, "exit status 0"},
+		"Ctrl-C":  {"end in order", long, syscall.SIGINT, 1, 0, false, "exit status 0"},
+		// As timeout(1) does: to the process, and to its group.
+		"one that comes twice":   {"end in order", long, syscall.SIGTERM, 2, 20 * time.Millisecond, false, "exit status 0"},
+		"stuck":                  {"print to a stuck terminal", 500 * time.Millisecond, syscall.SIGTERM, 1, 0, false, "exit status 1"},
+		"stuck, Ctrl-C twice":    {"print to a stuck terminal", long, syscall.SIGINT, 2, time.Second, false, "exit status 1"},
+		"stuck, in a background": {"print to a stuck terminal", long, syscall.SIGINT, 2, time.Second, true, "exit status 1"},
+		"not told to":            {"end by itself", 300 * time.Millisecond, 0, 0, 0, false, "exit status 0"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			child := exec.Command(os.Args[0], "-test.run=^TestInterruptedChild$")
+			if tc.ignored { // as a shell does for what a script starts with &
+				child = exec.Command("sh", "-c", `trap "" INT; exec "$0" "$@"`, child.Path, child.Args[1])
+			}
 			child.Env = append(os.Environ(), childDoes+"="+tc.does, childWait+"="+tc.wait.String())
+			var said bytes.Buffer
+			child.Stderr = &said
 			out, err := child.StdoutPipe()
 			require.NoError(t, err)
 			require.NoError(t, child.Start())
@@ -74,33 +88,39 @@ func TestEndsWhenInterrupted(t *testing.T) {
 			require.Equal(t, "ready\n", line)
 			time.Sleep(100 * time.Millisecond) // for the pipe to be full
 
-			ended := make(chan *os.ProcessState, 1)
-			go func() {
-				state, _ := child.Process.Wait()
-				ended <- state
-			}()
-			tell := func() {
-				if tc.signal != 0 {
-					_ = child.Process.Signal(tc.signal)
-				}
-			}
+			ended := make(chan string, 1)
 			told := time.Now()
-			tell()
-			for time.Since(told) < 10*time.Second {
-				select {
-				case state := <-ended:
-					assert.Equal(t, tc.want, state.String())
-					if tc.want == "exit status 1" {
-						assert.GreaterOrEqual(t, time.Since(told), tc.wait, "it has that long to end in order")
-					}
-					return
-				case <-time.After(50 * time.Millisecond):
-					if tc.again {
-						tell()
-					}
+			go func() {
+				_ = child.Wait()
+				ended <- child.ProcessState.String()
+			}()
+			for i := range tc.times {
+				if i > 0 {
+					time.Sleep(tc.every)
 				}
+				_ = child.Process.Signal(tc.signal)
 			}
-			t.Fatal("it has not ended")
+			select {
+			case state := <-ended:
+				assert.Equal(t, tc.want, state)
+			case <-time.After(10 * time.Second):
+				t.Fatal("it has not ended")
+			}
+			if name == "stuck" {
+				assert.GreaterOrEqual(t, time.Since(told), tc.wait, "it has that long to end in order")
+				assert.Contains(t, said.String(), "could not end in order")
+			}
 		})
 	}
+}
+
+// Were systemd to wait for less, it would kill what is ending in order.
+func TestSystemdWaitsLonger(t *testing.T) {
+	unit, err := os.ReadFile("../../systemd/s3slower.service")
+	require.NoError(t, err)
+	stop := regexp.MustCompile(`(?m)^TimeoutStopSec=(\d+)$`).FindSubmatch(unit)
+	require.NotNil(t, stop)
+	seconds, err := strconv.Atoi(string(stop[1]))
+	require.NoError(t, err)
+	assert.Less(t, endWait, time.Duration(seconds)*time.Second)
 }
