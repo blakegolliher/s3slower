@@ -414,7 +414,7 @@ func (p *Pipeline) handleEvent(raw *RawEvent) {
 	// Send to processor (non-blocking). If the buffer is full we drop and
 	// account for it so the drop is observable, not silent.
 	if !p.processor.SendEvent(s3event) && onDrop != nil {
-		onDrop("channel_full", 1)
+		onDrop(event.DropChannelFull, 1)
 	}
 }
 

@@ -9,7 +9,6 @@ import (
 	"github.com/s3slower/s3slower/internal/ebpf"
 	"github.com/s3slower/s3slower/internal/event"
 	httputil "github.com/s3slower/s3slower/internal/http"
-	"github.com/s3slower/s3slower/internal/metrics"
 )
 
 // handleEvent reports a request, unless a filter leaves it out. It returns an
@@ -139,7 +138,7 @@ func (r *Runner) recordDrop(reason string, count uint64) {
 	if r.metrics != nil {
 		r.metrics.RecordDrop(reason, count)
 	}
-	if reason != metrics.DropReasonPerfLost || count == 0 {
+	if reason != event.DropPerfLost || count == 0 {
 		return
 	}
 	r.lostWarning.Do(func() {

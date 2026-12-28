@@ -14,6 +14,10 @@ import (
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 )
 
+// maxScrapes is how many scrapes are answered at a time. Each has all of the
+// metrics in memory.
+const maxScrapes = 10
+
 // Exporter serves the metrics over HTTP, on one address or several. It is used
 // once: Listen, then Serve, then Stop, which is final. Stop may come at any
 // time, also before the goroutine that is to call Serve has got to it.
@@ -116,7 +120,7 @@ func (e *Exporter) Addrs() []string {
 // otherwise.
 func (e *Exporter) Serve() error {
 	mux := http.NewServeMux()
-	mux.Handle("/metrics", promhttp.HandlerFor(e.registry, promhttp.HandlerOpts{}))
+	mux.Handle("/metrics", promhttp.HandlerFor(e.registry, promhttp.HandlerOpts{MaxRequestsInFlight: maxScrapes}))
 	mux.HandleFunc("/health", func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = io.WriteString(w, "OK") // who asked may be gone
 	})

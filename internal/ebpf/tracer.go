@@ -466,14 +466,14 @@ func (t *BPFTracer) readEvents(read func(*perf.Record) error) {
 		}
 
 		if record.LostSamples > 0 {
-			drop("perf_lost", record.LostSamples)
+			drop(event.DropPerfLost, record.LostSamples)
 			continue
 		}
 
-		event, err := parseRawEvent(record.RawSample)
+		raw, err := parseRawEvent(record.RawSample)
 		if err != nil {
 			malformed.printf("warning: a request could not be read from the kernel: %v\n", err)
-			drop("malformed", 1)
+			drop(event.DropMalformed, 1)
 			continue
 		}
 
@@ -484,7 +484,7 @@ func (t *BPFTracer) readEvents(read func(*perf.Record) error) {
 		t.mu.Unlock()
 
 		if callback != nil {
-			callback(event)
+			callback(raw)
 		}
 	}
 }

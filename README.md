@@ -139,6 +139,8 @@ metrics:
 
 Enable them only if your Prometheus can handle the cardinality of your bucket count. Dashboards that previously used a `hostname` label should switch to `instance`.
 
+Since a client is a process name, and anybody can choose one, there are at most 10,000 different sets of labels. Clients that are new after that, and buckets and endpoints where those labels are on, are counted as `other`, and s3slower prints a warning. The operation, and the labels of your targets, are kept.
+
 **Operations.** `s3_operation` is one of:
 
 | Data | Multipart | Metadata | Bucket |

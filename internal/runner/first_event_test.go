@@ -56,6 +56,9 @@ func TestFirstRequestOfASeries(t *testing.T) {
 				require.NoError(t, err)
 				values, status := map[string]float64{}, ""
 				for _, f := range families {
+					if f.GetName() == "s3slower_events_dropped_total" {
+						continue // one for each reason, from the start
+					}
 					require.Len(t, f.Metric, 1, f.GetName())
 					one := f.Metric[0]
 					if h := one.GetHistogram(); h != nil {
@@ -71,6 +74,7 @@ func TestFirstRequestOfASeries(t *testing.T) {
 				}
 				want := map[string]float64{
 					"s3slower_requests_total":       1,
+					"s3slower_request_errors_total": 0,
 					"s3slower_request_duration_ms":  1,
 					"s3slower_request_bytes_total":  tc.sent,
 					"s3slower_response_bytes_total": tc.received,
