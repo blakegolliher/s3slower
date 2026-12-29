@@ -612,3 +612,20 @@ func TestConfigWatcher_TargetsWithoutAList(t *testing.T) {
 		})
 	}
 }
+
+// A setting that is refused leaves those in force that were, all of them.
+func TestConfigWatcher_FractionIsRefused(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), "s3slower.yaml")
+	writeFile(t, path, "pid: 42\nmin_latency_ms: 100\n")
+	cw, configs, _ := startWatcher(t, path, "")
+	writeFile(t, path, "pid: 0.5\nmin_latency_ms: 7\n")
+	none(t, configs)
+	if got := cw.AppConfig(); got.PID != 42 || got.MinLatencyMs != 100 {
+		t.Errorf("pid %d, min_latency_ms %d", got.PID, got.MinLatencyMs)
+	}
+	writeFile(t, path, "pid: 42\nmin_latency_ms: 7\n")
+	if got := next(t, configs).MinLatencyMs; got != 7 {
+		t.Errorf("min_latency_ms is %d after the next save", got)
+	}
+}

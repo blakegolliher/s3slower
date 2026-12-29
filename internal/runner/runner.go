@@ -305,10 +305,6 @@ func New(cfg Config) (_ *Runner, err error) {
 	if len(cfg.WatchProcesses) > 0 {
 		r.watch = make(map[string]bool)
 		for _, proc := range cfg.WatchProcesses {
-			proc = strings.TrimSpace(proc)
-			if proc == "" {
-				continue
-			}
 			r.watch[truncateComm(proc)] = true
 			r.watchTargets = append(r.watchTargets, config.TargetConfig{
 				ID:         "watch-" + proc,

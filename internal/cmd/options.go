@@ -151,6 +151,18 @@ func splitSamplesPath(path string) (dir, prefix string) {
 	return filepath.Dir(path), prefix
 }
 
+// watchedNames returns the names in what --watch was given, without the spaces
+// around them and without empty ones.
+func watchedNames(given []string) []string {
+	var names []string
+	for _, name := range given {
+		if name = strings.TrimSpace(name); name != "" {
+			names = append(names, name)
+		}
+	}
+	return names
+}
+
 // applyFlags applies the flags that were given and checks their values.
 func (o *options) applyFlags(cfg *runner.Config) error {
 	if o.given("output") {
@@ -184,7 +196,14 @@ func (o *options) applyFlags(cfg *runner.Config) error {
 		cfg.MinLatencyMs = o.minLatency
 	}
 	if o.given("watch") {
-		cfg.WatchProcesses = o.watchProcs
+		names := watchedNames(o.watchProcs)
+		if len(names) == 0 {
+			// As with a variable that is not set. It must not end up as
+			// every process.
+			return fmt.Errorf("invalid --watch %q: it has no name in it (leave it out to report every process)",
+				strings.Join(o.watchProcs, ","))
+		}
+		cfg.WatchProcesses = names
 	}
 	if o.given("perf-buffer-kb") {
 		cfg.PerfBufferKB = o.perfBufferKB

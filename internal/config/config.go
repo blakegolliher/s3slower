@@ -321,6 +321,9 @@ func parseAppConfig(data []byte) (*AppConfig, error) {
 	if err := yaml.Unmarshal(data, config); err != nil {
 		return nil, fmt.Errorf("failed to parse YAML: %w", err)
 	}
+	if err := refuseFractions(data); err != nil {
+		return nil, err
+	}
 	// A section whose settings are all commented out is a null to YAML and
 	// changes nothing in config, but it is there.
 	var sections struct{ Prometheus yaml.Node }
@@ -333,6 +336,58 @@ func parseAppConfig(data []byte) (*AppConfig, error) {
 		return nil, err
 	}
 	return config, nil
+}
+
+// refuseFractions returns an error that names each whole number that is given as
+// something else. YAML cuts off what is after the point, and with "pid: 0.5"
+// every process would be traced.
+func refuseFractions(data []byte) error {
+	// These have their line, and a node stands for whatever is there.
+	var file struct {
+		MinLatencyMs yaml.Node `yaml:"min_latency_ms"`
+		PID          yaml.Node `yaml:"pid"`
+		PerfBufferKB yaml.Node `yaml:"perf_buffer_kb"`
+		Prometheus   struct {
+			Port yaml.Node `yaml:"prom_exporter_port"`
+		} `yaml:"prometheus"`
+		File struct {
+			MaxBackups yaml.Node `yaml:"max_backups"`
+			MaxSizeMB  yaml.Node `yaml:"max_size_mb"`
+		} `yaml:"file"`
+		Screen struct {
+			MaxURLLength yaml.Node `yaml:"max_url_length"`
+		} `yaml:"screen"`
+	}
+	if err := yaml.Unmarshal(data, &file); err != nil {
+		return fmt.Errorf("failed to parse YAML: %w", err)
+	}
+	var problems []error
+	for _, setting := range []struct {
+		name  string
+		value yaml.Node
+	}{
+		{"min_latency_ms", file.MinLatencyMs},
+		{"pid", file.PID},
+		{"perf_buffer_kb", file.PerfBufferKB},
+		{"prometheus.prom_exporter_port", file.Prometheus.Port},
+		{"file.max_backups", file.File.MaxBackups},
+		{"file.max_size_mb", file.File.MaxSizeMB},
+		{"screen.max_url_length", file.Screen.MaxURLLength},
+	} {
+		value := &setting.value
+		if value.Kind == yaml.AliasNode {
+			value = value.Alias
+		}
+		if value.ShortTag() != "!!float" {
+			continue
+		}
+		var number float64
+		if err := value.Decode(&number); err != nil || number != math.Trunc(number) || math.IsInf(number, 0) {
+			problems = append(problems, fmt.Errorf("line %d: %s: %s is not a whole number",
+				setting.value.Line, setting.name, value.Value))
+		}
+	}
+	return errors.Join(problems...)
 }
 
 // unknownSettings returns what AppConfig.Unknown is for a file that parses.
