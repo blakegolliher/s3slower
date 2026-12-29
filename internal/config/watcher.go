@@ -3,22 +3,20 @@ package config
 import (
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"sync"
+	"syscall"
 	"time"
 )
 
-// The files are looked at every lookInterval, and read again when one has
-// changed. Being told of changes by the kernel would be quicker by a quarter
-// of a second, but it is told of names in directories. The file at a path can
-// change without any there being touched: through a symbolic link, as every
-// mounted Kubernetes ConfigMap is one, by its directory being replaced, or on
-// another host.
+// Poll the configured path so we see symlink swaps, replaced directories and
+// updates from another host.
 const lookInterval = 250 * time.Millisecond
 
 // Saving a file is not one event: it is emptied, then written, perhaps in
-// parts. So a file is read once it looks the same twice. One that never does
-// is read every maxSettle; it is no guarantee either way, so what does not
+// parts. So a file is used once it looks the same twice. One that never does
+// is used every maxSettle; it is no guarantee either way, so what does not
 // parse is not used.
 const maxSettle = 2 * time.Second
 
@@ -61,36 +59,27 @@ func NewConfigWatcher(configPath, targetsPath string) (*ConfigWatcher, error) {
 		doneCh:      make(chan struct{}),
 	}
 
-	// A file is looked at before it is read for its settings. A change made
-	// in between is then one that is still to be noticed.
+	// An empty file is no error. It may be just being saved, and is looked at
+	// again later. Most callers have read the config file before, and what they
+	// read is not to be undone.
 	var problems []error
 	if configPath != "" {
 		cw.configFile = watch(configPath)
-		cfg, err := loadAppConfigAtStart(configPath)
-		if err != nil {
-			problems = append(problems, fmt.Errorf("config file: %w", err))
+		cfg, err := appConfigIn(cw.configFile.loaded)
+		if err != nil && !errors.Is(err, errEmptyFile) {
+			problems = append(problems, fmt.Errorf("config file: %s: %w", configPath, err))
 		}
 		cw.appConfig = cfg
 	}
 	if targetsPath != "" {
 		cw.targetsFile = watch(targetsPath)
-		targets, err := LoadTargets(targetsPath)
-		if err != nil {
-			problems = append(problems, fmt.Errorf("targets file: %w", err))
+		targets, err := targetsIn(cw.targetsFile.loaded)
+		if err != nil && !errors.Is(err, errEmptyFile) && !errors.Is(err, errNoList) {
+			problems = append(problems, fmt.Errorf("targets file: %s: %w", targetsPath, err))
 		}
 		cw.targets = targets
 	}
 	return cw, errors.Join(problems...)
-}
-
-// loadAppConfigAtStart loads the app config, or returns nil if the file is
-// empty. It may be just being saved, and is looked at again later. Most callers
-// have read it before, and what they read is not to be undone.
-func loadAppConfigAtStart(path string) (*AppConfig, error) {
-	if _, err := readForReload(path); errors.Is(err, errEmptyFile) {
-		return nil, nil
-	}
-	return LoadAppConfig(path)
 }
 
 // Start begins watching for file changes. Calling it again has no effect.
@@ -157,10 +146,10 @@ func (cw *ConfigWatcher) run() {
 			return
 		case now := <-ticker.C:
 			if cw.configFile.changed(now) {
-				cw.reloadAppConfig()
+				cw.reloadAppConfig(cw.configFile.loaded)
 			}
 			if cw.targetsFile.changed(now) {
-				cw.reloadTargets()
+				cw.reloadTargets(cw.targetsFile.loaded)
 			}
 		}
 	}
@@ -170,7 +159,7 @@ func (cw *ConfigWatcher) run() {
 // never changes.
 type watchedFile struct {
 	path   string
-	loaded fileState // when it was last read for its settings
+	loaded fileState // when it was last used for its settings
 	last   fileState // when it was last looked at
 	since  time.Time // when it was first seen to have changed since loaded
 }
@@ -180,7 +169,8 @@ func watch(path string) watchedFile {
 	return watchedFile{path: path, loaded: now, last: now}
 }
 
-// changed looks at the file and reports whether it is time to load it again.
+// changed looks at the file and reports whether it is time to use it again,
+// which is then in loaded.
 func (f *watchedFile) changed(now time.Time) bool {
 	if f.path == "" {
 		return false
@@ -202,10 +192,13 @@ func (f *watchedFile) changed(now time.Time) bool {
 	return true
 }
 
-// fileState is what tells one version of a file from another. The time is not
-// enough, since two saves can fall within one tick of the clock that sets it.
-// But it shows that a file was saved again as it was, which the user may do
-// to have it applied again.
+// fileState is one version of a file, or why there was none. The settings are
+// taken from the content here: the file is not opened again for them, since it
+// could be another one by then, or something that is no file.
+//
+// The time alone does not tell two versions apart, since two saves can fall
+// within one tick of the clock that sets it. But it shows that a file was saved
+// again as it was, which the user may do to have it applied again.
 type fileState struct {
 	modTime int64
 	content string
@@ -213,30 +206,86 @@ type fileState struct {
 }
 
 func look(path string) fileState {
-	info, err := os.Stat(path)
+	state, err := readFile(path)
 	if err != nil {
+		// The path is known, and the message says it.
+		var pathErr *os.PathError
+		if errors.As(err, &pathErr) {
+			err = pathErr.Err
+		}
 		return fileState{err: err.Error()}
 	}
-	if !info.Mode().IsRegular() {
-		return fileState{err: "not a file"} // reading a pipe may block, or take what is meant for others
-	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return fileState{err: err.Error()}
-	}
-	return fileState{modTime: info.ModTime().UnixNano(), content: string(data)}
+	return state
 }
 
-// reloadAppConfig reloads the application configuration.
-func (cw *ConfigWatcher) reloadAppConfig() {
-	if cw.configPath == "" {
-		return
+var errNotAFile = errors.New("not a regular file")
+
+// readFile does not wait for anybody. Opening a pipe does, for a writer, and
+// what is read from it is meant for others.
+func readFile(path string) (fileState, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return fileState{}, err
 	}
-	data, err := readForReload(cw.configPath)
-	var cfg *AppConfig
-	if err == nil {
-		cfg, err = parseAppConfig(data)
+	if !info.Mode().IsRegular() {
+		return fileState{}, errNotAFile
 	}
+	// Something else may have taken its place since.
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return fileState{}, err
+	}
+	defer f.Close()
+	if info, err = f.Stat(); err != nil {
+		return fileState{}, err
+	}
+	if !info.Mode().IsRegular() {
+		return fileState{}, errNotAFile
+	}
+	data, err := io.ReadAll(f)
+	if err != nil {
+		return fileState{}, err
+	}
+	return fileState{modTime: info.ModTime().UnixNano(), content: string(data)}, nil
+}
+
+// yaml returns the content of the file. An empty one is an error: it is what a
+// file looks like while it is being saved, and taking it for one that sets
+// nothing would reset every setting for a moment.
+func (s fileState) yaml() ([]byte, error) {
+	if s.err != "" {
+		return nil, errors.New(s.err)
+	}
+	data := []byte(s.content)
+	empty, err := isEmpty(data)
+	if err != nil {
+		return nil, err
+	}
+	if empty {
+		return nil, errEmptyFile
+	}
+	return data, nil
+}
+
+func appConfigIn(s fileState) (*AppConfig, error) {
+	data, err := s.yaml()
+	if err != nil {
+		return nil, err
+	}
+	return parseAppConfig(data)
+}
+
+func targetsIn(s fileState) ([]TargetConfig, error) {
+	data, err := s.yaml()
+	if err != nil {
+		return nil, err
+	}
+	return parseTargets(data)
+}
+
+// reloadAppConfig uses a new version of the config file.
+func (cw *ConfigWatcher) reloadAppConfig(file fileState) {
+	cfg, err := appConfigIn(file)
 	if err != nil {
 		reloadFailed(cw.configPath, "{}", err)
 		return
@@ -253,16 +302,9 @@ func (cw *ConfigWatcher) reloadAppConfig() {
 	}
 }
 
-// reloadTargets reloads the targets configuration.
-func (cw *ConfigWatcher) reloadTargets() {
-	if cw.targetsPath == "" {
-		return
-	}
-	data, err := readForReload(cw.targetsPath)
-	var targets []TargetConfig
-	if err == nil {
-		targets, err = parseTargets(data)
-	}
+// reloadTargets uses a new version of the targets file.
+func (cw *ConfigWatcher) reloadTargets(file fileState) {
+	targets, err := targetsIn(file)
 	if err != nil {
 		reloadFailed(cw.targetsPath, "targets: []", err)
 		return
@@ -282,7 +324,7 @@ func (cw *ConfigWatcher) reloadTargets() {
 // reloadFailed reports a file that is not used. reset is what to write in it
 // to say deliberately what an empty file does not.
 func reloadFailed(path, reset string, err error) {
-	if errors.Is(err, errEmptyFile) {
+	if errors.Is(err, errEmptyFile) || errors.Is(err, errNoList) {
 		err = fmt.Errorf("%w; to clear it, write %q", err, reset)
 	}
 	fmt.Fprintf(os.Stderr, "Failed to reload %s, keeping the settings from before: %v\n", path, err)

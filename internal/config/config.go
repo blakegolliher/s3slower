@@ -5,12 +5,14 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"math"
 	"net/netip"
 	"os"
 	"sort"
 	"strings"
+	"syscall"
 
 	"gopkg.in/yaml.v3"
 )
@@ -63,19 +65,30 @@ type targetsFileYAML struct {
 // nothing but blank lines, comments and document markers.
 var errEmptyFile = errors.New("the file is empty")
 
-// LoadTargets loads target configurations from a YAML file. An error names the
-// file.
+// errNoList is returned for "targets:" without anything after it. That is what
+// the file looks like while the list is written, and does not say that there
+// are to be none, as "targets: []" does.
+var errNoList = errors.New("'targets' has no list")
+
+// LoadTargets loads target configurations from a YAML file, none if it has no
+// list of them. It can be a pipe, and is empty then if nobody writes to it:
+// that is not waited for. An error names the file.
 func LoadTargets(path string) ([]TargetConfig, error) {
 	if path == "" {
 		return nil, fmt.Errorf("empty config path")
 	}
 
-	data, err := os.ReadFile(path)
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	data, err := io.ReadAll(f)
 	if err != nil {
 		return nil, err
 	}
 	targets, err := parseTargets(data)
-	if err != nil {
+	if err != nil && !errors.Is(err, errNoList) {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
 	return targets, nil
@@ -105,6 +118,7 @@ func parseTargets(data []byte) ([]TargetConfig, error) {
 			if _, hasTargets := m["targets"]; !hasTargets {
 				return nil, fmt.Errorf("invalid config: missing 'targets' key")
 			}
+			return nil, errNoList
 		}
 	}
 
@@ -371,22 +385,13 @@ func (c *AppConfig) validate() error {
 	return nil
 }
 
-// readForReload reads a file that has changed. An empty one is an error: it
-// is what a file looks like while it is being saved, and taking it for one
-// that sets nothing would reset every setting for a moment.
-func readForReload(path string) ([]byte, error) {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return nil, err
-	}
+// isEmpty reports whether there is no YAML content in a file: see errEmptyFile.
+func isEmpty(data []byte) (bool, error) {
 	var document yaml.Node
 	if err := yaml.Unmarshal(data, &document); err != nil {
-		return nil, fmt.Errorf("failed to parse YAML: %w", err)
+		return false, fmt.Errorf("failed to parse YAML: %w", err)
 	}
-	if document.IsZero() || len(document.Content) == 1 && document.Content[0].Tag == "!!null" {
-		return nil, errEmptyFile
-	}
-	return data, nil
+	return document.IsZero() || len(document.Content) == 1 && document.Content[0].Tag == "!!null", nil
 }
 
 // DefaultConfig returns the default application configuration.

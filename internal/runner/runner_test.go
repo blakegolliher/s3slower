@@ -7,6 +7,8 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
+	"syscall"
 	"testing"
 	"time"
 
@@ -507,4 +509,53 @@ func TestRunFailsWhenTheMetricsPortIsTaken(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "cannot listen on "+taken.Addr().String())
 	assert.Contains(t, err.Error(), "prom_exporter_port")
+}
+
+// Targets that come through a pipe, as with --targets <(...), are read once.
+// Nobody is waited for if it has no other end.
+func TestTargetsFromAPipe(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("Go can wait for a pipe that is opened like this on Linux only")
+	}
+	path := filepath.Join(t.TempDir(), "targets")
+	require.NoError(t, syscall.Mkfifo(path, 0o600))
+	start := func() (*Runner, string) {
+		cfg := DefaultConfig()
+		cfg.EnableLogging = false
+		cfg.TargetsPath = path
+		var r *Runner
+		stderr := captureStderr(t, func() {
+			done := make(chan error, 1)
+			go func() {
+				var err error
+				r, err = New(cfg)
+				done <- err
+			}()
+			select {
+			case err := <-done:
+				require.NoError(t, err)
+			case <-time.After(5 * time.Second):
+				t.Fatal("still waiting")
+			}
+		})
+		t.Cleanup(func() { r.Close() })
+		return r, stderr
+	}
+
+	r, stderr := start()
+	assert.Empty(t, r.Targets())
+	assert.Equal(t, "warning: no targets came from "+path+"\n", stderr)
+
+	pipe, err := os.OpenFile(path, os.O_RDWR, 0) // both ends, so that it is not waited for
+	require.NoError(t, err)
+	go func() {
+		time.Sleep(20 * time.Millisecond) // the reader is there first
+		pipe.WriteString(targetsYAML("aws", "ops"))
+		pipe.Close()
+	}()
+	r, stderr = start()
+	require.Len(t, r.Targets(), 1)
+	assert.Equal(t, "own", r.Targets()[0].ID)
+	assert.Empty(t, stderr)
+	assert.Nil(t, r.configWatcher)
 }

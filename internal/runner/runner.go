@@ -273,12 +273,21 @@ func New(cfg Config) (_ *Runner, err error) {
 
 	// Set up config watcher for hot-reload. What the caller has read from a
 	// pipe, as with --config <(...), cannot be read again.
-	configPath := cfg.ConfigPath
-	if info, err := os.Stat(configPath); err == nil && !info.Mode().IsRegular() && cfg.FileSettings != nil {
+	configPath, targetsPath := cfg.ConfigPath, cfg.TargetsPath
+	if cfg.FileSettings != nil && isPipe(configPath) {
 		configPath = ""
 	}
-	if configPath != "" || cfg.TargetsPath != "" {
-		cw, err := config.NewConfigWatcher(configPath, cfg.TargetsPath)
+	if isPipe(targetsPath) {
+		targets, err := config.LoadTargets(targetsPath)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "warning: not used: targets file: %v\n", err)
+		} else if len(targets) == 0 {
+			fmt.Fprintf(os.Stderr, "warning: no targets came from %s\n", targetsPath)
+		}
+		r.targets, targetsPath = targets, ""
+	}
+	if configPath != "" || targetsPath != "" {
+		cw, err := config.NewConfigWatcher(configPath, targetsPath)
 		if err != nil {
 			// Not fatal: it is used once it has been corrected.
 			fmt.Fprintf(os.Stderr, "warning: not used until it has been corrected: %v\n", err)
@@ -287,7 +296,9 @@ func New(cfg Config) (_ *Runner, err error) {
 		cw.OnAppConfigChange(r.handleAppConfigChange)
 		cw.OnTargetsChange(r.handleTargetsChange)
 		r.lastAppCfg = cmp.Or(cfg.FileSettings, cw.AppConfig())
-		r.targets = cw.Targets()
+		if targetsPath != "" {
+			r.targets = cw.Targets()
+		}
 	}
 
 	// Convert --watch process names into target configs and the event filter
@@ -472,9 +483,8 @@ func (r *Runner) Run(ctx context.Context) error {
 	r.mu.Unlock()
 	r.debugf("Pipeline started, reading events from perf buffer")
 
-	// Start the config watcher only now, so a reload always finds the
-	// running pipeline. Edits made since the file was first read are not
-	// lost: the file has been watched since New and they are still queued.
+	// Start polling after the pipeline is ready. The first poll compares the
+	// files with the startup snapshots.
 	if r.configWatcher != nil {
 		if latest := r.configWatcher.AppConfig(); latest != nil && !reflect.DeepEqual(latest, r.lastAppCfg) {
 			r.handleAppConfigChange(latest)
@@ -593,6 +603,13 @@ func filterReservedLabels(keys []string) []string {
 		out = append(out, k)
 	}
 	return out
+}
+
+// isPipe reports whether a pipe is at path, or another thing that can be read
+// but has no content of its own.
+func isPipe(path string) bool {
+	info, err := os.Stat(path)
+	return err == nil && !info.Mode().IsRegular() && !info.IsDir()
 }
 
 // truncateComm limits a process name to the 15 characters the kernel

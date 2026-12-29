@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -213,8 +214,8 @@ func TestConfigWatcher_UnusableFileIsIgnored(t *testing.T) {
 	for _, content := range []string{"", "\n \n", "# only a comment\n", "---\n", "{{{invalid yaml"} {
 		writeFile(t, config, content)
 		writeFile(t, targets, content)
-		cw.reloadAppConfig()
-		cw.reloadTargets()
+		cw.reloadAppConfig(look(config))
+		cw.reloadTargets(look(targets))
 		if got := cw.AppConfig().MinLatencyMs; got != 100 {
 			t.Errorf("%q changed min_latency_ms to %d", content, got)
 		}
@@ -477,5 +478,137 @@ func TestNewConfigWatcher_EmptyFile(t *testing.T) {
 	defer cw.Stop()
 	if got := cw.AppConfig(); got != nil {
 		t.Errorf("got %+v", got)
+	}
+}
+
+// What takes the place of a watched file need not be a file. Opening a pipe
+// waits for somebody to write to it, and Stop then waited with it.
+func TestConfigWatcher_PipeInPlaceOfTheFile(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	config, targets := filepath.Join(dir, "s3slower.yaml"), filepath.Join(dir, "targets.yaml")
+	writeFile(t, config, "min_latency_ms: 5\n")
+	writeFile(t, targets, oneTarget)
+	cw, configs, lists := startWatcher(t, config, targets)
+
+	for _, path := range []string{config, targets} {
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+		if err := syscall.Mkfifo(path, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		// Opening the end to write to fails while nobody reads.
+		for end := time.Now().Add(4 * lookInterval); time.Now().Before(end); time.Sleep(time.Millisecond) {
+			if w, err := os.OpenFile(path, os.O_WRONLY|syscall.O_NONBLOCK, 0); err == nil {
+				w.Close()
+				t.Fatalf("the watcher has opened the pipe at %s", path)
+			}
+		}
+	}
+	if got := cw.AppConfig().MinLatencyMs; got != 5 {
+		t.Errorf("min_latency_ms is %d", got)
+	}
+	if got := len(cw.Targets()); got != 1 {
+		t.Errorf("%d targets", got)
+	}
+
+	// Files again.
+	for _, path := range []string{config, targets} {
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeFile(t, config, "min_latency_ms: 6\n")
+	writeFile(t, targets, "targets: []\n")
+	if got := next(t, configs).MinLatencyMs; got != 6 {
+		t.Errorf("min_latency_ms is %d", got)
+	}
+	if got := next(t, lists); len(got) != 0 {
+		t.Errorf("%d targets", len(got))
+	}
+}
+
+// A start does not wait for a pipe either.
+func TestNewConfigWatcher_Pipe(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "s3slower.yaml")
+	if err := syscall.Mkfifo(path, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	failed := make(chan error, 1)
+	go func() {
+		_, err := NewConfigWatcher(path, path)
+		failed <- err
+	}()
+	select {
+	case err := <-failed:
+		if err == nil || strings.Count(err.Error(), path) != 2 {
+			t.Errorf("got %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("still waiting")
+	}
+}
+
+// What was looked at is what is used. The file may be another one a moment
+// later, and that is then the next change.
+func TestConfigWatcher_UsesWhatItLookedAt(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "both.yaml")
+	writeFile(t, path, "min_latency_ms: 1\n"+oneTarget)
+	cw, err := NewConfigWatcher(path, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cw.Stop()
+	writeFile(t, path, "min_latency_ms: 2\ntargets: []\n")
+	seen := look(path)
+	writeFile(t, path, "min_latency_ms: 3\n"+oneTarget)
+	cw.reloadAppConfig(seen)
+	cw.reloadTargets(seen)
+	if got := cw.AppConfig().MinLatencyMs; got != 2 {
+		t.Errorf("min_latency_ms is %d, not that of the version that was seen", got)
+	}
+	if got := len(cw.Targets()); got != 0 {
+		t.Errorf("%d targets, not those of the version that was seen", got)
+	}
+}
+
+const oneTarget = "targets:\n  - id: mc\n    match: {type: comm, value: mc}\n"
+
+// "targets:" with nothing after it is what a list looks like while it is
+// written. Only one that says it is empty clears the list.
+func TestConfigWatcher_TargetsWithoutAList(t *testing.T) {
+	t.Parallel()
+	for name, content := range map[string]string{
+		"nothing": "targets:\n", "null": "targets: null\n", "tilde": "targets: ~\n",
+		"comments": "targets:\n  # - id: mc\n", "no_file_to_speak_of": "\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			path := filepath.Join(t.TempDir(), "targets.yaml")
+			writeFile(t, path, oneTarget)
+			cw, _, targets := startWatcher(t, "", path)
+			writeFile(t, path, content)
+			none(t, targets)
+			if got := len(cw.Targets()); got != 1 {
+				t.Errorf("%d targets", got)
+			}
+			writeFile(t, path, oneTarget+"  - id: aws\n    match: {type: comm, value: aws}\n")
+			if got := len(next(t, targets)); got != 2 {
+				t.Errorf("%d targets after the next save", got)
+			}
+			writeFile(t, path, "targets: []\n")
+			if got := len(next(t, targets)); got != 0 {
+				t.Errorf("%d targets after they were cleared", got)
+			}
+
+			// At a start there is nothing to keep, and nothing wrong.
+			writeFile(t, path, content)
+			cw, err := NewConfigWatcher("", path)
+			if err != nil || len(cw.Targets()) != 0 {
+				t.Errorf("at a start: %v, %d targets", err, len(cw.Targets()))
+			}
+			cw.Stop()
+		})
 	}
 }
