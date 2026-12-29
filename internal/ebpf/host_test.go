@@ -975,13 +975,26 @@ func TestWriteThatTakesLess(t *testing.T) {
 			finish("body")
 		}
 
-		// None of the request was taken: it is sent when it is.
-		c.at(100)
-		c.writeTaking(-1, data)
-		c.at(1000)
-		c.write(data)
-		c.at(5000)
-		assert.Equal(t, put, summaries(c.read(final)))
+		// None of the request was taken: it is sent when it is. But a TLS library
+		// has to be given the same again, as it may have sent part of a record.
+		begun := 1000
+		if c.renew != "connect" {
+			begun = 100
+		}
+		for _, data := range []string{data, getHead} {
+			c.at(100)
+			c.writeTaking(-1, data)
+			c.at(500)
+			c.writeTaking(-1, data)
+			c.at(1000)
+			c.write(data)
+			c.at(5000)
+			events := c.read(final)
+			require.Len(t, events, 1)
+			assert.Equal(t, uint64(5000-begun), events[0].LatencyUs)
+			assert.Zero(t, c.raw[len(c.raw)-1].AfterUnanswered)
+			followedByAGet(t, c)
+		}
 
 		// The client gives it up.
 		c.writeTaking(-1, data)

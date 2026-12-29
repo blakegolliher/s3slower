@@ -792,6 +792,17 @@ static __always_inline void continue_request(struct req_info_t *req, __u64 total
     req->writing = total;
 }
 
+// Reports whether a write to a TLS connection that begins with these bytes is the
+// one that began the pending request, of which nothing was taken. A library has
+// to be given the same again when it could not send all of a record. Part of the
+// request can have been sent by then, so it began with the first try.
+static __always_inline int is_same_write(const struct req_info_t *req, const struct conn_key_t *key, const char *start,
+                                         __u32 size) {
+    const char *was = req->event.data;
+    return key->kind == CONN_TLS && req->event.req_size == size && was[0] == start[0] && was[1] == start[1] &&
+           was[2] == start[2] && was[3] == start[3] && was[4] == start[4] && was[5] == start[5];
+}
+
 // Takes in the count bytes at buf, which are to be written to a connection, of
 // total in this call. They may begin a request, or go on with one. Returns the
 // id of the request, or 0 if there is none.
@@ -809,7 +820,8 @@ static __noinline __u64 track_request(void *ctx, const struct conn_key_t *key, c
     struct req_info_t *pending = bpf_map_lookup_elem(&req_map, key);
     if (pending) {
         continue_request(pending, 0);
-        if (!(starts_request && request_is_sent(pending, key))) {
+        int again = pending->sent == 0 && is_same_write(pending, key, check, total);
+        if (again || !(starts_request && request_is_sent(pending, key))) {
             continue_request(pending, total);
             return pending->id;
         }
