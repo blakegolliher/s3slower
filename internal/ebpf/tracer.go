@@ -329,11 +329,12 @@ func (t *BPFTracer) DetachAll() error {
 
 // closeLinks removes every probe. The caller holds t.mu.
 func (t *BPFTracer) closeLinks() {
-	closeAll(t.links)
-	t.links = nil
+	all := t.links
 	for _, links := range t.goLinks {
-		closeAll(links)
+		all = append(all, links...)
 	}
+	closeAll(all)
+	t.links = nil
 	t.goLinks = nil
 }
 

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"sync"
 
 	"github.com/cilium/ebpf/link"
 
@@ -220,10 +221,25 @@ func attachAll[P fmt.Stringer](probes []P, attach func(P) (io.Closer, error)) ([
 	return attached, nil
 }
 
+// closeAll takes probes off, and returns when all are. The kernel waits for the
+// programs that may be running each time, which adds up: a few at a time share
+// the wait, and more than that gain nothing.
 func closeAll(links []io.Closer) {
-	for _, l := range links {
-		l.Close()
+	const together = 4
+	next := make(chan io.Closer)
+	var wg sync.WaitGroup
+	for range min(together, len(links)) {
+		wg.Go(func() {
+			for l := range next {
+				l.Close()
+			}
+		})
 	}
+	for _, l := range links {
+		next <- l
+	}
+	close(next)
+	wg.Wait()
 }
 
 // goProbe is a BPF program at a place in a Go program.

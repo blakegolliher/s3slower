@@ -8,7 +8,10 @@ import (
 	"io"
 	"os"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/cilium/ebpf/link"
 	"github.com/cilium/ebpf/perf"
@@ -20,6 +23,7 @@ import (
 type fakeKernel struct {
 	refuse   func(n int, p probe) error // n counts the attempts from 0
 	attempts int
+	mu       sync.Mutex
 	on       map[string]int // probes that are attached, by program and function
 }
 
@@ -29,6 +33,8 @@ type fakeLink struct {
 }
 
 func (l fakeLink) Close() error {
+	l.kernel.mu.Lock()
+	defer l.kernel.mu.Unlock()
 	if l.kernel.on[l.name]--; l.kernel.on[l.name] == 0 {
 		delete(l.kernel.on, l.name)
 	}
@@ -234,17 +240,46 @@ func TestWhatAKernelNeedNotHave(t *testing.T) {
 func TestAttachAllOrNothing(t *testing.T) {
 	probes := make([]goProbe, 5)
 	for fail := range probes {
-		open, n := 0, 0
+		var open atomic.Int32
+		n := 0
 		links, err := attachAll(probes, func(goProbe) (io.Closer, error) {
 			if n++; n == fail+1 {
 				return nil, errors.New("refused")
 			}
-			open++
-			return closerFunc(func() { open-- }), nil
+			open.Add(1)
+			return closerFunc(func() { open.Add(-1) }), nil
 		})
 		assert.Error(t, err)
 		assert.Empty(t, links)
-		assert.Zero(t, open)
+		assert.Zero(t, open.Load())
+	}
+}
+
+// The kernel takes a while over each probe, more so on a busy host, and a host
+// with many Go programs has hundreds.
+func TestProbesAreClosedSideBySide(t *testing.T) {
+	const together = 4
+	for _, n := range []int{0, 1, 3, together, 5 * together} {
+		var closed, waiting atomic.Int32
+		all := make(chan struct{})
+		links := make([]io.Closer, n)
+		for i := range links {
+			links[i] = closerFunc(func() {
+				if n >= together {
+					if waiting.Add(1) == together {
+						close(all)
+					}
+					select {
+					case <-all:
+					case <-time.After(5 * time.Second):
+						t.Error("one was closed after the other")
+					}
+				}
+				closed.Add(1)
+			})
+		}
+		closeAll(links)
+		assert.EqualValues(t, n, closed.Load(), "all are closed when it returns")
 	}
 }
 
