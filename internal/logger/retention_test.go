@@ -609,3 +609,104 @@ func TestInstancesOfOneSecond(t *testing.T) {
 		})
 	}
 }
+
+// One that uses the service's directory in passing looks after its own logs.
+// The service's can have the name that is next.
+func TestPassingInstanceLeavesALogOfTheSameSecond(t *testing.T) {
+	dir := t.TempDir()
+	when := time.Now().Add(time.Hour)
+	stamp := func() string { return "s3slower_" + when.Format(timestampLayout) }
+
+	first := writeFile(t, dir, stamp()+".log", 0o600, when)
+	started, err := NewRotatingLogger(Config{Dir: t.TempDir(), MaxBackups: 1, OwnBackupsOnly: true})
+	require.NoError(t, err)
+	defer started.Close()
+	started.dir, started.now = dir, func() time.Time { return when }
+
+	started.maxSize = 100 // less than a request takes, and more than the service has written
+	require.NoError(t, started.WriteEvent(event.NewS3Event()))
+	require.NoError(t, started.WriteEvent(event.NewS3Event()))
+	assert.Equal(t, filepath.Join(dir, stamp()+".1.log"), started.currentFile.Name(), "the next name that is free")
+
+	when = when.Add(time.Second)
+	second := writeFile(t, dir, stamp()+".log", 0o600, when)
+	for range 4 {
+		require.NoError(t, started.WriteEvent(event.NewS3Event()))
+		when = when.Add(time.Second)
+	}
+	for _, path := range []string{first, second} {
+		data, err := os.ReadFile(path)
+		if assert.NoError(t, err, "a log of the service was removed") {
+			assert.Equal(t, "keep", string(data))
+		}
+	}
+	assert.Len(t, names(t, dir), 4, "the service's, the active one and one backup")
+}
+
+// Somebody moves a log away, and something else takes its name. That is no log
+// of this logger's to remove, whichever reason it had to remove the first.
+func TestFileThatTookALogsNameIsKept(t *testing.T) {
+	replace := func(t *testing.T, path string) {
+		t.Helper()
+		require.NoError(t, os.Rename(path, path+".moved"))
+		require.NoError(t, os.WriteFile(path, []byte("keep"), 0o600))
+	}
+	kept := func(t *testing.T, path string) {
+		t.Helper()
+		data, err := os.ReadFile(path)
+		if assert.NoError(t, err, "it was removed") {
+			assert.Equal(t, "keep", string(data))
+		}
+	}
+
+	t.Run("while_it_was_written", func(t *testing.T) {
+		l, _ := newTestLogger(t, t.TempDir(), "", 5)
+		path := l.currentFile.Name()
+		replace(t, path)
+		require.NoError(t, l.Close())
+		kept(t, path)
+	})
+
+	t.Run("by_one_without_requests", func(t *testing.T) {
+		l, _ := newTestLogger(t, t.TempDir(), "", 5)
+		path := l.currentFile.Name()
+		require.NoError(t, os.Rename(path, path+".moved"))
+		require.NoError(t, os.WriteFile(path, nil, 0o600))
+		require.NoError(t, l.Close())
+		assert.FileExists(t, path, "the log that is closed is another file")
+	})
+
+	t.Run("as_a_backup", func(t *testing.T) {
+		dir := t.TempDir()
+		l, err := NewRotatingLogger(Config{Dir: dir, MaxBackups: 1, OwnBackupsOnly: true})
+		require.NoError(t, err)
+		defer l.Close()
+		path := l.currentFile.Name()
+		rotateTimes(t, l, 1)
+		replace(t, path)
+		rotateTimes(t, l, 4)
+		kept(t, path)
+	})
+
+	t.Run("since_the_directory_was_read", func(t *testing.T) {
+		dir := t.TempDir()
+		l, _ := newTestLogger(t, dir, "", 5)
+		path := writeFile(t, dir, "s3slower_2020-01-01_00-00-00.log", 0o600, time.Now().Add(-time.Hour))
+		files, err := l.logFiles()
+		require.NoError(t, err)
+		require.Equal(t, path, files[0].path)
+		require.NoError(t, os.Rename(path, path+".moved"))
+		require.NoError(t, os.WriteFile(path, []byte("another"), 0o600))
+		require.NoError(t, l.remove(files[0]))
+		assert.FileExists(t, path)
+	})
+}
+
+// A log somebody else has written to since it was opened has something in it.
+func TestCloseKeepsWhatOthersWrote(t *testing.T) {
+	l, _ := newTestLogger(t, t.TempDir(), "", 5)
+	path := l.currentFile.Name()
+	require.NoError(t, os.WriteFile(path, []byte("a note"), 0o600))
+	require.NoError(t, l.Close())
+	assert.FileExists(t, path)
+}
