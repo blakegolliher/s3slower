@@ -14,9 +14,6 @@ import (
 // handleEvent reports a request, unless a filter leaves it out. It returns an
 // error only when no output can be written any more.
 func (r *Runner) handleEvent(evt *event.S3Event) error {
-	r.debugf("Event: pid=%d method=%s op=%s bucket=%s endpoint=%s s3=%v latency=%.2fms",
-		evt.PID, evt.Method, evt.Operation, evt.Bucket, evt.Endpoint, evt.IsS3Traffic, evt.LatencyMs)
-
 	if len(r.watch) > 0 && !r.watch[evt.Comm] && !r.watch[evt.Process] && !r.watch[evt.ClientType] {
 		return nil
 	}
@@ -38,6 +35,9 @@ func (r *Runner) handleEvent(evt *event.S3Event) error {
 		return nil
 	}
 
+	// Only now: what the filters leave out is not to be read in the journal.
+	r.debugf("Event: pid=%d method=%s op=%s bucket=%s endpoint=%s s3=%v latency=%.2fms",
+		evt.PID, evt.Method, evt.Operation, evt.Bucket, evt.Endpoint, evt.IsS3Traffic, evt.LatencyMs)
 	return r.report(evt)
 }
 
@@ -56,19 +56,12 @@ func (r *Runner) recordMetrics(evt *event.S3Event) {
 		}
 	}
 
-	// Pre-fill every registered extra-label key so the call to
-	// CounterVec.With below never panics with cardinality mismatch.
-	// Events from PIDs not in targetLabels (startup race, non-target
-	// traffic that slips past isLikelyS3Event, or a target without
-	// its own prom_labels) get empty strings for the missing keys.
+	// Use the target keys registered at startup. Missing values use the empty
+	// string.
 	r.mu.RLock()
 	perPID := r.targetLabels[evt.PID]
 	for _, k := range r.extraLabelKeys {
-		if v, ok := perPID[k]; ok {
-			labels[k] = v
-		} else {
-			labels[k] = ""
-		}
+		labels[k] = perPID[k]
 	}
 	r.mu.RUnlock()
 
@@ -100,21 +93,15 @@ func mayBeStorage(addr netip.Addr) bool {
 
 // isLikelyS3Event tells requests for S3 from other HTTP.
 //
-// The first 2048 bytes of a request are captured. If those have the host of an
-// S3 endpoint, or the headers S3 clients send, the event says so already
-// (event.S3Event.IsS3Traffic); requests to other AWS services, which are signed
-// the same way, were told by their host. What is left has neither: unsigned
-// reads of a public bucket on a host that is not known to be S3, a request
-// whose headers go beyond the capture, and everything that is not S3. Of these,
-// one that has the form of an S3 operation is taken for one if it goes to
-// another machine by IP address, as requests to S3 storage of one's own often
-// do and those to package mirrors and web services hardly ever.
+// For unsigned requests, accept known S3 operations at remote IP addresses.
+// Exclude local and metadata services to reduce false positives.
 func (r *Runner) isLikelyS3Event(evt *event.S3Event) bool {
 	// Without its host, which was beyond the capture, the bucket of a request
 	// is not known either.
 	if evt.Endpoint == "" {
 		return false
 	}
+	// The host, or the headers S3 clients send, have told.
 	if evt.IsS3Traffic {
 		return true
 	}

@@ -13,9 +13,12 @@
 package ebpf
 
 import (
+	"cmp"
 	"fmt"
 	"math"
 	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -84,19 +87,29 @@ type Pipeline struct {
 	execsMissed   atomic.Uint64
 	execsMissedAt sync.Once // the first time, which is reported
 
-	// procNames caches PID -> process name for client labels.
+	// procNames has the names of processes, for client labels. See
+	// processName.
 	procMu    sync.Mutex
 	procNames map[uint32]procName
 }
 
-// procName is a cached /proc/<pid>/comm lookup.
+// procName is what /proc/<pid>/comm had in it, and when.
 type procName struct {
 	name string
 	at   time.Time
 }
 
 const (
-	procNameTTL      = 30 * time.Second
+	// procNameFresh is how long a name is used without another look. A
+	// process has another one when it runs another program, or when its number
+	// is given to the next process. The notices of program starts tell of
+	// both, but the modes for one library do without them.
+	procNameFresh = time.Second
+
+	// procNameKept is how long it is used if the process is gone, whose last
+	// requests are often reported when it is.
+	procNameKept = 30 * time.Second
+
 	procNameCacheMax = 4096
 )
 
@@ -393,7 +406,7 @@ func (p *Pipeline) handleEvent(raw *RawEvent) {
 	s3event.PID = raw.PID
 	s3event.TID = raw.TID
 	s3event.Comm = commToString(raw.Comm[:])
-	s3event.Process = p.processName(raw.PID, s3event.Comm)
+	s3event.Process = p.processName(raw.PID, raw.TID, s3event.Comm)
 	s3event.ClientType = clientName(s3event.Process, s3event.Comm)
 	s3event.RequestSize = uint64(raw.ReqSize)
 	s3event.ResponseSize = uint64(raw.RespSize)
@@ -423,15 +436,28 @@ func (p *Pipeline) handleEvent(raw *RawEvent) {
 // program records the calling thread's name, and multi-threaded clients
 // name their threads (Java "pool-1-thread-7", elbencho "elb-wrk-3"); using
 // those as the client label would add one series per thread.
-func (p *Pipeline) processName(pid uint32, threadComm string) string {
+//
+// A request of the main thread has the name with it, as it was at the time.
+func (p *Pipeline) processName(pid, tid uint32, threadComm string) string {
 	now := time.Now()
 	p.procMu.Lock()
 	defer p.procMu.Unlock()
-	if c, ok := p.procNames[pid]; ok && now.Sub(c.at) < procNameTTL {
+	c, known := p.procNames[pid]
+	if tid == pid && threadComm != "" {
+		if known && c.name != threadComm {
+			// One of them is of an earlier program, and it may be this.
+			delete(p.procNames, pid)
+		}
+		return threadComm
+	}
+	if known && now.Sub(c.at) < procNameFresh {
 		return c.name
 	}
-	b, err := os.ReadFile(fmt.Sprintf("/proc/%d/comm", pid))
+	b, err := os.ReadFile(filepath.Join(cmp.Or(p.procRoot, "/proc"), strconv.FormatUint(uint64(pid), 10), "comm"))
 	if err != nil {
+		if known && now.Sub(c.at) < procNameKept {
+			return c.name
+		}
 		return threadComm
 	}
 	name := strings.TrimSpace(string(b))
@@ -440,6 +466,20 @@ func (p *Pipeline) processName(pid uint32, threadComm string) string {
 	}
 	p.procNames[pid] = procName{name: name, at: now}
 	return name
+}
+
+// forgetProcessName is called when a process runs another program.
+func (p *Pipeline) forgetProcessName(pid uint32) {
+	p.procMu.Lock()
+	defer p.procMu.Unlock()
+	delete(p.procNames, pid)
+}
+
+// forgetProcessNames is called when some process or other does.
+func (p *Pipeline) forgetProcessNames() {
+	p.procMu.Lock()
+	defer p.procMu.Unlock()
+	clear(p.procNames)
 }
 
 // clientName returns the client label for an event: the well-known tool
