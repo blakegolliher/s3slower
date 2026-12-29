@@ -688,6 +688,30 @@ func TestFileThatTookALogsNameIsKept(t *testing.T) {
 		kept(t, path)
 	})
 
+	// A new file can be given the number of the one that is gone, and be as
+	// long. That it is another shows in when it was written.
+	t.Run("as_a_backup_with_its_number_and_size", func(t *testing.T) {
+		l, err := NewRotatingLogger(Config{Dir: t.TempDir(), MaxBackups: 1, OwnBackupsOnly: true})
+		require.NoError(t, err)
+		defer l.Close()
+		path := l.currentFile.Name()
+		rotateTimes(t, l, 1)
+		before, err := os.Stat(path)
+		require.NoError(t, err)
+		other := strings.Repeat("z", int(before.Size()))
+		require.NoError(t, os.WriteFile(path, []byte(other), 0o600))
+		earlier := before.ModTime().Add(-time.Hour)
+		require.NoError(t, os.Chtimes(path, earlier, earlier))
+		now, err := os.Stat(path)
+		require.NoError(t, err)
+		require.True(t, os.SameFile(before, now))
+
+		rotateTimes(t, l, 4)
+		data, err := os.ReadFile(path)
+		require.NoError(t, err, "it was removed")
+		assert.Equal(t, other, string(data))
+	})
+
 	t.Run("since_the_directory_was_read", func(t *testing.T) {
 		dir := t.TempDir()
 		l, _ := newTestLogger(t, dir, "", 5)

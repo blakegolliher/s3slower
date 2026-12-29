@@ -194,17 +194,32 @@ func (l *RotatingLogger) rotate() {
 		l.logf("rotated after earlier failures, now writing to %s", f.Name())
 		l.rotateAt = time.Time{}
 	}
-	info, err := l.currentFile.Stat()
-	if err == nil {
-		l.wrote[l.currentFile.Name()] = info
-	}
-	if err := errors.Join(err, l.currentFile.Close()); err != nil {
+	if err := l.closeBackup(); err != nil {
 		l.logf("%v", err)
 	}
 	l.currentFile, l.currentSize, l.torn = f, size, false
 	// Only now, with the new file open: a rotation that failed must not
 	// have cost a backup.
 	l.pruneBackups()
+}
+
+// closeBackup closes the current file and remembers it as one this logger wrote.
+func (l *RotatingLogger) closeBackup() error {
+	path := l.currentFile.Name()
+	written, err := l.currentFile.Stat()
+	if err := errors.Join(err, l.currentFile.Close()); err != nil {
+		return err
+	}
+	// It is looked at again because a network filesystem may settle on the
+	// time it was written only now. If it was moved away it is nobody's.
+	closed, err := os.Lstat(path)
+	if err != nil {
+		return ignoreGone(err)
+	}
+	if os.SameFile(closed, written) && closed.Size() == written.Size() {
+		l.wrote[path] = closed
+	}
+	return nil
 }
 
 // WriteEvent writes an event to the log file. An error means that its line is
