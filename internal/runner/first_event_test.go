@@ -49,7 +49,7 @@ func TestFirstRequestOfASeries(t *testing.T) {
 				e := event.NewS3Event()
 				e.PID, e.ClientType = 7, tc.client
 				e.ParseFromRaw([]byte(tc.request+"\r\n"), nil)
-				e.ParseStatusCode([]byte("HTTP/1.1 "+tc.response+"\r\n\r\n"), nil)
+				e.ParseStatusCode([]byte("HTTP/1.1 " + tc.response + "\r\n\r\n"))
 				require.NoError(t, r.handleEvent(e))
 
 				families, err := reg.Gather()

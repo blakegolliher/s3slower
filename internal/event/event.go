@@ -7,7 +7,6 @@
 package event
 
 import (
-	"bytes"
 	"time"
 
 	"github.com/s3slower/s3slower/internal/http"
@@ -129,37 +128,11 @@ func (e *S3Event) ParseFromRaw(data []byte, endpoints http.Endpoints) {
 	}
 }
 
-// earlyMax is how many bytes of a response the BPF program keeps of tiny reads.
-const earlyMax = 16
-
-// ParseStatusCode extracts the status code and payload size from response
-// data, the bytes the response read returned. ResponseSize must already
-// hold that read's byte count. early holds the first bytes of the response if
-// they came before it in tiny reads (see the BPF program's EARLY_RESP_SIZE),
-// or nil. Bytes between early and data are missing if there were more than
-// earlyMax of them.
-func (e *S3Event) ParseStatusCode(data, early []byte) {
+// ParseStatusCode extracts the status code and payload size from data, the
+// first bytes of a response. ResponseSize must already hold the number of bytes
+// that were read of it so far, which can be more.
+func (e *S3Event) ParseStatusCode(data []byte) {
 	resp := http.ParseResponse(data)
-	headerLen := resp.HeaderLen
-
-	// botocore reads the status line of a response to an Expect:
-	// 100-continue upload one byte at a time. When that response is final
-	// (403, 503 SlowDown) the response read starts at the header lines and
-	// the status is only in early.
-	if resp.StatusCode == 0 && len(early) > 0 {
-		head := make([]byte, 0, len(early)+2+len(data))
-		head = append(head, early...)
-		if len(early) >= earlyMax {
-			// What is missing ends in the status line, or after it.
-			head = append(bytes.TrimRight(head, "\r\n"), "\r\n"...)
-		}
-		before := len(head)
-		if r := http.ParseResponse(append(head, data...)); r.StatusCode >= 200 {
-			resp = r
-			headerLen = max(0, r.HeaderLen-before)
-		}
-	}
-
 	e.StatusCode = resp.StatusCode
 	e.IsError = resp.StatusCode >= 400
 
@@ -178,10 +151,10 @@ func (e *S3Event) ParseStatusCode(data, early []byte) {
 		// The TLS read returns only the first record (e.g. 4096 bytes)
 		// of a larger body; Content-Length has the full payload size.
 		e.ResponseSize = resp.ContentLength
-	case headerLen > 0 && uint64(headerLen) < e.ResponseSize:
+	case resp.HeaderLen > 0 && uint64(resp.HeaderLen) < e.ResponseSize:
 		// No length (chunked, or up to the end of the connection): an
 		// estimate, the body bytes that arrived with the head.
-		e.ResponseSize -= uint64(headerLen)
+		e.ResponseSize -= uint64(resp.HeaderLen)
 	default:
 		// Nothing says how much of the read was body, or that any was.
 		e.ResponseSize = 0

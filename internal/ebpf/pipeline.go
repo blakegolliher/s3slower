@@ -386,9 +386,9 @@ func (p *Pipeline) attachProbes() error {
 
 // handleEvent makes an event of a sample from the BPF programs, which have paired
 // the request with its response and measured the latency. Its time stamp is the
-// present. The sizes are at first those of the one write and the one read that
-// were captured; ParseFromRaw and ParseStatusCode replace them with those of the
-// bodies where the heads tell.
+// present. The sizes are at first those of the write that began the request and
+// of the reads up to the end of the response's head; ParseFromRaw and
+// ParseStatusCode replace them with those of the bodies where the heads tell.
 func (p *Pipeline) handleEvent(raw *RawEvent) {
 	p.mu.RLock()
 	targetPID, onDrop := p.targetPID, p.onDrop
@@ -417,8 +417,7 @@ func (p *Pipeline) handleEvent(raw *RawEvent) {
 	// The BPF program copies only the bytes each call transferred, so
 	// parse just those; the rest of each buffer is stale scratch space.
 	s3event.ParseFromRaw(raw.Data[:min(int(raw.ReqSize), len(raw.Data))], p.s3Endpoints)
-	s3event.ParseStatusCode(raw.RespData[:min(int(raw.RespSize), len(raw.RespData))],
-		raw.EarlyResp[:min(int(raw.EarlyLen), len(raw.EarlyResp))])
+	s3event.ParseStatusCode(raw.RespData[:min(int(raw.RespSize), len(raw.RespData))])
 
 	if raw.IsPartial != 0 {
 		p.debugf("the start of a response was missed: pid=%d connection=%#x read=%d bytes, status unknown", raw.PID, raw.FD, raw.RespSize)

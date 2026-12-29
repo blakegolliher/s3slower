@@ -449,14 +449,11 @@ func TestParseRawEvent(t *testing.T) {
 		ActualRespBytes: 4096,
 		IsPartial:       1,
 		ClientType:      ClientBoto3,
-		EarlyLen:        5,
 	}
 	copy(want.Data[:], "GET /b/k HTTP/1.1\r\n")
 	want.Data[len(want.Data)-1] = 'X'
 	copy(want.RespData[:], "HTTP/1.1 200 OK\r\n")
 	want.RespData[len(want.RespData)-1] = 'Y'
-	copy(want.EarlyResp[:], "HTTP/")
-	want.EarlyResp[len(want.EarlyResp)-1] = 'Z'
 
 	var buf bytes.Buffer
 	require.NoError(t, binary.Write(&buf, binary.LittleEndian, &want))
@@ -479,13 +476,10 @@ func TestRawEventMatchesBPFLayout(t *testing.T) {
 	assert.Equal(t, unsafe.Offsetof(req.Event.Comm), unsafe.Offsetof(r.Comm))
 	assert.Equal(t, unsafe.Offsetof(req.Event.ReqSize), unsafe.Offsetof(r.ReqSize))
 	assert.Equal(t, unsafe.Offsetof(req.Event.ClientType), unsafe.Offsetof(r.ClientType))
-	assert.Equal(t, unsafe.Offsetof(req.Event.EarlyLen), unsafe.Offsetof(r.EarlyLen))
 	assert.Equal(t, unsafe.Offsetof(req.Event.Data), unsafe.Offsetof(r.Data))
 	assert.Equal(t, unsafe.Offsetof(req.Event.RespData), unsafe.Offsetof(r.RespData))
-	assert.Equal(t, unsafe.Offsetof(req.Event.EarlyResp), unsafe.Offsetof(r.EarlyResp))
 	assert.Equal(t, len(req.Event.Data), len(r.Data))
 	assert.Equal(t, len(req.Event.RespData), len(r.RespData))
-	assert.Equal(t, len(req.Event.EarlyResp), len(r.EarlyResp))
 }
 
 func TestPerfBufferBytes(t *testing.T) {
