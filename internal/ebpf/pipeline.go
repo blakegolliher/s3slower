@@ -437,6 +437,10 @@ func (p *Pipeline) handleEvent(raw *RawEvent) {
 		p.debugf("no payload, or its size is not known: pid=%d connection=%#x read=%d bytes, status %d", raw.PID, raw.FD, raw.RespSize, s3event.StatusCode)
 	}
 
+	if raw.AfterUnanswered != 0 {
+		p.debugf("no answer to the request before this one was seen on its connection, and this may be it: pid=%d connection=%#x %s %s",
+			raw.PID, raw.FD, s3event.Method, s3event.Path)
+	}
 	if raw.IsPartial != 0 {
 		p.debugf("the start of a response was missed: pid=%d connection=%#x read=%d bytes, status unknown", raw.PID, raw.FD, raw.RespSize)
 	}

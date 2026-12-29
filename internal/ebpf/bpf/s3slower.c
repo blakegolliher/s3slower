@@ -63,6 +63,8 @@ struct event_t {
     __u8 client_type;
     __u8 has_req_length;   // the head is not all in data, and has one
     __u8 has_resp_length;  // the head is not all in resp_data, and has one
+    __u8 after_unanswered; // the last request on the connection had no answer: this may be that
+    __u8 _pad[3];
     // In front of data, for the verifier: it adds up the most that a place in
     // here can be and the most that is copied to it, whatever the two have to
     // do with each other, and wants there to be so much.
@@ -640,7 +642,7 @@ static __always_inline int has_length(const struct head_t *head) {
 // of them, no more than len, are at buf: all, but for what is not looked at.
 static __noinline int count_written(const struct conn_key_t *key, struct req_info_t *req, __u64 buf, __u32 len, __u32 n) {
     __u32 here = len < n ? len : n, seen = 0;
-    if (req->heads[REQUEST].found & (HEAD_ENDED | HEAD_IN_DATA))
+    if (!may_have_body(req) || req->heads[REQUEST].found & (HEAD_ENDED | HEAD_IN_DATA))
         goto count;
     if (req->sent == 0) {
         seen = AT_MOST(here, MAX_DATA_SIZE);
@@ -752,9 +754,9 @@ static __noinline int end_request(void *ctx, const struct conn_key_t *req_key) {
 }
 
 // Records the request that begins with the count bytes at buf as the one that is
-// pending on a connection. The write has total bytes. Returns what track_request
-// does.
-static __noinline __u64 begin_request(const struct conn_key_t *key, const char *buf, __u64 count, __u64 total) {
+// pending on a connection. The write has total bytes. Returns its id.
+static __noinline __u64 begin_request(const struct conn_key_t *key, const char *buf, __u64 count, __u64 total,
+                                    __u8 after_unanswered) {
     __u32 zero = 0;
     struct req_info_t *req = bpf_map_lookup_elem(&no_request, &zero);
     if (!req || bpf_map_update_elem(&req_map, key, req, BPF_ANY) < 0)
@@ -764,12 +766,12 @@ static __noinline __u64 begin_request(const struct conn_key_t *key, const char *
         return 0;
 
     __u64 id = new_id();
-    __u8 one = 1;
-    bpf_map_update_elem(&unreported, &id, &one, BPF_ANY);
+    bpf_map_update_elem(&unreported, &id, &zero, BPF_ANY);  // the value has no meaning
     req->id = id;
     req->start_time = bpf_ktime_get_ns() / 1000;
     req->writing = total;
     req->captured = AT_MOST(count, MAX_DATA_SIZE);
+    req->event.after_unanswered = after_unanswered;
     req->event.req_size = count;
     req->event.fd = key->conn;  // the lower half
     __u64 pid_tgid = bpf_get_current_pid_tgid();
@@ -780,7 +782,7 @@ static __noinline __u64 begin_request(const struct conn_key_t *key, const char *
     // Copy only what was written: reading past the end of a short buffer
     // can fault, which zeroes the whole capture.
     bpf_probe_read_user(req->event.data, AT_MOST(count, MAX_DATA_SIZE), buf);
-    return may_have_body(req) ? id : 0;
+    return id;
 }
 
 // A write of total bytes begins, and goes on with a request.
@@ -792,7 +794,7 @@ static __always_inline void continue_request(struct req_info_t *req, __u64 total
 
 // Takes in the count bytes at buf, which are to be written to a connection, of
 // total in this call. They may begin a request, or go on with one. Returns the
-// id of the request if it matters how many of them the write takes, or else 0.
+// id of the request, or 0 if there is none.
 static __noinline __u64 track_request(void *ctx, const struct conn_key_t *key, const char *buf, __u64 count,
                                     __u64 total) {
     char check[HTTP_CHECK_SIZE] = {};
@@ -800,16 +802,21 @@ static __noinline __u64 track_request(void *ctx, const struct conn_key_t *key, c
         return 0;
     int starts_request = is_http_request(check);
 
+    // There is room for one request on a connection. A client that sends the
+    // next one before it has the answer to the last (pipelining) is not told
+    // from one whose answer was missed.
+    __u8 unanswered = 0;
     struct req_info_t *pending = bpf_map_lookup_elem(&req_map, key);
     if (pending) {
         continue_request(pending, 0);
         if (!(starts_request && request_is_sent(pending, key))) {
             continue_request(pending, total);
-            return may_have_body(pending) ? pending->id : 0;
+            return pending->id;
         }
+        unanswered = pending->sent > 0 && pending->resp_state != RESP_DONE && !has_status(pending);
         end_request(ctx, key);
     }
-    return starts_request ? begin_request(key, buf, count, total) : 0;
+    return starts_request ? begin_request(key, buf, count, total, unanswered) : 0;
 }
 
 // Reports whether what was read begins a response, though the end of the interim
@@ -1016,7 +1023,7 @@ int kprobe_sys_sendfile(struct pt_regs *ctx) {
 
     struct conn_key_t key = file_conn(pid, PT_REGS_PARM1(ctx));
     struct req_info_t *pending = bpf_map_lookup_elem(&req_map, &key);
-    if (!pending || !may_have_body(pending))
+    if (!pending)
         return 0;
     continue_request(pending, PT_REGS_PARM4(ctx));
     return save_write(key.conn, pending->id, 0, 0, CALL_SENDFILE);

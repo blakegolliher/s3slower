@@ -76,8 +76,11 @@ type bpfReqInfoT struct {
 		ClientType      uint8
 		HasReqLength    uint8
 		HasRespLength   uint8
+		AfterUnanswered uint8
+		Pad             [3]uint8
 		RespData        [768]int8
 		Data            [2048]int8
+		_               [4]byte
 	}
 }
 

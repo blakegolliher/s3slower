@@ -53,6 +53,8 @@ type RawEvent struct {
 	ClientType      uint8
 	HasReqLength    uint8 // the head is not all in Data, and has one
 	HasRespLength   uint8 // the head is not all in RespData, and has one
+	AfterUnanswered uint8 // the last request on the connection had no answer: this may be that
+	_               [3]uint8
 	RespData        [768]byte
 	Data            [2048]byte
 }

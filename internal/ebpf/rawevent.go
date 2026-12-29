@@ -39,6 +39,7 @@ func parseRawEvent(data []byte) (*RawEvent, error) {
 	e.ClientType = data[unsafe.Offsetof(e.ClientType)]
 	e.HasReqLength = data[unsafe.Offsetof(e.HasReqLength)]
 	e.HasRespLength = data[unsafe.Offsetof(e.HasRespLength)]
+	e.AfterUnanswered = data[unsafe.Offsetof(e.AfterUnanswered)]
 	copy(e.RespData[:], data[unsafe.Offsetof(e.RespData):])
 	copy(e.Data[:], data[unsafe.Offsetof(e.Data):])
 	return &e, nil

@@ -1028,6 +1028,9 @@ func TestGoWriteThatBeginsAgain(t *testing.T) {
 		assert.Empty(t, c.do("go_write_enter %d 1 %d %s", testPID, c.id, encoded))
 		assert.Empty(t, c.do("go_write_return %d 1 %d %s", testPID, c.id, encoded))
 	}
+	write(getHead)
+	c.read(final)
+	assert.Zero(t, c.raw[0].AfterUnanswered)
 	body := getHead[:20]
 	for _, answered := range []bool{true, false} {
 		c.at(1000)
@@ -1118,6 +1121,49 @@ func TestRequestAfterAMissedResponse(t *testing.T) {
 			}
 			followedByAGet(t, c)
 		}
+	})
+}
+
+// Of two requests that are under way on a connection only the second is followed.
+// The first may have been answered, and that missed, or not yet (pipelining):
+// there is no telling whose the next response is, so the event says so.
+func TestRequestAfterAnUnansweredOne(t *testing.T) {
+	eachTransport(t, func(t *testing.T, c conn) {
+		last := func(events []*event.S3Event) uint8 {
+			t.Helper()
+			require.Len(t, events, 1)
+			return c.raw[len(c.raw)-1].AfterUnanswered
+		}
+		for _, first := range []string{getHead, putHead + uploadBody} {
+			c.write(getHead)
+			assert.Zero(t, last(c.read(final)))
+			c.write(first)
+			c.write(getHead)
+			assert.Equal(t, uint8(1), last(c.read(final)))
+			c.write(getHead)
+			assert.Zero(t, last(c.read(final)), "that one was answered")
+		}
+
+		// The first was never sent, or its connection is closed, or it has an
+		// answer, or part of one.
+		for _, data := range []string{getHead, putHead} {
+			c.writeTaking(-1, data)
+			c.write(data)
+			assert.Zero(t, last(c.read(final)))
+		}
+		c.write(getHead)
+		c.do("%s %d 1 %d", c.renew, testPID, c.id)
+		c.write(getHead)
+		assert.Zero(t, last(c.read(final)))
+		c.write(getHead)
+		c.read(final[:30])
+		assert.Zero(t, last(c.write(getHead)))
+		assert.Zero(t, last(c.read(final)))
+		c.write(putHead + uploadBody[:10])
+		assert.Zero(t, last(c.read(rejection)))
+		c.write(uploadBody[10:])
+		c.write(getHead)
+		assert.Zero(t, last(c.read(final)))
 	})
 }
 
