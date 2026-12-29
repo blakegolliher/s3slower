@@ -428,6 +428,14 @@ func (p *Pipeline) handleEvent(raw *RawEvent) {
 		s3event.RequestSize = raw.ReqLength // the header may be past what is captured
 	}
 	s3event.ParseStatusCode(raw.RespData[:min(int(raw.RespSize), len(raw.RespData))])
+	switch {
+	case raw.HasRespLength != 0:
+		s3event.SetPayloadSize(raw.RespLength)
+	case raw.RespHeadSize != 0 && raw.RespHeadSize < raw.RespSize:
+		s3event.SetPayloadSize(uint64(raw.RespSize - raw.RespHeadSize))
+	case int(raw.RespSize) > len(raw.RespData) && s3event.ResponseSize == 0 && s3event.StatusCode != 0:
+		p.debugf("no payload, or its size is not known: pid=%d connection=%#x read=%d bytes, status %d", raw.PID, raw.FD, raw.RespSize, s3event.StatusCode)
+	}
 
 	if raw.IsPartial != 0 {
 		p.debugf("the start of a response was missed: pid=%d connection=%#x read=%d bytes, status unknown", raw.PID, raw.FD, raw.RespSize)

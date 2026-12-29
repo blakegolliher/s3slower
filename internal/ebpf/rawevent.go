@@ -26,6 +26,7 @@ func parseRawEvent(data []byte) (*RawEvent, error) {
 	e.TimestampUs = le.Uint64(data[unsafe.Offsetof(e.TimestampUs):])
 	e.LatencyUs = le.Uint64(data[unsafe.Offsetof(e.LatencyUs):])
 	e.ReqLength = le.Uint64(data[unsafe.Offsetof(e.ReqLength):])
+	e.RespLength = le.Uint64(data[unsafe.Offsetof(e.RespLength):])
 	e.PID = le.Uint32(data[unsafe.Offsetof(e.PID):])
 	e.TID = le.Uint32(data[unsafe.Offsetof(e.TID):])
 	e.FD = le.Uint32(data[unsafe.Offsetof(e.FD):])
@@ -33,9 +34,11 @@ func parseRawEvent(data []byte) (*RawEvent, error) {
 	e.ReqSize = le.Uint32(data[unsafe.Offsetof(e.ReqSize):])
 	e.RespSize = le.Uint32(data[unsafe.Offsetof(e.RespSize):])
 	e.ActualRespBytes = le.Uint32(data[unsafe.Offsetof(e.ActualRespBytes):])
+	e.RespHeadSize = le.Uint32(data[unsafe.Offsetof(e.RespHeadSize):])
 	e.IsPartial = data[unsafe.Offsetof(e.IsPartial)]
 	e.ClientType = data[unsafe.Offsetof(e.ClientType)]
 	e.HasReqLength = data[unsafe.Offsetof(e.HasReqLength)]
+	e.HasRespLength = data[unsafe.Offsetof(e.HasRespLength)]
 	copy(e.RespData[:], data[unsafe.Offsetof(e.RespData):])
 	copy(e.Data[:], data[unsafe.Offsetof(e.Data):])
 	return &e, nil

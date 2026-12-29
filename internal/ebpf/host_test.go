@@ -242,6 +242,76 @@ func followedByAGet(t *testing.T, c conn) {
 	assert.Equal(t, []summary{{"GET_OBJECT", 200, 300 * time.Microsecond, 7}}, summaries(c.read(final)), "the next request")
 }
 
+// The head of a response can be longer than what is kept of it. The size of the
+// payload is what it says, wherever that is and however it was read.
+func TestLongResponseHead(t *testing.T) {
+	const kept = len(RawEvent{}.RespData)
+	const line, length = "HTTP/1.1 200 OK\r\n", "Content-Length: 7\r\n"
+	fill := func(n int) string { // a header of n bytes
+		const name = "x-amz-meta-a: "
+		return name + strings.Repeat("x", n-len(name)-2) + "\r\n"
+	}
+	eachTransport(t, func(t *testing.T, c conn) {
+		check := func(name, method, response string, headEnd int, want summary) {
+			t.Helper()
+			for _, cut := range []int{0, 1, 100, kept - 1, kept, kept + 1, kept + 50, headEnd - 20, headEnd - 3, headEnd - 1} {
+				if cut >= headEnd {
+					continue
+				}
+				name := fmt.Sprintf("%s, cut at %d", name, cut)
+				c.at(1000)
+				c.write(strings.Replace(getHead, "GET", method, 1))
+				c.at(3000)
+				if cut > 0 {
+					require.Empty(t, c.read(response[:cut]), name)
+					c.at(9000)
+				}
+				require.Equal(t, []summary{want}, summaries(c.read(response[cut:])), name)
+			}
+			followedByAGet(t, c)
+		}
+		get := summary{"GET_OBJECT", 200, 2 * time.Millisecond, 7}
+		of := func(size uint64) summary { s := get; s.Received = size; return s }
+		for lengthAt := kept - 3; lengthAt < kept+25; lengthAt++ { // where its line ends
+			head := line + fill(lengthAt-len(line)-len(length)) + length + "\r\n"
+			check(fmt.Sprintf("length at %d", lengthAt), "GET", head+"payload", len(head), get)
+		}
+		for _, size := range []int{900, 2100, 8000} {
+			filled := line + fill(size/2) + fill(size/2)
+			for name, tc := range map[string]struct {
+				end, body string
+				want      summary
+			}{
+				"length":         {length, "payload", get},
+				"small_letters":  {"content-length:7\r\n", "payload", get},
+				"large":          {"Content-Length: 5368709120\r\n", "payload", of(5 << 30)},
+				"none":           {"", "payload", of(7)}, // as much of it as was read
+				"two_lengths":    {length + "Content-Length: 8\r\n", "payload", of(7)},
+				"chunked":        {"Transfer-Encoding: chunked\r\n", "7\r\npayload\r\n0\r\n\r\n", of(0)}, // not known
+				"both":           {length + "Transfer-Encoding: chunked\r\n", "7\r\npayload\r\n0\r\n\r\n", of(0)},
+				"no_body":        {"Content-Length: 0\r\n", "", of(0)},
+				"looks_like_one": {"x-content-length: 5\r\n" + length, "Content-Length: 9\r\n\r\n", get},
+			} {
+				if name == "none" || name == "two_lengths" {
+					// What is read later is not waited for.
+					tc.body = "payload"
+				}
+				head := filled + tc.end + "\r\n"
+				check(fmt.Sprintf("%s of %d", name, size), "GET", head+tc.body, len(head), tc.want)
+			}
+			// The length is that of the object, and nothing was sent.
+			head := filled + length + "\r\n"
+			check("HEAD", "HEAD", head, len(head), summary{"HEAD_OBJECT", 200, 2 * time.Millisecond, 0})
+		}
+
+		// Behind an interim response.
+		c.at(1000)
+		c.write(getHead)
+		c.at(3000)
+		assert.Equal(t, []summary{get}, summaries(c.read(interim+line+fill(1000)+length+"\r\npayload")))
+	})
+}
+
 // However the interim and the final response arrive, one request is reported,
 // with the status of the final one and the time until it came.
 func TestInterimResponses(t *testing.T) {
@@ -416,18 +486,19 @@ func TestResponseHeadWithoutItsEnd(t *testing.T) {
 			assert.Equal(t, []summary{{"GET_OBJECT", 200, 300 * time.Microsecond, 7}}, summaries(c.read(final)))
 		})
 		t.Run("too_long", func(t *testing.T) {
-			// Only so much of a head is kept, in one read or in several. What
-			// is past it is not looked for.
+			// The client was still reading a head of which only so much is kept.
 			long := line + length + strings.Repeat("x-amz-meta-a: 0123456789\r\n", 100)
-			begin(long[:300], long[300:767])
-			assert.Equal(t, read, summaries(c.read(long[767:800])))
-			begin(long[:700])
-			assert.Equal(t, read, summaries(c.read(long[700:])))
+			begin(long[:300], long[300:767], long[767:800], long[800:])
+			assert.Equal(t, read, summaries(renew()))
+			begin(strings.Replace(long, length, "", 1))
+			assert.Equal(t, unknownLength, summaries(renew()))
+			// One that is longer than any is not followed for ever.
 			begin()
-			assert.Equal(t, read, summaries(c.read(long)))
-			begin()
-			late := line + strings.Repeat("x-amz-meta-a: 0123456789\r\n", 30) + length + "\r\npayload"
-			assert.Equal(t, unknownLength, summaries(c.read(late)))
+			var events []*event.S3Event
+			for range 40 {
+				events = append(events, c.read(strings.Replace(long, length, "", 1))...)
+			}
+			assert.Equal(t, unknownLength, summaries(events))
 		})
 		t.Run("no_status", func(t *testing.T) {
 			begin(line[:11])

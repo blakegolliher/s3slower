@@ -142,6 +142,7 @@ func (e *S3Event) ParseStatusCode(data []byte) {
 		e.Operation = http.OpGetObjectRange
 	}
 
+	// See also SetPayloadSize.
 	switch {
 	case !hasBody(e.Method, resp.StatusCode):
 		// Such a response can still have a Content-Length. It describes
@@ -161,6 +162,14 @@ func (e *S3Event) ParseStatusCode(data []byte) {
 	default:
 		// Nothing says how much of the read was body, or that any was.
 		e.ResponseSize = 0
+	}
+}
+
+// SetPayloadSize sets the payload size of a response whose head did not come to
+// its end in what ParseStatusCode was given of it, unless it has no payload.
+func (e *S3Event) SetPayloadSize(size uint64) {
+	if hasBody(e.Method, e.StatusCode) {
+		e.ResponseSize = size
 	}
 }
 

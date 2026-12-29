@@ -452,6 +452,9 @@ func TestParseRawEvent(t *testing.T) {
 		ClientType:      ClientBoto3,
 		ReqLength:       1 << 33,
 		HasReqLength:    1,
+		RespLength:      1 << 34,
+		HasRespLength:   2,
+		RespHeadSize:    900,
 	}
 	copy(want.Data[:], "GET /b/k HTTP/1.1\r\n")
 	want.Data[len(want.Data)-1] = 'X'
@@ -481,6 +484,9 @@ func TestRawEventMatchesBPFLayout(t *testing.T) {
 	assert.Equal(t, unsafe.Offsetof(req.Event.ClientType), unsafe.Offsetof(r.ClientType))
 	assert.Equal(t, unsafe.Offsetof(req.Event.ReqLength), unsafe.Offsetof(r.ReqLength))
 	assert.Equal(t, unsafe.Offsetof(req.Event.HasReqLength), unsafe.Offsetof(r.HasReqLength))
+	assert.Equal(t, unsafe.Offsetof(req.Event.RespLength), unsafe.Offsetof(r.RespLength))
+	assert.Equal(t, unsafe.Offsetof(req.Event.HasRespLength), unsafe.Offsetof(r.HasRespLength))
+	assert.Equal(t, unsafe.Offsetof(req.Event.RespHeadSize), unsafe.Offsetof(r.RespHeadSize))
 	assert.Equal(t, unsafe.Offsetof(req.Event.Data), unsafe.Offsetof(r.Data))
 	assert.Equal(t, unsafe.Offsetof(req.Event.RespData), unsafe.Offsetof(r.RespData))
 	assert.Equal(t, len(req.Event.Data), len(r.Data))

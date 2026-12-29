@@ -50,7 +50,7 @@ type bpfReqInfoT struct {
 	RespLines uint8
 	Pad       [6]uint8
 	_         [4]byte
-	Head      struct {
+	Heads     [2]struct {
 		_      structs.HostLayout
 		Line   uint64
 		Length uint64
@@ -63,6 +63,7 @@ type bpfReqInfoT struct {
 		TimestampUs     uint64
 		LatencyUs       uint64
 		ReqLength       uint64
+		RespLength      uint64
 		Pid             uint32
 		Tid             uint32
 		Fd              uint32
@@ -70,13 +71,13 @@ type bpfReqInfoT struct {
 		ReqSize         uint32
 		RespSize        uint32
 		ActualRespBytes uint32
+		RespHeadSize    uint32
 		IsPartial       uint8
 		ClientType      uint8
 		HasReqLength    uint8
-		Pad             uint8
+		HasRespLength   uint8
 		RespData        [768]int8
 		Data            [2048]int8
-		_               [4]byte
 	}
 }
 
