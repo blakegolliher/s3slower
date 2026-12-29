@@ -163,10 +163,9 @@ type Runner struct {
 	// registered once with this schema.
 	optionalLabelKeys []string
 
-	// extraLabelKeys is the union of all per-target prom_labels keys.
-	// It mirrors the label set registered with the Prometheus vectors, so
-	// handleEvent can pre-fill every key (with "" when absent) and avoid
-	// a cardinality-mismatch panic inside client_golang.
+	// extraLabelKeys is the union of all per-target prom_labels keys at the
+	// start: those that the metrics have. A target's other labels are left
+	// out of them, and one that it lacks is "" there.
 	extraLabelKeys []string
 
 	// localAddrs is the set of IPs and hostnames that identify this machine,
@@ -316,10 +315,9 @@ func New(cfg Config) (_ *Runner, err error) {
 	}
 
 	// Set up Prometheus metrics (after targets are loaded for label collection).
-	// The extra-label union is captured on the Runner so handleEvent can
-	// pre-fill the same keys the vectors were registered with. Note: the union
-	// is frozen here; targets added later via hot-reload cannot introduce new
-	// label keys because the vectors themselves are registered once.
+	// The union of the extra labels is frozen here: targets added later via
+	// hot-reload cannot introduce new label keys, because the metrics are
+	// registered once.
 	if cfg.EnablePrometheus {
 		r.optionalLabelKeys = validateOptionalLabels(cfg.MetricsOptionalLabels)
 		r.extraLabelKeys = filterReservedLabels(config.CollectExtraLabelKeys(r.targets))
