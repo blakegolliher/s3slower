@@ -40,7 +40,7 @@ type RawEvent struct {
 	TimestampUs     uint64
 	LatencyUs       uint64
 	PID             uint32
-	TID             uint32
+	TID             uint32 // the thread that sent the request, as is Comm
 	FD              uint32
 	Comm            [16]byte
 	ReqSize         uint32

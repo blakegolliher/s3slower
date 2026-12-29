@@ -549,6 +549,9 @@ static __always_inline int track_request(struct conn_key_t key, const char *buf,
     req->sent = total;
     req->event.req_size = count;
     req->event.fd = key.conn;
+    __u64 pid_tgid = bpf_get_current_pid_tgid();
+    req->event.pid = pid_tgid >> 32;
+    req->event.tid = pid_tgid;  // the thread that comm is the name of
     bpf_get_current_comm(&req->event.comm, sizeof(req->event.comm));
     req->event.client_type = detect_client_type(req->event.comm);
     // Copy only what was written: reading past the end of a short buffer
@@ -572,9 +575,6 @@ static __always_inline int complete_request(void *ctx, struct req_info_t *req, c
     struct event_t *event = &req->event;
     event->timestamp_us = now;
     event->latency_us = latency_us;
-    __u64 pid_tgid = bpf_get_current_pid_tgid();
-    event->pid = pid_tgid >> 32;
-    event->tid = pid_tgid & 0xFFFFFFFF;
     event->resp_size = len;
     event->actual_resp_bytes = len;
     int seen_before = event->early_len > 0 && event->early_resp[0] == 'H';

@@ -282,6 +282,19 @@ func TestResponseCutAnywhere(t *testing.T) {
 	})
 }
 
+// The name that a request has is that of the thread that sent it, and so is the
+// number. Another one may read the response.
+func TestThreadOfARequest(t *testing.T) {
+	h := newHost(t)
+	for _, l := range transports[:9] {
+		h.do("%s %d 21 5 %s", l.send, testPID, toHex([]string{getHead}))
+		events := h.do("%s %d 22 5 %s", l.recv, testPID, toHex([]string{final}))
+		require.Len(t, events, 1, l.name)
+		assert.Equal(t, uint32(testPID), events[0].PID)
+		assert.Equal(t, uint32(21), events[0].TID)
+	}
+}
+
 // botocore reads the line of a response to Expect: 100-continue a byte at a
 // time. Others read all of a response's head that way.
 func TestResponseReadByteByByte(t *testing.T) {
