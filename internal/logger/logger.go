@@ -4,6 +4,7 @@ package logger
 import (
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -30,7 +31,7 @@ type RotatingLogger struct {
 	prefix      string
 	maxSize     int64 // max size in bytes
 	maxBackups  int   // number of old logs to keep
-	ownOnly     bool  // of those in wrote
+	ownOnly     bool  // look after those in wrote only
 	currentFile *os.File
 	currentSize int64
 
@@ -40,8 +41,9 @@ type RotatingLogger struct {
 	// pruneDue is set from the start until the first request is written.
 	pruneDue bool
 
-	// wrote holds the paths of this logger's logs that may still be there.
-	wrote map[string]bool
+	// wrote holds this logger's closed logs by their paths, each as it was
+	// when it was closed. What is at the path now can be another file.
+	wrote map[string]fs.FileInfo
 
 	logf func(format string, args ...any)
 
@@ -110,7 +112,7 @@ func NewRotatingLogger(cfg Config) (*RotatingLogger, error) {
 		maxSize:    int64(cfg.MaxSizeMB) * 1024 * 1024,
 		maxBackups: cfg.MaxBackups,
 		ownOnly:    cfg.OwnBackupsOnly,
-		wrote:      make(map[string]bool),
+		wrote:      make(map[string]fs.FileInfo),
 		logf:       cfg.Logf,
 		now:        time.Now,
 		open:       os.OpenFile,
@@ -122,7 +124,6 @@ func NewRotatingLogger(cfg Config) (*RotatingLogger, error) {
 		return nil, err
 	}
 	l.currentFile, l.currentSize = f, size
-	l.wrote[f.Name()] = true
 	// Every start makes a file, so restarts leave backups as rotations do.
 	// But a start may come to nothing, and one that is tried again every
 	// ten seconds would soon have replaced every log by an empty one. So
@@ -135,7 +136,9 @@ func NewRotatingLogger(cfg Config) (*RotatingLogger, error) {
 // openNewFile opens a log file named for the current second. A file of that
 // name that is already full, or that another instance is writing, is passed
 // over for one with a numeric suffix. So is any where there are no locks to
-// tell: two instances with one log would remove it from under each other.
+// tell: two instances with one log would remove it from under each other. And
+// so is any for a logger that looks after its own logs only, which one that was
+// there before is not.
 func (l *RotatingLogger) openNewFile() (*os.File, int64, error) {
 	base := l.prefix + "_" + l.now().Format(timestampLayout)
 	for suffix := 0; suffix <= maxSuffix; suffix++ {
@@ -143,6 +146,9 @@ func (l *RotatingLogger) openNewFile() (*os.File, int64, error) {
 		const flags = os.O_CREATE | os.O_WRONLY | os.O_APPEND
 		f, err := l.open(path, flags|os.O_EXCL, fileMode)
 		existed := errors.Is(err, os.ErrExist)
+		if existed && l.ownOnly {
+			continue
+		}
 		if existed {
 			f, err = l.open(path, flags, fileMode)
 		}
@@ -188,11 +194,14 @@ func (l *RotatingLogger) rotate() {
 		l.logf("rotated after earlier failures, now writing to %s", f.Name())
 		l.rotateAt = time.Time{}
 	}
-	if err := l.currentFile.Close(); err != nil {
+	info, err := l.currentFile.Stat()
+	if err == nil {
+		l.wrote[l.currentFile.Name()] = info
+	}
+	if err := errors.Join(err, l.currentFile.Close()); err != nil {
 		l.logf("%v", err)
 	}
 	l.currentFile, l.currentSize, l.torn = f, size, false
-	l.wrote[f.Name()] = true
 	// Only now, with the new file open: a rotation that failed must not
 	// have cost a backup.
 	l.pruneBackups()
@@ -294,7 +303,8 @@ func (l *RotatingLogger) WriteHeader() error {
 	return l.write(heading)
 }
 
-// Close closes the logger. A log without a request in it is removed.
+// Close closes the logger. A log without a request in it is removed, unless the
+// name now leads to another file.
 func (l *RotatingLogger) Close() error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -303,11 +313,13 @@ func (l *RotatingLogger) Close() error {
 		return nil
 	}
 	var removed error
-	if hasNoRequest(l.currentFile.Name(), l.currentSize) {
+	path := l.currentFile.Name()
+	info, err := l.currentFile.Stat()
+	if err == nil && hasNoRequest(path, info.Size()) && isAt(l.currentFile, path) {
 		// While the claim on it lasts.
-		removed = ignoreGone(os.Remove(l.currentFile.Name()))
+		removed = ignoreGone(os.Remove(path))
 	}
-	err := errors.Join(removed, l.currentFile.Close())
+	err = errors.Join(removed, l.currentFile.Close())
 	l.currentFile = nil
 	return err
 }

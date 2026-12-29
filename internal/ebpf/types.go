@@ -40,21 +40,17 @@ type RawEvent struct {
 	TimestampUs     uint64
 	LatencyUs       uint64
 	PID             uint32
-	TID             uint32
+	TID             uint32 // the thread that sent the request, as is Comm
 	FD              uint32
 	Comm            [16]byte
 	ReqSize         uint32
-	RespSize        uint32
+	RespSize        uint32 // bytes of the response so far, of which RespData has the first
 	ActualRespBytes uint32
 	IsPartial       uint8 // the start of the response was not seen, nor its status
 	ClientType      uint8
-	EarlyLen        uint8 // bytes of EarlyResp in use
-	_               uint8 // padding
-	Data            [2048]byte
+	_               [2]uint8 // padding
 	RespData        [768]byte
-	// EarlyResp holds the first bytes of tiny reads that preceded the
-	// response read, e.g. a status line the client read byte by byte.
-	EarlyResp [16]byte
+	Data            [2048]byte
 }
 
 // ClientType constants matching BPF program.

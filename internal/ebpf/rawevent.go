@@ -7,9 +7,9 @@ import (
 )
 
 // rawEventWireSize is the number of meaningful bytes in a perf sample:
-// struct event_t up to the end of early_resp (the C struct's tail padding
-// is not needed).
-var rawEventWireSize = int(unsafe.Offsetof(RawEvent{}.EarlyResp)) + len(RawEvent{}.EarlyResp)
+// struct event_t up to the end of data (the C struct's tail padding is not
+// needed).
+var rawEventWireSize = int(unsafe.Offsetof(RawEvent{}.Data)) + len(RawEvent{}.Data)
 
 // parseRawEvent decodes a perf sample into a RawEvent, whose fields are at the
 // offsets the C struct has them at (TestRawEventMatchesBPFLayout). It copies
@@ -34,10 +34,8 @@ func parseRawEvent(data []byte) (*RawEvent, error) {
 	e.ActualRespBytes = le.Uint32(data[unsafe.Offsetof(e.ActualRespBytes):])
 	e.IsPartial = data[unsafe.Offsetof(e.IsPartial)]
 	e.ClientType = data[unsafe.Offsetof(e.ClientType)]
-	e.EarlyLen = data[unsafe.Offsetof(e.EarlyLen)]
-	copy(e.Data[:], data[unsafe.Offsetof(e.Data):])
 	copy(e.RespData[:], data[unsafe.Offsetof(e.RespData):])
-	copy(e.EarlyResp[:], data[unsafe.Offsetof(e.EarlyResp):])
+	copy(e.Data[:], data[unsafe.Offsetof(e.Data):])
 	return &e, nil
 }
 

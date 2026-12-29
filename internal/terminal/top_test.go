@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -261,11 +262,17 @@ type fakeClock struct {
 	time    time.Time
 	ticks   chan time.Time
 	started chan struct{} // closed when the view waits for its first tick
+	begun   chan struct{} // gets one for each redraw that begins
 }
 
 func newFakeClock(w *Writer) *fakeClock {
-	c := &fakeClock{time: time.Unix(1_800_000_000, 0), ticks: make(chan time.Time), started: make(chan struct{})}
+	c := &fakeClock{time: time.Unix(1_800_000_000, 0), ticks: make(chan time.Time), started: make(chan struct{}), begun: make(chan struct{}, 10)}
 	w.top.now = func() time.Time {
+		select {
+		case <-c.started: // it asks once before that
+			c.begun <- struct{}{}
+		default:
+		}
 		c.mu.Lock()
 		defer c.mu.Unlock()
 		return c.time
@@ -288,6 +295,7 @@ func (c *fakeClock) tick(d time.Duration) {
 	<-c.started
 	c.advance(d)
 	c.ticks <- time.Time{}
+	<-c.begun
 }
 
 func TestHumanBytes(t *testing.T) {
@@ -327,6 +335,47 @@ func TestStopGivesUpOnAStuckTerminal(t *testing.T) {
 	w.Stop()
 	w.Stop()
 	close(out.release)
+}
+
+// A tick that is waiting when the view is stopped is not drawn. Which of the two
+// select takes is random, so it is asked often.
+func TestStoppedViewIsNotDrawn(t *testing.T) {
+	stop := make(chan struct{})
+	close(stop)
+	ticks := make(chan time.Time, 1)
+	for range 100 {
+		v := newTopView()
+		v.newTicker = func() (<-chan time.Time, func()) { return ticks, func() {} }
+		select {
+		case ticks <- time.Time{}:
+		default:
+		}
+		var out safeBuffer
+		v.run(&out, stop)
+		require.Empty(t, out.String())
+	}
+}
+
+// A redraw that Stop has given up on is still under way. There is no second one
+// beside it or after it.
+func TestNoRedrawAfterAStuckOne(t *testing.T) {
+	out := &blockedOnce{entered: make(chan struct{}), release: make(chan struct{})}
+	w := NewWriter(out, OutputModeTop, 0)
+	w.stopWait = time.Millisecond
+	ticks := make(chan time.Time, 1)
+	var started atomic.Int32
+	w.top.newTicker = func() (<-chan time.Time, func()) { started.Add(1); return ticks, func() {} }
+	w.Start()
+	ticks <- time.Time{}
+	<-out.entered
+	done := w.topDone
+	ticks <- time.Time{}
+	w.Stop()
+	w.Start()
+	close(out.release)
+	<-done
+	assert.Equal(t, 1, strings.Count(out.String(), "s3slower top"))
+	assert.Equal(t, int32(1), started.Load())
 }
 
 // More than fits in the samples of one redraw, but not of one second.

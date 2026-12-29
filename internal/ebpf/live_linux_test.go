@@ -36,7 +36,10 @@ import (
 //
 //	go test -exec sudo -run TestLive -v ./internal/ebpf
 
-const uploadTime = 60 * time.Millisecond // what the server takes over an upload
+const (
+	uploadTime = 60 * time.Millisecond // what the server takes over an upload
+	partTime   = 20 * time.Millisecond // and from one part of a response to the next
+)
 
 // liveScenario is an upload: how the server answers it, and how the client
 // reads that.
@@ -47,20 +50,40 @@ type liveScenario struct {
 	late     []string // and what once it has the body, uploadTime later
 	readSize int
 	status   int
+	head     string // of the upload if it is not putHead, and its body then
+	body     string
 }
 
 var liveScenarios = []liveScenario{
-	{"interim_apart", true, []string{interim}, []string{final}, 4096, 200},
-	{"interim_with_the_final", false, nil, []string{interim + noContent}, 4096, 204},
-	{"interim_with_half_the_status_line", false, nil, []string{interim + "HTTP/1.1 2", "04 No Content\r\n\r\n"}, 4096, 204},
-	{"early_hints", true, []string{earlyHints(172)}, []string{final}, 4096, 200},
-	{"early_hints_in_parts", true, []string{earlyHints(300)[:100], earlyHints(300)[100:]}, []string{final}, 4096, 200},
-	{"rejected_before_the_upload", true, []string{rejection}, nil, 4096, 403},
-	{"byte_by_byte", true, []string{interim}, []string{noContent}, 1, 204},
+	{"interim_apart", true, []string{interim}, []string{final}, 4096, 200, "", ""},
+	{"interim_with_the_final", false, nil, []string{interim + noContent}, 4096, 204, "", ""},
+	{"interim_with_half_the_status_line", false, nil, []string{interim + "HTTP/1.1 2", "04 No Content\r\n\r\n"}, 4096, 204, "", ""},
+	{"early_hints", true, []string{earlyHints(172)}, []string{final}, 4096, 200, "", ""},
+	{"early_hints_in_parts", true, []string{earlyHints(300)[:100], earlyHints(300)[100:]}, []string{final}, 4096, 200, "", ""},
+	{"rejected_before_the_upload", true, []string{rejection}, nil, 4096, 403, "", ""},
+	{"byte_by_byte", true, []string{interim}, []string{noContent}, 1, 204, "", ""},
+	{"cut_in_the_status_line", true, []string{interim}, []string{final[:9], final[9:]}, 4096, 200, "", ""},
+	{"cut_after_the_status_line", true, []string{interim}, []string{final[:17], final[17:]}, 4096, 200, "", ""},
+	{"cut_everywhere", false, nil, []string{final[:3], final[3:12], final[12:30], final[30:45], final[45:]}, 4096, 200, "", ""},
+	{"request_as_the_body", true, []string{interim}, []string{final}, 4096, 200, longUpload, getHead},
+}
+
+// longUpload is a head of which the end is not captured. With another path it
+// has another length, but no less than this.
+var longUpload = strings.Replace(strings.Replace(putHead, "Content-Length: 40", fmt.Sprintf("Content-Length: %d", len(getHead)), 1),
+	"Expect:", "x-amz-meta-a: "+strings.Repeat("x", 2000)+"\r\nExpect:", 1)
+
+// parts returns the head and the body of the upload.
+func (s liveScenario) parts() (head, body string) {
+	if s.head == "" {
+		s.head, s.body = putHead, uploadBody
+	}
+	return strings.Replace(s.head, "/b/k ", "/b/"+s.name+" ", 1), s.body
 }
 
 // serve answers the requests on a connection: uploads as the scenario named by
-// the last part of their path says, others with final.
+// the last part of their path says, others with final. That of /b/slow comes
+// late, and that of /b/split in two parts.
 func serve(c net.Conn) {
 	defer c.Close()
 	in := bufio.NewReader(c)
@@ -78,7 +101,7 @@ func serve(c net.Conn) {
 	send := func(parts []string) {
 		for i, part := range parts {
 			if i > 0 {
-				time.Sleep(20 * time.Millisecond) // so that they are read apart
+				time.Sleep(partTime) // so that they are read apart
 			}
 			io.WriteString(c, part)
 		}
@@ -89,7 +112,15 @@ func serve(c net.Conn) {
 			return
 		}
 		if !strings.HasPrefix(request, "PUT") {
-			send([]string{final})
+			switch {
+			case strings.Contains(request, "/b/slow "):
+				time.Sleep(2 * partTime)
+				send([]string{final})
+			case strings.Contains(request, "/b/split "):
+				send([]string{final[:9], final[9:20], final[20:]})
+			default:
+				send([]string{final})
+			}
 			continue
 		}
 		for _, s := range liveScenarios {
@@ -98,7 +129,8 @@ func serve(c net.Conn) {
 			}
 			send(s.early)
 			if s.late != nil {
-				if _, err := io.CopyN(io.Discard, in, int64(len(uploadBody))); err != nil {
+				_, body := s.parts()
+				if _, err := io.CopyN(io.Discard, in, int64(len(body))); err != nil {
 					return
 				}
 				time.Sleep(uploadTime)
@@ -308,10 +340,13 @@ func TestLive(t *testing.T) {
 				_, err := c.do("connect", client.secure)
 				require.NoError(t, err)
 			}
-			get := func() {
-				_, err := io.WriteString(c, getHead)
+			send := func(path string) {
+				_, err := io.WriteString(c, strings.Replace(getHead, "/b/other", path, 1))
 				require.NoError(t, err)
 				readResponse(t, c, nil, 4096, true)
+			}
+			get := func() {
+				send("/b/other")
 				e := next()
 				assert.Equal(t, "/b/other", e.Path, "the next request")
 				assert.Equal(t, 200, e.StatusCode)
@@ -319,15 +354,16 @@ func TestLive(t *testing.T) {
 			connect()
 			for _, s := range liveScenarios {
 				t.Run(s.name, func(t *testing.T) {
+					head, body := s.parts()
 					began := time.Now()
-					_, err := io.WriteString(c, strings.Replace(putHead, "/b/k ", "/b/"+s.name+" ", 1))
+					_, err := io.WriteString(c, head)
 					require.NoError(t, err)
 					var got []byte
 					if s.waits {
 						got = readResponse(t, c, got, s.readSize, false)
 					}
 					if s.late != nil {
-						_, err = io.WriteString(c, uploadBody)
+						_, err = io.WriteString(c, body)
 						require.NoError(t, err)
 						readResponse(t, c, got, s.readSize, true)
 					}
@@ -338,14 +374,31 @@ func TestLive(t *testing.T) {
 					assert.Equal(t, "PUT_OBJECT", string(e.Operation))
 					assert.Equal(t, s.status, e.StatusCode)
 					latency := time.Duration(e.LatencyUs) * time.Microsecond
+					assert.Equal(t, uint64(len(body)), e.RequestSize)
+					if s.status != 204 {
+						assert.Equal(t, uint64(len("payload")), e.ResponseSize)
+					}
 					assert.LessOrEqual(t, latency, took)
 					if s.late != nil {
 						assert.GreaterOrEqual(t, latency, uploadTime, "the upload is part of the request")
+						rest := time.Duration(len(s.late)-1) * partTime
+						assert.LessOrEqual(t, latency, took-rest, "what follows the first byte is not")
 					}
 					t.Logf("%s %d in %v, the client counted %v", e.Operation, e.StatusCode, latency, took)
 					get()
 				})
 			}
+
+			// The least latency goes by the first byte.
+			require.NoError(t, p.SetMinLatency(uint64(partTime.Milliseconds())))
+			for range 5 {
+				send("/b/split")
+				send("/b/slow")
+				e := next()
+				assert.Equal(t, "/b/slow", e.Path)
+				assert.GreaterOrEqual(t, e.LatencyMs, float64(2*partTime.Milliseconds()))
+			}
+			require.NoError(t, p.SetMinLatency(0))
 
 			// The new connection has the file descriptor of the one before,
 			// and may have its address.
@@ -455,6 +508,63 @@ func TestLiveManyThreadsWaiting(t *testing.T) {
 	}
 	time.Sleep(100 * time.Millisecond)
 	assert.Empty(t, p.Events(), "requests reported twice")
+}
+
+// A read that was waiting before the request was sent, by another thread, is
+// not looked at: s3slower follows reads on connections with a request, and not
+// every read of every process. The request is missed. This is known, and in the
+// README. No other request may be taken for it, nor its response for another's.
+func TestLiveReadThatWasWaiting(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("putting probes on takes root")
+	}
+	p, err := NewPipeline(PipelineConfig{Mode: ProbeModeHTTP, TargetPID: uint32(os.Getpid())})
+	require.NoError(t, err)
+	require.NoError(t, p.Start())
+	defer p.Stop()
+	address := listen(t, false)
+
+	for _, receive := range receives {
+		t.Run(receive.name, func(t *testing.T) {
+			c, err := net.Dial("tcp", address)
+			require.NoError(t, err)
+			defer c.Close()
+			f, err := c.(*net.TCPConn).File() // blocks, and is not Go's to read
+			require.NoError(t, err)
+			defer f.Close()
+			fd := int(f.Fd())
+			request := func(path string) {
+				_, err := syscall.Write(fd, []byte(strings.Replace(getHead, "/b/other", path, 1)))
+				assert.NoError(t, err)
+			}
+			read := func() {
+				buf := make([]byte, 4096)
+				n, err := receive.call(fd, buf)
+				assert.NoError(t, err)
+				assert.Equal(t, final, string(buf[:n]))
+			}
+			for range 3 {
+				done := make(chan struct{})
+				go func() { defer close(done); read() }()
+				time.Sleep(50 * time.Millisecond) // for it to wait
+				request("/b/missed")
+				<-done
+
+				request("/b/seen")
+				read()
+				select {
+				case e := <-p.Events():
+					assert.Equal(t, "/b/seen", e.Path)
+					assert.Equal(t, 200, e.StatusCode)
+					assert.Less(t, e.LatencyMs, 50.0, "the time of the one that was missed")
+				case <-time.After(2 * time.Second):
+					t.Fatal("the request was not reported")
+				}
+			}
+		})
+	}
+	time.Sleep(100 * time.Millisecond)
+	assert.Empty(t, p.Events())
 }
 
 // code32 is 32-bit machine code.

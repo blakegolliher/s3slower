@@ -147,7 +147,7 @@ func (l *RotatingLogger) pruneBackups() {
 		return busy
 	})
 	if ownOnly {
-		backups = slices.DeleteFunc(backups, func(f logFile) bool { return !l.wrote[f.path] })
+		backups = slices.DeleteFunc(backups, func(f logFile) bool { return !l.isOwn(f) })
 	}
 
 	// A log without a request in it is left by a run that saw none and was
@@ -159,12 +159,12 @@ func (l *RotatingLogger) pruneBackups() {
 			return false
 		}
 		if !uncertain[f.path] && l.now().Sub(f.info.ModTime()) > unusedLogAge {
-			problems = append(problems, l.remove(f.path))
+			problems = append(problems, l.remove(f))
 		}
 		return true
 	})
 	for _, f := range backups[:max(len(backups)-l.maxBackups, 0)] {
-		problems = append(problems, l.remove(f.path))
+		problems = append(problems, l.remove(f))
 	}
 	l.report(problems)
 }
@@ -182,9 +182,32 @@ func hasNoRequest(path string, size int64) bool {
 	return err == nil && string(data) == heading
 }
 
-func (l *RotatingLogger) remove(path string) error {
-	delete(l.wrote, path)
-	return ignoreGone(os.Remove(path))
+// isOwn reports whether f is a log that this logger wrote, as it left it.
+func (l *RotatingLogger) isOwn(f logFile) bool {
+	info, ok := l.wrote[f.path]
+	return ok && isUnchanged(f.info, info)
+}
+
+// remove removes a log, unless something else has taken its name since the
+// directory was read. That can still happen in the moment between the look and
+// the removal: there is no call that removes a file and not a name.
+func (l *RotatingLogger) remove(f logFile) error {
+	there, err := os.Lstat(f.path)
+	if err != nil {
+		return ignoreGone(err)
+	}
+	if !isUnchanged(there, f.info) {
+		return nil
+	}
+	delete(l.wrote, f.path)
+	return ignoreGone(os.Remove(f.path))
+}
+
+// isUnchanged reports whether a file is one that was looked at before, with
+// nothing added to it. The size also tells it from a new file that was given
+// the inode number of one that is gone.
+func isUnchanged(now, before fs.FileInfo) bool {
+	return os.SameFile(now, before) && now.Size() == before.Size()
 }
 
 // report passes on what went wrong in one round of maintenance, if anything.

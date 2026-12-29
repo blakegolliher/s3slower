@@ -1,9 +1,12 @@
 package config
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -523,4 +526,58 @@ func TestUnknownSettings(t *testing.T) {
 	assert.Equal(t, []string{"bucket", "endpoint"}, cfg.Metrics.Labels)
 	assert.Equal(t, []string{"s3.example.com"}, cfg.S3Endpoints)
 	assert.Equal(t, 1234, cfg.PID)
+}
+
+// Each setting that is a whole number refuses a fraction, which YAML would cut
+// off: "pid: 0.5" had every process traced. The settings are found by their
+// type, so a new one is covered.
+func TestFractionsAreRefused(t *testing.T) {
+	load := func(content string) error {
+		path := filepath.Join(t.TempDir(), "s3slower.yaml")
+		require.NoError(t, os.WriteFile(path, []byte(content), 0o644))
+		_, err := LoadAppConfig(path)
+		return err
+	}
+	settings := 0
+	check := func(section, name string) {
+		settings++
+		setting, before, indent := name, "debug: true\n", ""
+		if section != "" {
+			setting, before, indent = section+"."+name, "debug: true\n"+section+":\n", "  "
+		}
+		line := strings.Count(before, "\n") + 1
+		for _, value := range []string{"0.5", "-0.5", "1.9", "9000.9", "1e-3", "!!float 1.5", "&x 1.5"} {
+			err := load(before + indent + name + ": " + value + "\n")
+			require.Error(t, err, "%s: %s", setting, value)
+			assert.Contains(t, err.Error(), fmt.Sprintf("line %d: %s: ", line, setting))
+		}
+		for _, value := range []string{"0", "1", "0x10", "2.0", "1e3", ""} {
+			assert.NoError(t, load(before+indent+name+": "+value+"\n"), "%s: %q", setting, value)
+		}
+	}
+	name := func(f reflect.StructField) string {
+		tag, _, _ := strings.Cut(f.Tag.Get("yaml"), ",")
+		return tag
+	}
+	for _, f := range reflect.VisibleFields(reflect.TypeFor[AppConfig]()) {
+		switch f.Type.Kind() {
+		case reflect.Int:
+			check("", name(f))
+		case reflect.Struct:
+			for _, inner := range reflect.VisibleFields(f.Type) {
+				if inner.Type.Kind() == reflect.Int {
+					check(name(f), name(inner))
+				}
+			}
+		}
+	}
+	assert.Equal(t, 7, settings)
+
+	err := load("min_latency_ms: 0.5\npid: 1.5\n")
+	assert.ErrorContains(t, err, "line 1: min_latency_ms: 0.5")
+	assert.ErrorContains(t, err, "line 2: pid: 1.5", "both are named")
+	assert.ErrorContains(t, load("x: &half 0.5\npid: *half\n"), "line 2: pid: 0.5")
+	assert.ErrorContains(t, load("x: &x {prom_exporter_port: 0.5}\nprometheus:\n  <<: *x\n"), "prometheus.prom_exporter_port: 0.5")
+	assert.Error(t, load("screen: {max_url_length: -.inf}"))
+	assert.NoError(t, load("interval: 0.5\nfile: {samples_path: 1.5}\n"), "no whole numbers")
 }

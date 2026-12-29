@@ -1,7 +1,9 @@
 package ebpf
 
 import (
+	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -411,9 +413,89 @@ func TestProcessName(t *testing.T) {
 	want := strings.TrimSpace(string(self))
 	pid := uint32(os.Getpid())
 
-	assert.Equal(t, want, p.processName(pid, "worker-thread-7"))
-	assert.Equal(t, want, p.processName(pid, "worker-thread-8"), "cached")
-	assert.Equal(t, "thread-name", p.processName(1<<30, "thread-name"), "no such pid")
+	assert.Equal(t, want, p.processName(pid, pid+1, "worker-thread-7"))
+	assert.Equal(t, want, p.processName(pid, pid+2, "worker-thread-8"), "cached")
+	assert.Equal(t, "thread-name", p.processName(1<<30, 1<<30+1, "thread-name"), "no such pid")
+}
+
+// namedProcesses is a /proc with the names of processes.
+type namedProcesses string
+
+func (d namedProcesses) set(t *testing.T, pid uint32, name string) {
+	t.Helper()
+	dir := filepath.Join(string(d), fmt.Sprint(pid))
+	require.NoError(t, os.MkdirAll(dir, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "comm"), []byte(name+"\n"), 0o644))
+}
+
+// A process that runs another program is known by the new name at once, whoever
+// says so first: the notice, that some notice was lost, or a request of its
+// main thread. The last is what there is in the modes that get no notices.
+func TestProcessNameAfterExec(t *testing.T) {
+	const pid, worker = 100, 101
+	for _, tc := range []struct {
+		name string
+		mode ProbeMode
+		told func(p *Pipeline, tracer *MockTracer)
+	}{
+		{"notice", ProbeModeAuto, func(_ *Pipeline, tracer *MockTracer) { tracer.InjectExec(pid) }},
+		{"notice_was_lost", ProbeModeAuto, func(_ *Pipeline, tracer *MockTracer) { tracer.InjectExecLoss(1) }},
+		{"request_of_the_main_thread", ProbeModeHTTP, func(p *Pipeline, _ *MockTracer) {
+			assert.Equal(t, "sleep", p.processName(pid, pid, "sleep"))
+		}},
+		{"nobody", ProbeModeHTTP, func(p *Pipeline, _ *MockTracer) {
+			assert.Equal(t, "sh", p.processName(pid, worker, "pool-1"), "not read for each request")
+			p.procNames[pid] = procName{name: "sh", at: time.Now().Add(-procNameFresh)}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tracer := NewMockTracer()
+			p := NewPipelineWithTracer(tracer, NewMockLibraryFinder(), PipelineConfig{Mode: tc.mode})
+			processes := namedProcesses(t.TempDir())
+			p.procRoot = string(processes)
+			require.NoError(t, p.Start())
+			defer p.Stop()
+
+			processes.set(t, pid, "sh")
+			require.Equal(t, "sh", p.processName(pid, worker, "pool-1"))
+			processes.set(t, pid, "sleep") // the same process, another program
+			tc.told(p, tracer)
+			for thread := range uint32(3) {
+				assert.Equal(t, "sleep", p.processName(pid, worker+thread, "pool-1"))
+			}
+			assert.Equal(t, "sleep", p.processName(pid, pid, "sleep"))
+		})
+	}
+}
+
+// The request of the program before is reported late, when the process runs the
+// next one. It has the name of the program that made it, and the later requests
+// have theirs.
+func TestProcessNameOfALateRequest(t *testing.T) {
+	const pid, worker = 100, 101
+	p, _ := NewPipelineWithMock(PipelineConfig{})
+	processes := namedProcesses(t.TempDir())
+	p.procRoot = string(processes)
+	processes.set(t, pid, "sleep")
+	require.Equal(t, "sleep", p.processName(pid, worker, "pool-1"))
+	assert.Equal(t, "sh", p.processName(pid, pid, "sh"))
+	assert.Equal(t, "sleep", p.processName(pid, worker, "pool-1"))
+}
+
+// The last requests of a process are often reported when it is gone. The threads
+// that made them still have its name.
+func TestProcessNameOfOneThatIsGone(t *testing.T) {
+	const pid, worker = 100, 101
+	p, _ := NewPipelineWithMock(PipelineConfig{})
+	processes := namedProcesses(t.TempDir())
+	p.procRoot = string(processes)
+	processes.set(t, pid, "java")
+	require.Equal(t, "java", p.processName(pid, worker, "pool-1"))
+	require.NoError(t, os.RemoveAll(filepath.Join(string(processes), fmt.Sprint(pid))))
+	p.procNames[pid] = procName{name: "java", at: time.Now().Add(-2 * procNameFresh)}
+	assert.Equal(t, "java", p.processName(pid, worker, "pool-1"))
+	p.procNames[pid] = procName{name: "java", at: time.Now().Add(-procNameKept)}
+	assert.Equal(t, "pool-1", p.processName(pid, worker, "pool-1"), "too long ago to be the same process")
 }
 
 // benchmarkPipeline starts a pipeline and returns what gives it one request, as

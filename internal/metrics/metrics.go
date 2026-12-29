@@ -42,14 +42,15 @@ type labelSet struct {
 	bucket   string // the value of that label, if there is one
 }
 
-// defaultMaxLabelSets is how many different sets of labels requests can have.
-// Each takes some 3 kB of memory, and as much of every scrape. Clients are
-// told apart by the names of their processes, which anybody can choose.
+// defaultMaxLabelSets is how many different sets of labels there can be before
+// new values of unboundedLabels are no longer kept. Each takes some 3 kB of
+// memory, and as much of every scrape. Clients are told apart by the names of
+// their processes, which anybody can choose.
 const defaultMaxLabelSets = 10000
 
 // otherValue takes the place of the values of unboundedLabels in what comes
 // after maxLabelSets has been reached. Operations, and the labels of targets,
-// are as many as they are.
+// are as many as they are, and still add sets then.
 const otherValue = "other"
 
 var unboundedLabels = []string{"comm", "bucket", "endpoint"}
@@ -264,8 +265,9 @@ func (m *Metrics) labelSet(labels prometheus.Labels) *labelSet {
 	if len(m.sets) >= m.maxLabelSets {
 		if !m.full {
 			m.full = true
-			event.Messagef("warning: the metrics have %d different sets of labels, and get no more: "+
-				"clients that are new from here on, and buckets and endpoints where those labels are on, are counted as %q",
+			event.Messagef("warning: the metrics have %d different sets of labels. "+
+				"Clients that are new from here on, and buckets and endpoints where those labels are on, are counted as %q. "+
+				"New operations and new values of the targets' labels still add sets",
 				len(m.sets), otherValue)
 		}
 		for i, name := range m.labelNames {

@@ -4,9 +4,14 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
+	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -507,4 +512,132 @@ func TestRunFailsWhenTheMetricsPortIsTaken(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "cannot listen on "+taken.Addr().String())
 	assert.Contains(t, err.Error(), "prom_exporter_port")
+}
+
+// Debug output is about what is reported. The requests of others are not to be
+// read in it, nor the reason that they are none of ours.
+func TestDebugOutputKeepsToTheFilters(t *testing.T) {
+	r := &Runner{watch: map[string]bool{"aws": true}, minLatencyMs: 5}
+	r.debug.Store(true)
+	send := func(process, bucket, endpoint string, latency float64) string {
+		return captureStderr(t, func() {
+			require.NoError(t, r.handleEvent(&event.S3Event{
+				PID: 42, Comm: process, Process: process, ClientType: process, Method: "GET", Operation: "GET_OBJECT",
+				Bucket: bucket, Endpoint: endpoint, IsS3Traffic: endpoint == "s3.example.com", LatencyMs: latency,
+			}))
+		})
+	}
+	assert.Empty(t, send("java", "other-client", "s3.example.com", 10), "not watched")
+	assert.Empty(t, send("aws", "too-fast", "s3.example.com", 1), "too fast")
+	assert.Empty(t, send("aws", "not-s3", "metrics.example.com", 10), "not S3")
+	got := send("aws", "ours", "s3.example.com", 10)
+	for _, want := range []string{"[DEBUG]", "pid=42", "op=GET_OBJECT", "bucket=ours", "endpoint=s3.example.com", "latency=10.00ms"} {
+		assert.Contains(t, got, want)
+	}
+}
+
+// Targets that come through a pipe, as with --targets <(...), are read once.
+// Nobody is waited for if it has no other end.
+func TestTargetsFromAPipe(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("Go can wait for a pipe that is opened like this on Linux only")
+	}
+	path := filepath.Join(t.TempDir(), "targets")
+	require.NoError(t, syscall.Mkfifo(path, 0o600))
+	start := func() (*Runner, string) {
+		cfg := DefaultConfig()
+		cfg.EnableLogging = false
+		cfg.TargetsPath = path
+		var r *Runner
+		stderr := captureStderr(t, func() {
+			done := make(chan error, 1)
+			go func() {
+				var err error
+				r, err = New(cfg)
+				done <- err
+			}()
+			select {
+			case err := <-done:
+				require.NoError(t, err)
+			case <-time.After(5 * time.Second):
+				t.Fatal("still waiting")
+			}
+		})
+		t.Cleanup(func() { r.Close() })
+		return r, stderr
+	}
+
+	r, stderr := start()
+	assert.Empty(t, r.Targets())
+	assert.Equal(t, "warning: no targets came from "+path+"\n", stderr)
+
+	pipe, err := os.OpenFile(path, os.O_RDWR, 0) // both ends, so that it is not waited for
+	require.NoError(t, err)
+	go func() {
+		time.Sleep(20 * time.Millisecond) // the reader is there first
+		pipe.WriteString(targetsYAML("aws", "ops"))
+		pipe.Close()
+	}()
+	r, stderr = start()
+	require.Len(t, r.Targets(), 1)
+	assert.Equal(t, "own", r.Targets()[0].ID)
+	assert.Empty(t, stderr)
+	assert.Nil(t, r.configWatcher)
+}
+
+// A process that is watched runs another program, which is not. Its requests are
+// not reported any more, in whatever thread they are made.
+func TestWatchedProcessRunsAnotherProgram(t *testing.T) {
+	ownComm(t) // needs /proc
+	for _, mode := range []string{"auto", "http"} {
+		t.Run(mode, func(t *testing.T) {
+			child := exec.Command("sh", "-c", "read line; exec sleep 60")
+			stdin, err := child.StdinPipe()
+			require.NoError(t, err)
+			require.NoError(t, child.Start())
+			defer func() { _ = child.Process.Kill(); _ = child.Wait() }()
+			pid := uint32(child.Process.Pid)
+			comm := func() string {
+				b, _ := os.ReadFile(fmt.Sprintf("/proc/%d/comm", pid))
+				return strings.TrimSpace(string(b))
+			}
+			require.Eventually(t, func() bool { return comm() == "sh" }, 5*time.Second, time.Millisecond)
+
+			cfg := DefaultConfig()
+			cfg.EnableLogging = false
+			cfg.Mode = mode
+			cfg.WatchProcesses = []string{"sh"}
+			r, err := New(cfg)
+			require.NoError(t, err)
+			defer r.Close()
+			tracer, out, stop := startRunner(t, r)
+			send := func(pid, tid uint32, comm string) {
+				request := s3Request(time.Second, "200 OK")
+				request.PID, request.TID = pid, tid
+				clear(request.Comm[:])
+				copy(request.Comm[:], comm)
+				tracer.InjectEvent(request)
+			}
+
+			send(pid, pid, "sh")
+			send(pid, pid+1, "worker")
+			require.Eventually(t, func() bool { return len(out.Lines()) == 2 }, 5*time.Second, time.Millisecond)
+
+			_, err = fmt.Fprintln(stdin)
+			require.NoError(t, err)
+			require.Eventually(t, func() bool { return comm() == "sleep" }, 5*time.Second, time.Millisecond)
+			if mode == "auto" {
+				tracer.InjectExec(pid)
+			} else {
+				send(pid, pid, "sleep") // no notices in this mode
+			}
+			send(pid, pid+1, "worker")
+			send(pid, pid, "sleep")
+			send(1<<30, 1<<30, "sh") // reported after them if they are
+			require.Eventually(t, func() bool { return len(out.Lines()) >= 3 }, 5*time.Second, time.Millisecond)
+			require.NoError(t, stop())
+			assert.Len(t, out.Lines(), 3, out.String())
+			assert.Contains(t, out.Lines()[2], fmt.Sprint(1<<30))
+		})
+	}
 }

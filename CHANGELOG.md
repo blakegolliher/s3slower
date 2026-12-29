@@ -5,11 +5,28 @@
 ### Security
 
 - **A build from source with an older Go now gets Go 1.26.12.** `go.mod` named 1.24.7, whose standard library has 32 known vulnerabilities in code that S3Slower can reach, most of them in HTTP, TLS and certificates. The packages of 3.0.0 were built with 1.26.12 and do not have them.
-- **`cilium/ebpf`, which loads the BPF programs, is 0.22 instead of 0.20.** This fixes [GO-2026-6238](https://pkg.go.dev/vuln/GO-2026-6238), an integer overflow in how it reads BTF, the kernel's description of its types. S3Slower does not read the kernel's, only that of its own programs. The BPF programs themselves are the same as in 3.0.0.
+- **`cilium/ebpf`, which loads the BPF programs, is 0.22 instead of 0.20.** This fixes [GO-2026-6238](https://pkg.go.dev/vuln/GO-2026-6238), an integer overflow in how it reads BTF, the kernel's description of its types. S3Slower does not read the kernel's, only that of its own programs.
 
 ### Changed
 
 - Building takes Go 1.25 or later, which `cilium/ebpf` 0.22 requires. It was 1.24.
+- `tid` in the JSON output is the thread that sent the request, as `comm` is its name. It was the thread that read the response, which can be another.
+- With `--debug`, only the requests that are reported are printed. Those of processes that `--watch` leaves out were there as well, with bucket and endpoint.
+
+### Fixed
+
+- **The latency and the size of a response that came in several reads could be wrong.** If the first read had less than 16 bytes, the latency was the time until a later one, and `--min-latency` let the request through although it was faster. If the first read had the status line but not `Content-Length`, the size was 0. The latency is now always the time until the first byte, and a request is reported when all headers of the response are there. The body is not waited for.
+- **An upload could be reported as the request that its content looks like.** This took an upload with more than 2 KB of headers whose content begins like an HTTP request. The operation, the bucket and the key were then those in the content.
+- **`pid: 0.5` in the config file had every process traced.** The fraction was cut off, and 0 is every process. The settings that are whole numbers now refuse a fraction, with their name and line, at the start and when the file is read again.
+- **`--watch ""` reported every process**, as with a variable that is not set. S3Slower does not start now if there is no name in it.
+- **A process that ran another program kept its old name for up to 30 seconds**, in the output, in the metrics and for `--watch`. It has the new one with its first request now. Only where S3Slower is not told of program starts, as with `--mode http`, can requests of its other threads have the old name for a second more.
+- **S3Slower did not end if a pipe had taken the place of its config or targets file.** It waited for somebody to write to it. Only regular files are read again now.
+- `targets:` with nothing after it, as while the file is being edited, removed all targets. Only `targets: []` does now.
+- **The logger could delete a log or a file that was not its own.** `s3slower run` without a config file could continue a log of the service that had just been closed, and removed it later. And a file that was given the name of a log that had been moved away was removed in its place.
+- The `top` view could still draw once more after S3Slower had given up on a terminal that was stuck.
+- Built with Go 1.27, S3Slower gave up on a Go program for good if it could not be read once.
+- The README and the warning said that there are at most 10,000 sets of labels in the metrics. That is the limit for clients, buckets and endpoints. The operations and the labels of targets are kept past it.
+- The README did not say that a response is missed if a thread was already waiting for it when another thread sent the request.
 
 ## 3.0.0
 

@@ -154,7 +154,7 @@ func TestParseStatusCode(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			event := NewS3Event()
-			event.ParseStatusCode(tt.data, nil)
+			event.ParseStatusCode(tt.data)
 
 			assert.Equal(t, tt.wantStatus, event.StatusCode)
 			assert.Equal(t, tt.wantIsError, event.IsError)
@@ -260,7 +260,7 @@ func TestPayloadSizesAndRange(t *testing.T) {
 		e.RequestSize = headWrite
 		e.ResponseSize = respRead
 		e.ParseFromRaw([]byte(req), nil)
-		e.ParseStatusCode([]byte(resp), nil)
+		e.ParseStatusCode([]byte(resp))
 		return e
 	}
 
@@ -308,34 +308,6 @@ func TestPayloadSizesAndRange(t *testing.T) {
 		resp := "HTTP/1.1 204 No Content\r\nx-amz-request-id: abc\r\n\r\n"
 		e := newEvent("DELETE /b/k HTTP/1.1\r\nHost: h\r\n\r\n", uint64(len(resp)), resp)
 		assert.Equal(t, uint64(0), e.ResponseSize)
-	})
-}
-
-// TestParseStatusCode_EarlyBytes tests recovering the status of a response
-// whose status line the client read byte by byte.
-func TestParseStatusCode_EarlyBytes(t *testing.T) {
-	headers := "x-amz-request-id: 1\r\nContent-Length: 243\r\n\r\n<?xml"
-
-	t.Run("final_status_from_early_bytes", func(t *testing.T) {
-		e := NewS3Event()
-		e.Method = "PUT"
-		e.ResponseSize = uint64(len(headers))
-		e.ParseStatusCode([]byte(headers), []byte("HTTP/1.1 503 Slo"))
-		assert.Equal(t, 503, e.StatusCode)
-		assert.True(t, e.IsError)
-		assert.Equal(t, uint64(243), e.ResponseSize)
-	})
-
-	t.Run("interim_100_in_early_bytes_ignored", func(t *testing.T) {
-		e := NewS3Event()
-		e.ParseStatusCode([]byte(headers), []byte("HTTP/1.1 100 Con"))
-		assert.Equal(t, 0, e.StatusCode)
-	})
-
-	t.Run("final_read_wins_over_early_bytes", func(t *testing.T) {
-		e := NewS3Event()
-		e.ParseStatusCode([]byte("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"), []byte("HTTP/1.1 100 Con"))
-		assert.Equal(t, 200, e.StatusCode)
 	})
 }
 
@@ -554,7 +526,7 @@ func TestResponsesWithoutABody(t *testing.T) {
 		e := S3Event{Method: tc.method}
 		raw := []byte("HTTP/1.1 " + tc.status + "\r\nContent-Length: 1073741824\r\n\r\n")
 		e.ResponseSize = uint64(len(raw))
-		e.ParseStatusCode(raw, nil)
+		e.ParseStatusCode(raw)
 		assert.Equal(t, tc.want, e.ResponseSize, "%s %s", tc.method, tc.status)
 	}
 }
@@ -576,7 +548,7 @@ func TestResponseSizeWithoutALength(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			e := S3Event{Method: "GET", ResponseSize: read}
-			e.ParseStatusCode([]byte(tc.data), nil)
+			e.ParseStatusCode([]byte(tc.data))
 			assert.Equal(t, tc.want, e.ResponseSize)
 		})
 	}
@@ -622,31 +594,6 @@ func TestRequestSizeOfAPartialHead(t *testing.T) {
 		e := S3Event{RequestSize: write}
 		e.ParseFromRaw(head, nil)
 		assert.Equal(t, want, e.RequestSize)
-	}
-}
-
-// All of a short status line fits in the early bytes, with its end or without
-// the last byte of that.
-func TestEarlyBytesWithTheWholeStatusLine(t *testing.T) {
-	data := []byte("Content-Length: 243\r\n\r\n<Error>")
-	for _, early := range []string{"HTTP/1.1 403 \r\n", "HTTP/1.1 403 No\r\n", "HTTP/1.1 403 Not\r", "HTTP/1.1 403 For"} {
-		e := S3Event{Method: "PUT", ResponseSize: uint64(len(data))}
-		e.ParseStatusCode(data, []byte(early))
-		assert.Equal(t, 403, e.StatusCode, "%q", early)
-		assert.Equal(t, uint64(243), e.ResponseSize, "%q", early)
-	}
-}
-
-// While there is room for more early bytes none are missing: what was read next
-// goes on where they end.
-func TestStatusLineCutBetweenReads(t *testing.T) {
-	const response = "HTTP/1.1 403 Forbidden\r\nContent-Length: 243\r\n\r\n<Error>"
-	for cut := 1; cut < earlyMax; cut++ {
-		data := response[cut:]
-		e := S3Event{Method: "PUT", ResponseSize: uint64(len(data))}
-		e.ParseStatusCode([]byte(data), []byte(response[:cut]))
-		assert.Equal(t, 403, e.StatusCode, "cut at %d", cut)
-		assert.Equal(t, uint64(243), e.ResponseSize, "cut at %d", cut)
 	}
 }
 

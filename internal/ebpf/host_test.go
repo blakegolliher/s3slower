@@ -145,6 +145,16 @@ func (c conn) read(data string) []*event.S3Event {
 	return c.do("%s %d 1 %d %s", c.recv, testPID, c.id, toHex([]string{data}))
 }
 
+// end is a read that finds the connection ended.
+func (c conn) end() []*event.S3Event {
+	c.t.Helper()
+	if c.recv == "go_read" {
+		c.do("go_read_enter %d 77 %d", testPID, c.id)
+		return c.do("go_read_return %d 77 %d -0", testPID, c.id)
+	}
+	return c.do("%s %d 1 %d -0", c.recv, testPID, c.id)
+}
+
 func (h *host) at(us int) { h.do("time %d", us) }
 
 // eachTransport runs a test for each way of using a connection.
@@ -263,23 +273,215 @@ func TestInterimResponses(t *testing.T) {
 	})
 }
 
-// A response may be cut anywhere between two reads. The status comes out all
-// the same.
+// A response may be cut anywhere between two reads, and the rest of it can take
+// its time. One request is reported, with what the whole response says and the
+// time until its first byte:
+//
+//	 1 ms  the request is sent
+//	 3 ms  the first part of the response is read
+//	10 ms  the rest is
+//
+// The final response begins with the first part or, if that ends in the interim
+// one or right behind it, with the rest.
 func TestResponseCutAnywhere(t *testing.T) {
+	bodyless := "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+	for name, response := range map[string]struct {
+		before, final string
+		status        int
+		received      uint64
+	}{
+		"200":           {"", final, 200, 7},
+		"200_after_100": {interim, final, 200, 7},
+		"200_after_103": {earlyHints(60), final, 200, 7},
+		"200_empty":     {"", bodyless, 200, 0},
+		"204":           {"", noContent, 204, 0},
+		"204_after_100": {interim, noContent, 204, 0},
+		"403_after_100": {interim, rejection, 403, 7},
+	} {
+		t.Run(name, func(t *testing.T) {
+			eachTransport(t, func(t *testing.T, c conn) {
+				stream := response.before + response.final
+				headEnd := len(response.before) + strings.Index(response.final, "\r\n\r\n") + 4
+				for cut := 1; cut <= len(stream); cut++ {
+					c.at(1000)
+					c.write(putHead)
+					c.at(3000)
+					first := c.read(stream[:cut])
+					c.at(10_000)
+					var rest []*event.S3Event
+					if cut < len(stream) {
+						rest = c.read(stream[cut:])
+					}
+					want := summary{"PUT_OBJECT", response.status, 2 * time.Millisecond, response.received}
+					if cut <= len(response.before) {
+						want.Latency = 9 * time.Millisecond
+					}
+					// The body is not waited for.
+					if cut >= headEnd {
+						assert.Equal(t, []summary{want}, summaries(first), "cut at %d", cut)
+						assert.Empty(t, summaries(rest), "cut at %d", cut)
+					} else {
+						assert.Empty(t, summaries(first), "cut at %d", cut)
+						assert.Equal(t, []summary{want}, summaries(rest), "cut at %d", cut)
+					}
+					followedByAGet(t, c)
+				}
+			})
+		})
+	}
+}
+
+// The least latency is compared with the time until the first byte as well:
+// that the rest took longer does not make a request a slow one.
+func TestLeastLatencyOfASplitResponse(t *testing.T) {
 	eachTransport(t, func(t *testing.T, c conn) {
-		stream := interim + final
-		for cut := 1; cut < len(stream); cut++ {
-			c.at(1000)
-			c.write(putHead)
-			c.at(3000)
-			events := append(c.read(stream[:cut]), c.read(stream[cut:])...)
-			require.Len(t, events, 1, "cut at %d", cut)
-			assert.Equal(t, "PUT_OBJECT", string(events[0].Operation))
-			assert.Equal(t, uint64(2000), events[0].LatencyUs)
-			assert.Equal(t, 200, events[0].StatusCode, "cut at %d", cut)
-			followedByAGet(t, c)
+		c.do("config %d %d", configMinLatencyUs, 5000)
+		defer c.do("config %d 0", configMinLatencyUs)
+		for _, cut := range []int{1, 9, 12, 17, 40, len(final)} {
+			for _, tc := range []struct {
+				firstByte int // ms after the request
+				want      []summary
+			}{
+				{1, nil},
+				{4, nil},
+				{5, []summary{{"GET_OBJECT", 200, 5 * time.Millisecond, 7}}},
+				{6, []summary{{"GET_OBJECT", 200, 6 * time.Millisecond, 7}}},
+			} {
+				c.at(1000)
+				c.write(getHead)
+				c.at(1000 + tc.firstByte*1000)
+				events := c.read(final[:cut])
+				c.at(100_000)
+				if cut < len(final) {
+					events = append(events, c.read(final[cut:])...)
+				}
+				assert.Equal(t, tc.want, summaries(events), "cut at %d, first byte after %d ms", cut, tc.firstByte)
+				assert.Empty(t, c.pending())
+			}
 		}
 	})
+}
+
+// The head of a response does not have to come to its end. What has come of it
+// is reported, once, when nothing more can.
+func TestResponseHeadWithoutItsEnd(t *testing.T) {
+	const line, length = "HTTP/1.1 200 OK\r\n", "Content-Length: 7\r\n"
+	eachTransport(t, func(t *testing.T, c conn) {
+		begin := func(parts ...string) {
+			t.Helper()
+			c.at(1000)
+			c.write(getHead)
+			c.at(3000)
+			for _, part := range parts {
+				assert.Empty(t, c.read(part))
+				c.at(8000)
+			}
+		}
+		read := []summary{{"GET_OBJECT", 200, 2 * time.Millisecond, 7}}
+		unknownLength := []summary{{"GET_OBJECT", 200, 2 * time.Millisecond, 0}}
+		renew := func() []*event.S3Event { return c.do("%s %d 1 %d", c.renew, testPID, c.id) }
+
+		t.Run("connection_is_closed", func(t *testing.T) {
+			begin(line, length)
+			assert.Equal(t, read, summaries(renew()))
+			begin(line[:12])
+			assert.Equal(t, unknownLength, summaries(renew()))
+			assert.Empty(t, renew(), "again")
+		})
+		t.Run("end_of_input", func(t *testing.T) {
+			if c.recv == "ssl_read_ex" {
+				t.Skip("the function does not tell the end from a failure")
+			}
+			begin(line, length)
+			assert.Equal(t, read, summaries(c.end()))
+			begin(line[:11])
+			assert.Empty(t, c.end(), "no status")
+			assert.Empty(t, renew())
+			begin()
+			assert.Empty(t, c.end(), "no response")
+			assert.Empty(t, renew())
+		})
+		t.Run("next_request", func(t *testing.T) {
+			begin(line, length)
+			c.at(500_000)
+			assert.Equal(t, read, summaries(c.write(getHead)))
+			c.at(500_300)
+			assert.Equal(t, []summary{{"GET_OBJECT", 200, 300 * time.Microsecond, 7}}, summaries(c.read(final)))
+		})
+		t.Run("too_long", func(t *testing.T) {
+			// Only so much of a head is kept, in one read or in several. What
+			// is past it is not looked for.
+			long := line + length + strings.Repeat("x-amz-meta-a: 0123456789\r\n", 100)
+			begin(long[:300], long[300:767])
+			assert.Equal(t, read, summaries(c.read(long[767:800])))
+			begin(long[:700])
+			assert.Equal(t, read, summaries(c.read(long[700:])))
+			begin()
+			assert.Equal(t, read, summaries(c.read(long)))
+			begin()
+			late := line + strings.Repeat("x-amz-meta-a: 0123456789\r\n", 30) + length + "\r\npayload"
+			assert.Equal(t, unknownLength, summaries(c.read(late)))
+		})
+		t.Run("no_status", func(t *testing.T) {
+			begin(line[:11])
+			assert.Empty(t, renew())
+			begin(interim[:20])
+			assert.Empty(t, renew(), "an interim response is none")
+		})
+		followedByAGet(t, c)
+	})
+}
+
+// A read of no bytes returns 0 as well, and is not the end.
+func TestReadOfNothing(t *testing.T) {
+	h := newHost(t)
+	for _, l := range transports[:5] {
+		c := conn{h, l, 5}
+		c.at(1000)
+		c.write(getHead)
+		c.at(3000)
+		assert.Empty(t, c.read(final[:20]))
+		assert.Empty(t, c.do("%s %d 1 %d", c.recv, testPID, c.id))
+		assert.Equal(t, []summary{{"GET_OBJECT", 200, 2 * time.Millisecond, 7}}, summaries(c.read(final[20:])))
+	}
+}
+
+// Of a read into several buffers the first is looked at. What went into the
+// others is missing from the head.
+func TestResponseHeadInSeveralBuffers(t *testing.T) {
+	h := newHost(t)
+	for _, l := range transports[2:4] {
+		c := conn{h, l, 5}
+		into := func(parts ...string) []*event.S3Event {
+			return c.do("%s %d 1 %d %s", c.recv, testPID, c.id, toHex(parts))
+		}
+		start := func() { c.at(1000); c.write(getHead); c.at(3000) }
+		head := final[:strings.Index(final, "payload")]
+
+		start()
+		assert.Equal(t, []summary{{"GET_OBJECT", 200, 2 * time.Millisecond, 7}}, summaries(into(head, "payload")))
+		start()
+		assert.Equal(t, []summary{{"GET_OBJECT", 200, 2 * time.Millisecond, 0}}, summaries(into(final[:20], final[20:])))
+		// The status is not to be put together from bytes that do not belong
+		// together.
+		start()
+		assert.Empty(t, into(final[:9], final[9:]))
+		assert.Equal(t, []int{0}, statuses(c.read("404 is a number in this object")))
+		assert.Empty(t, h.pending())
+	}
+}
+
+// The name that a request has is that of the thread that sent it, and so is the
+// number. Another one may read the response.
+func TestThreadOfARequest(t *testing.T) {
+	h := newHost(t)
+	for _, l := range transports[:9] {
+		h.do("%s %d 21 5 %s", l.send, testPID, toHex([]string{getHead}))
+		events := h.do("%s %d 22 5 %s", l.recv, testPID, toHex([]string{final}))
+		require.Len(t, events, 1, l.name)
+		assert.Equal(t, uint32(testPID), events[0].PID)
+		assert.Equal(t, uint32(21), events[0].TID)
+	}
 }
 
 // botocore reads the line of a response to Expect: 100-continue a byte at a
@@ -323,7 +525,25 @@ func TestResponsePeekedAt(t *testing.T) {
 			assert.Empty(t, c.read(interim), "peeked at %d", peek)
 			c.at(3000)
 			assert.Equal(t, []summary{{"PUT_OBJECT", 200, 2 * time.Millisecond, 7}}, summaries(c.read(final)), "peeked at %d", peek)
+
+			// At the final response, whose first byte has come then.
+			c.at(1000)
+			c.write(getHead)
+			c.at(2000)
+			assert.Empty(t, c.read(final[:peek]), "peeked at %d", peek)
+			c.at(9000)
+			assert.Equal(t, []summary{{"GET_OBJECT", 200, time.Millisecond, 7}}, summaries(c.read(final)), "peeked at %d", peek)
 		}
+
+		// A header with such a value, which is cut in front of it.
+		const via = "HTTP/1.1 200 OK\r\nVia: "
+		c.at(1000)
+		c.write(getHead)
+		c.at(2000)
+		assert.Empty(t, c.read(via))
+		assert.Equal(t, []summary{{"GET_OBJECT", 200, time.Millisecond, 7}},
+			summaries(c.read("HTTP/1.1 cache\r\nContent-Length: 7\r\n\r\npayload")))
+		assert.Equal(t, uint32(len(via)+44), c.raw[len(c.raw)-1].RespSize)
 	})
 }
 
@@ -371,6 +591,112 @@ func TestBodyThatLooksLikeARequest(t *testing.T) {
 			assert.Equal(t, []summary{{"PUT_OBJECT", 200, 4 * time.Millisecond, 7}}, summaries(c.read(final)), body)
 			followedByAGet(t, c)
 		}
+	})
+}
+
+// longPut is the head of an upload of bodySize bytes with a size of its own.
+// Content-Length ends lengthAt bytes from its start.
+func longPut(t *testing.T, size, lengthAt, bodySize int) string {
+	t.Helper()
+	const start = "PUT /b/k HTTP/1.1\r\nHost: 10.0.0.1:9000\r\nx-amz-date: 20260101T000000Z\r\n"
+	field := fmt.Sprintf("Content-Length: %d", bodySize)
+	fill := func(n int) string { // a header of n bytes, with its end
+		if n == 0 {
+			return ""
+		}
+		const name = "x-amz-meta-a: "
+		require.Greater(t, n, len(name)+2)
+		return name + strings.Repeat("x", n-len(name)-2) + "\r\n"
+	}
+	head := start + fill(lengthAt-len(start)-len(field)) + field + "\r\n"
+	head += fill(size-len(head)-2) + "\r\n"
+	require.Len(t, head, size)
+	return head
+}
+
+// The head of an upload can be longer than what is captured of it. The body is
+// still told from the next request, for as long as the length says.
+func TestBodyAfterALongHead(t *testing.T) {
+	const captured = len(RawEvent{}.Data)
+	eachTransport(t, func(t *testing.T, c conn) {
+		put := func(size uint64) summary { return summary{"PUT_OBJECT", 200, 4 * time.Millisecond, size} }
+		for _, tc := range []struct {
+			name           string
+			size, lengthAt int
+		}{
+			{"all_captured_but_one", captured - 1, 200},
+			{"all_captured", captured, 200},
+			{"end_is_cut", captured + 1, 200},
+			{"end_is_cut_in_the_middle", captured + 2, 200},
+			{"end_is_not_captured", captured + 4, 200},
+			{"longer", captured + 75, 200},
+			{"much_longer", 3 * captured, 200},
+			{"length_at_the_end_of_the_capture", captured + 200, captured - 1},
+			{"length_is_the_end_of_the_capture", captured + 200, captured},
+			{"last_digit_is_cut", captured + 200, captured + 1},
+		} {
+			body := getHead // a request that is an object like any other
+			head := longPut(t, tc.size, tc.lengthAt, len(body))
+
+			c.at(1000)
+			c.write(head)
+			c.at(1500)
+			assert.Empty(t, c.read(interim), tc.name)
+			c.at(2000)
+			assert.Empty(t, c.write(body), tc.name)
+			c.at(5000)
+			events := c.read(final)
+			assert.Equal(t, []summary{put(7)}, summaries(events), tc.name)
+			if len(events) == 1 {
+				assert.Equal(t, "/b/k", events[0].Path, tc.name)
+				assert.True(t, events[0].IsS3Traffic, tc.name)
+				if tc.lengthAt+len("\r\n") <= captured {
+					assert.Equal(t, uint64(len(body)), events[0].RequestSize, tc.name)
+				}
+			}
+			followedByAGet(t, c)
+
+			// Such a request comes in the middle of the body. Of a length that
+			// is cut, only the part that is there is known to come.
+			if tc.lengthAt <= captured {
+				c.at(1000)
+				c.write(longPut(t, tc.size, tc.lengthAt, 3*len(body)))
+				for range 3 {
+					assert.Empty(t, c.write(body), tc.name)
+				}
+				c.at(5000)
+				assert.Equal(t, []summary{put(7)}, summaries(c.read(final)), tc.name)
+				followedByAGet(t, c)
+			}
+
+			// It is refused before the body is sent, which it then is not.
+			c.at(1000)
+			c.write(head)
+			c.at(5000)
+			assert.Equal(t, []summary{{"PUT_OBJECT", 403, 4 * time.Millisecond, 7}}, summaries(c.read(rejection)), tc.name)
+			followedByAGet(t, c)
+
+			// The response was missed. The next request is one.
+			c.at(1000)
+			c.write(head)
+			c.write(body)
+			followedByAGet(t, c)
+			c.at(1000)
+			c.write(head + strings.Repeat("x", len(body)))
+			followedByAGet(t, c)
+			c.at(1000)
+			c.write(longPut(t, tc.size, tc.lengthAt, 0))
+			followedByAGet(t, c)
+		}
+
+		// The head in parts, the first of which is all that is captured. What
+		// is there of it counts.
+		head := longPut(t, 1000, 200, len(getHead))
+		c.at(1000)
+		c.write(head[:990])
+		assert.Empty(t, c.write(getHead)) // sooner than it could be the next
+		c.at(5000)
+		assert.Len(t, c.read(final), 1)
 	})
 }
 
@@ -648,6 +974,35 @@ func TestReadWithoutItsReturn(t *testing.T) {
 			assert.Empty(t, h.pending())
 		})
 	}
+}
+
+// A read that waits when another thread sends the request was entered while
+// there was none, and is not followed. The request is missed: see
+// TestLiveReadThatWasWaiting. The next one is not mistaken for it. In Go
+// programs all reads of TLS connections are followed, since there it is the
+// rule.
+func TestReadThatWasWaiting(t *testing.T) {
+	eachTransport(t, func(t *testing.T, c conn) {
+		if c.recv == "go_read" {
+			c.do("go_read_enter %d 77 %d", testPID, c.id)
+			c.at(1000)
+			c.write(getHead)
+			c.at(2000)
+			events := c.do("go_read_return %d 77 %d %s", testPID, c.id, toHex([]string{final}))
+			assert.Equal(t, []summary{{"GET_OBJECT", 200, time.Millisecond, 7}}, summaries(events))
+			return
+		}
+		if c.recv == "ssl_read_ex" || c.recv == "recvmsg" {
+			t.Skip("the test cannot take these calls in two halves")
+		}
+		c.do("enter_%s %d 17 %d", c.recv, testPID, c.id)
+		c.at(1000)
+		c.write(getHead)
+		c.at(2000)
+		assert.Empty(t, c.do("leave_%s %d 17 %d %s", c.recv, testPID, c.id, toHex([]string{final})))
+		assert.Equal(t, "pending 1", c.pending())
+		followedByAGet(t, c)
+	})
 }
 
 // A plain read inside a TLS read leaves that alone.

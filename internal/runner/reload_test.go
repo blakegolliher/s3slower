@@ -452,7 +452,7 @@ func TestMessagesShowNamesAsText(t *testing.T) {
 		r := &Runner{}
 		r.debug.Store(true)
 		r.onProcessAttach(7, name, &config.TargetConfig{ID: "t"})
-		_ = r.handleEvent(&event.S3Event{Method: "GET", Bucket: name, Endpoint: name, Operation: "UNKNOWN"})
+		_ = r.handleEvent(&event.S3Event{Method: "GET", Bucket: name, Endpoint: name, Operation: "GET_OBJECT", IsS3Traffic: true})
 	})
 	assert.Contains(t, stderr, `Detected S3 client: x\x1b[2J\ny (PID 7, target: t)`)
 	assert.NotContains(t, stderr, "\x1b")

@@ -152,7 +152,7 @@ metrics:
 
 Enable them only if your Prometheus can handle the cardinality of your bucket count. Dashboards that previously used a `hostname` label should switch to `instance`.
 
-Since a client is a process name, and anybody can choose one, there are at most 10,000 different sets of labels. Clients that are new after that, and buckets and endpoints where those labels are on, are counted as `other`, and s3slower prints a warning. The operation, and the labels of your targets, are kept.
+Since a client is a process name, and anybody can choose one, their number is limited. Once there are 10,000 different sets of labels, clients that are new, and buckets and endpoints where those labels are on, are counted as `other`, and s3slower prints a warning. This is not a limit on all sets: the operation and the [labels of your targets](#labels-of-your-own) are kept, so each new combination of those still adds one. Every value that a target's label has had since the start stays in the metrics until s3slower is restarted. Do not give targets a value that is new with every deployment.
 
 **Operations.** `s3_operation` is one of:
 
@@ -162,13 +162,15 @@ Since a client is a process name, and anybody can choose one, there are at most 
 
 A GET with a `Range` header (or a 206 response) is `GET_OBJECT_RANGE`. The operation is that of the bucket and key wherever the bucket was named; see [Bucket in the hostname](#bucket-in-the-hostname) for endpoints of your own. `OBJECT_CONFIG` is a request about an object's settings and not its data: its tags, ACL, retention, legal hold or attributes, or a request to restore it; `BUCKET_CONFIG` is the same for a bucket (`?location`, `?versioning`, `?lifecycle`, ...). A key may end in a slash, as "folder" markers do: a GET of one is a `GET_OBJECT`. A request to S3 that is none of these, such as a `POST` of a form, is `UNKNOWN`.
 
-**What latency means.** For GETs, latency is time to first byte: from the request leaving the client to the first bytes of the response. For PUTs and multipart parts it runs from the request head to the response, so it includes uploading the body; an interim `100 Continue` is not taken for the response. Time the client spends before it writes the request or after it reads the response is not included, so a client's own timing of the same request can read higher. Only HTTP/1.1 is parsed. Byte counters count payload (bodies), not HTTP headers. Two approximations: responses sent with chunked encoding count only the body bytes that arrive with the response head, and a PUT/POST whose request head is larger than the 2 KB capture with no visible Content-Length reports the size of the write that carried the head.
+**What latency means.** For GETs, latency is time to first byte: from the request leaving the client to the first bytes of the response, also if the rest of the response takes longer to come. For PUTs and multipart parts it runs from the request head to the response, so it includes uploading the body; an interim `100 Continue` is not taken for the response. Time the client spends before it writes the request or after it reads the response is not included, so a client's own timing of the same request can read higher. Only HTTP/1.1 is parsed. Byte counters count payload (bodies), not HTTP headers. Two approximations: responses sent with chunked encoding count only the body bytes that arrive with the response head, and a PUT/POST whose request head is larger than the 2 KB capture with no visible Content-Length reports the size of the write that carried the head.
 
 **What is taken for S3.** A request to a hostname of AWS S3 or of one of your `s3_endpoints`, and one to any other host if it has `x-amz-` headers or parameters, as signed requests do; but not a request to another AWS service. Without those marks, a request that looks like an S3 operation is reported if it goes to an IP address, as unsigned requests to storage of your own often do. So an HTTP service that is not S3 and is used by its IP address can show up. Addresses of the host itself, link-local ones (`169.254.169.254` and other metadata services) and those of the clouds' own agents are left out.
 
 **What is not seen.** A request is recognised from its first 2048 bytes. One whose request line and `Host` header do not fit in them is not reported, and not counted as dropped: that takes a very long key (S3 allows 1024 bytes, and each non-ASCII byte is three characters on the wire), or a presigned URL that carries a long session token and a long key.
 
 There is also a limit to how many requests can be waiting for their response at once on a host, 10,240 at most: past it some are not reported, and not counted as dropped. In a test on 128 CPUs none of 4,000 was lost, and half of 9,000 were.
+
+A response is not seen if a thread was already waiting for it, in a blocking read, when another thread sent the request: s3slower follows the reads of a connection only while a request is under way on it. The request is not reported, and not counted as dropped. Clients that write and then read, and those that are told when there is something to read (event loops), are not affected, and neither is HTTPS from Go programs.
 
 Over plain HTTP, a client is not seen that uses `io_uring`, `sendmmsg`, `recvmmsg`, `pwritev2` or `preadv2`, and neither is an x32 program (32-bit pointers on x86-64). With TLS done by the kernel (kTLS, which OpenSSL uses where a program asks for it), the status and the latency can be missing or wrong.
 
@@ -290,7 +292,7 @@ The first target that matches a process counts. Every metric but `s3slower_respo
 | `-p, --port` | Prometheus port | 9000 |
 | `--host` | Address(es) to serve Prometheus metrics on, separated by commas | `::` (every interface) |
 | `--min-latency` | Min latency (ms) to report | 0 |
-| `--watch` | Only report these process names or client labels (e.g. `python3,aws,boto3`) | - |
+| `--watch` | Only report these process names or client labels (e.g. `python3,aws,boto3`); one name at least | - |
 | `--mode` | Probe mode: auto, http, openssl, gnutls, nss, s2n, gotls | auto |
 | `--library` | The TLS library or Go program to trace, with a `--mode` other than auto and http | found by itself |
 | `--output` | Output format: table, top, simple, json, none | table |

@@ -14,6 +14,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -928,4 +929,54 @@ func TestPanicOnAFileIsAnError(t *testing.T) {
 	assert.Nil(t, points)
 	assert.ErrorContains(t, err, "index out of range")
 	assert.NotErrorIs(t, err, errNoGoTLS)
+}
+
+// failingReader is a file on a disk that fails once, at the nth read.
+type failingReader struct {
+	io.ReaderAt
+	reads, nth int
+}
+
+func (r *failingReader) ReadAt(p []byte, off int64) (int, error) {
+	r.reads++
+	if r.reads == r.nth {
+		return 0, &os.PathError{Op: "read", Path: "program", Err: syscall.EIO}
+	}
+	return r.ReaderAt.ReadAt(p, off)
+}
+
+// Whichever read fails, the outcome is that error and nothing said about the
+// program, which is then tried again. It is found the next time.
+func TestReadErrorSaysNothingAboutTheProgram(t *testing.T) {
+	file, err := os.ReadFile(buildGo(t, tlsClientSource, false, "-ldflags=-s -w"))
+	require.NoError(t, err)
+	r := &failingReader{ReaderAt: bytes.NewReader(file)}
+	want, err := findGoTLSIn(r)
+	require.NoError(t, err)
+	require.Greater(t, r.reads, 5)
+
+	failed := 0
+	for nth := 1; nth <= r.reads; nth++ {
+		points, err := findGoTLSIn(&failingReader{ReaderAt: bytes.NewReader(file), nth: nth})
+		if err == nil {
+			// All that can be done without is where a connection is closed.
+			points.Close = want.Close
+			assert.Equal(t, want, points, "read %d", nth)
+			continue
+		}
+		failed++
+		assert.ErrorIs(t, err, syscall.EIO, "read %d", nth)
+		assert.NotErrorIs(t, err, errNoGoTLS, "read %d", nth)
+	}
+	assert.Greater(t, failed, 5)
+}
+
+// What is in a file does not change by trying again.
+func TestFileThatIsNoProgram(t *testing.T) {
+	for _, content := range []string{"", "x", "#!/bin/sh\n", "\x7fELF", strings.Repeat("not a program ", 100)} {
+		_, err := findGoTLSIn(strings.NewReader(content))
+		assert.ErrorIs(t, err, errNoGoTLS, "%.20q", content)
+	}
+	_, err := analyzeGoTLSBinary(filepath.Join(t.TempDir(), "gone"))
+	assert.ErrorIs(t, err, errNoGoTLS)
 }

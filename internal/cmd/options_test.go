@@ -71,6 +71,8 @@ func TestSettingsFromFileAndFlags(t *testing.T) {
 				c.LibraryPath, c.WatchProcesses, c.LogMaxSizeMB = "/lib", []string{"aws", "mc"}, 7
 				c.Debug, c.OutputFormat = true, "json"
 			}},
+		{name: "names_to_watch", args: []string{"--watch", " aws , ,mc,", "--watch", "", "--watch", "s3 tool"},
+			want: func(c *runner.Config) { c.WatchProcesses = []string{"aws", "mc", "s3 tool"} }},
 		{name: "no_log", args: []string{"--no-log"}, want: func(c *runner.Config) { c.EnableLogging = false }},
 		{name: "log_only", args: []string{"--output", "none"}, want: func(c *runner.Config) { c.EnableTerminal = false }},
 		{name: "metrics_only", args: []string{"--output", "none", "--no-log", "--prometheus"},
@@ -186,6 +188,11 @@ func TestCommandLinesThatAreRefused(t *testing.T) {
 		{args: []string{"run", "--host", "[::1"}, want: "invalid --host"},
 		{yaml: "prometheus: {prom_exporter_host: ''}", args: []string{"run"}, want: "prom_exporter_host"},
 		{args: []string{"run", "--min-latency", "-1"}, want: "min-latency"},
+		{args: []string{"run", "--watch", ""}, want: `invalid --watch ""`},
+		{args: []string{"run", "--watch", "  "}, want: "invalid --watch"},
+		{args: []string{"run", "--watch", ","}, want: "invalid --watch"},
+		{args: []string{"run", "--watch", " , ", "--watch", ""}, want: "invalid --watch"},
+		{yaml: "debug: true\npid: 0.5", args: []string{"run"}, want: "line 2: pid: 0.5 is not a whole number"},
 		{args: []string{"run", "--min-latency", tooLong}, want: "invalid --min-latency: a minimum latency of"},
 		{args: []string{"attach"}, want: "--pid is required"},
 		{args: []string{"attach", "--pid", "0"}, want: "invalid --pid 0"},

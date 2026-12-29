@@ -20,12 +20,9 @@ char LICENSE[] SEC("license") = "Dual BSD/GPL";
 // Expect: 100-continue) has little of it to show until a longer read comes.
 // No complete response is shorter.
 #define MIN_RESP_SIZE 16
-// Bytes of the start of a response that are kept when it came in such reads.
-// When a client reads the final status line byte by byte (botocore does when
-// an upload is rejected with 403/503), this is where the status comes from.
-#define EARLY_RESP_SIZE 16
 // Where the first digit of the status is in "HTTP/1.1 NNN".
 #define STATUS_AT 9
+#define STATUS_END (STATUS_AT + 3)
 // Steps taken through one read in search of the final response. Each is an
 // interim response or MAX_RESP_SIZE bytes of one.
 #define MAX_INTERIM_STEPS 32
@@ -51,15 +48,16 @@ struct event_t {
     __u32 actual_resp_bytes;
     __u8 is_partial;  // the start of the response was not seen, nor its status
     __u8 client_type;
-    __u8 early_len;
-    __u8 _pad;
-    char data[MAX_DATA_SIZE];
+    __u8 _pad[2];
+    // In front of data, for the verifier: it adds up the most that a place in
+    // here can be and the most that is copied to it, whatever the two have to
+    // do with each other, and wants there to be so much.
     char resp_data[MAX_RESP_SIZE];
-    char early_resp[EARLY_RESP_SIZE];
+    char data[MAX_DATA_SIZE];
 };
 
 // Where the next bytes of a pending request's response belong.
-#define RESP_HEAD 0     // to a response's head: early has its start, if any has come
+#define RESP_HEAD 0     // to a response's head: resp_data has what has come of it
 #define RESP_INTERIM 1  // to the head of an interim response
 #define RESP_LOST 2     // unknown: an interim response had no end that was found
 
@@ -72,6 +70,9 @@ struct event_t {
 struct req_info_t {
     __u64 start_time;
     __u64 sent;       // bytes the client has written for the request so far
+    __u64 resp_time;  // when the first byte of the response came; 0: not yet
+    __u32 head_size;  // of the request, or less, if data does not have its end
+    __u32 resp_have;  // bytes of the response's head in resp_data (RESP_HEAD)
     __u32 resp_tail;  // the last bytes of the response, to find the end of a head
     __u8 resp_state;
     __u8 _pad[3];
@@ -307,6 +308,14 @@ static __always_inline int is_http_request(const char data[HTTP_CHECK_SIZE]) {
 // and any of them can be cut in two between reads. So each pending request
 // keeps where in its response the client has got to.
 //
+// The latency is the time until the first byte of the final response came. The
+// request is reported once all of that response's head has, since the status
+// and the length are in it, or MAX_RESP_SIZE bytes. The body is not waited for.
+// If no more is to come of the head (the connection ends, or is used for the
+// next request) the request is reported with what there is, provided that this
+// has the status. Of the end of a process nothing is seen, only of that of its
+// connections: with one that is killed at this point the request is lost.
+//
 // This is not a parser of HTTP. It needs to know where a head ends, which is
 // at the first empty line, and the first digit of its status.
 
@@ -320,58 +329,18 @@ static __always_inline int is_response_start(const char *data) {
     return data[0] == 'H' && data[1] == 'T' && data[2] == 'T' && data[3] == 'P' && data[4] == '/';
 }
 
-static __always_inline void next_response(struct req_info_t *req) {
-    req->resp_state = RESP_HEAD;
+// Reports whether resp_data has the status of the final response.
+static __always_inline int has_status(const struct req_info_t *req) {
+    return req->resp_state == RESP_HEAD && req->resp_have >= STATUS_END && is_response_start(req->event.resp_data);
+}
+
+// Has the next bytes taken for the first of what state says.
+static __always_inline void next_response(struct req_info_t *req, __u8 state) {
+    req->resp_state = state;
+    req->resp_have = 0;
     req->resp_tail = 0;
-    req->event.early_len = 0;
-}
-
-// Takes in a read of less than MIN_RESP_SIZE bytes, which are in resp_data.
-// Returns 1 if the head of the final response ended with it.
-static __noinline int take_short_read(struct req_info_t *req, __u32 len) {
-    if (req->resp_state == RESP_LOST)
-        return 0;
-
-    HIDDEN(len);  // or the loop has no other limit, and one the verifier cannot see
-    for (int i = 0; i < MIN_RESP_SIZE - 1; i++) {
-        if (i >= len)
-            break;
-        __u8 c = req->event.resp_data[i];
-        __u32 tail = req->resp_tail << 8 | c;
-        req->resp_tail = tail;
-
-        if (req->resp_state == RESP_HEAD) {
-            __u32 n = req->event.early_len;
-            if (n < EARLY_RESP_SIZE) {
-                req->event.early_resp[n & (EARLY_RESP_SIZE - 1)] = c;
-                req->event.early_len = n + 1;
-            }
-            if (n == STATUS_AT && c == '1' && is_response_start(req->event.early_resp))
-                req->resp_state = RESP_INTERIM;
-        }
-        if (head_ends(tail)) {
-            if (req->resp_state == RESP_HEAD && is_response_start(req->event.early_resp))
-                return 1;
-            next_response(req);
-        }
-    }
-    return 0;
-}
-
-// Reports whether the bytes in resp_data, no less than MIN_RESP_SIZE, begin the
-// head of an interim response or go on with one of which early_resp has the start.
-static __always_inline int begins_interim(struct req_info_t *req) {
-    const char *data = req->event.resp_data;
-    // This comes first: with it, what is in early was a look ahead (MSG_PEEK)
-    // at the same bytes.
-    if (is_response_start(data))
-        return data[STATUS_AT] == '1';
-    __u32 before = req->event.early_len;
-    if (before == 0 || before > STATUS_AT || req->event.early_resp[0] != 'H')
-        return 0;  // no response, or take_short_read has seen the status
-    __u32 status = STATUS_AT - before;
-    HIDDEN(status);
-    return data[status & (MIN_RESP_SIZE - 1)] == '1';
+    req->resp_time = 0;
+    req->event.resp_size = 0;
 }
 
 // ========== Finding the Final Response ==========
@@ -389,19 +358,20 @@ static __always_inline int begins_interim(struct req_info_t *req) {
 // TestKernelAcceptsPrograms shows what a change costs, and
 // validation_test/kernels/run.sh whether other kernels take it.
 
-// Returns the number of bytes up to the end of the head that goes on in the
-// first n bytes of resp_data of the pending request on a connection, or 0 if
-// it does not end there.
-__noinline __u32 find_head_end(__u64 conn, __u32 pid, __u32 kind, __u32 n) {
+// Returns the number of bytes up to the end of the head that goes on in the n
+// bytes of resp_data after the first from, or 0 if it does not end there.
+__noinline __u32 find_head_end(__u64 conn, __u32 pid, __u32 kind, __u32 from, __u32 n) {
     struct conn_key_t key = {.conn = conn, .pid = pid, .kind = kind};
     struct req_info_t *req = bpf_map_lookup_elem(&req_map, &key);
     if (!req)
         return 0;
     __u32 tail = req->resp_tail;
     for (__u32 i = 0; i < MAX_RESP_SIZE; i++) {
-        if (i >= n)
+        __u32 at = from + i;
+        HIDDEN(at);
+        if (i >= n || at >= MAX_RESP_SIZE)
             break;
-        tail = tail << 8 | (__u8)req->event.resp_data[i];
+        tail = tail << 8 | (__u8)req->event.resp_data[at];
         if (head_ends(tail))
             return i + 1;
     }
@@ -409,35 +379,56 @@ __noinline __u32 find_head_end(__u64 conn, __u32 pid, __u32 kind, __u32 n) {
     return 0;
 }
 
-// Looks at the next len bytes, at ptr, that were read from a connection with a
-// pending request, and has the first of them in resp_data then. Returns 0 if
-// the final response begins with them, or with a few bytes that came before.
-// Else returns how many of them are not of the final response, or too few to
-// tell.
-__noinline __u32 skip_interim(__u64 conn, __u32 pid, __u32 kind, __u64 ptr, __u32 len) {
+// Takes in the next len bytes, at ptr, that were read from a connection with a
+// pending request. Returns 0 if that is to be reported now: all of the final
+// response's head is there, or as much as there will be. Else returns how many
+// of the bytes were taken in.
+__noinline __u32 follow_response(__u64 conn, __u32 pid, __u32 kind, __u64 ptr, __u32 len) {
     struct conn_key_t key = {.conn = conn, .pid = pid, .kind = kind};
     struct req_info_t *req = bpf_map_lookup_elem(&req_map, &key);
     if (!req)
         return len;
+    if (req->resp_state != RESP_INTERIM && req->resp_time == 0)
+        req->resp_time = bpf_ktime_get_ns() / 1000;
 
-    __u32 n = AT_MOST(len, MAX_RESP_SIZE);
-    int unreadable = bpf_probe_read_user(req->event.resp_data, n, (const void *)ptr) < 0;
-    if (len < MIN_RESP_SIZE)
-        return !unreadable && take_short_read(req, len) ? 0 : len;
-    if (unreadable || req->resp_state == RESP_LOST)
+    // The bytes go behind those of the same head that came before, which are
+    // fewer than MAX_RESP_SIZE: with so many the request was reported.
+    __u64 from = AT_MOST(req->resp_have, MAX_RESP_SIZE - 1);
+    __u64 room = MAX_RESP_SIZE - from;
+    __u32 n = AT_MOST(len < room ? len : room, MAX_RESP_SIZE);
+    if (bpf_probe_read_user(req->event.resp_data + from, n, (const void *)ptr) < 0)
+        return len < MIN_RESP_SIZE ? len : 0;  // what came before may have a status
+    if (req->resp_state == RESP_LOST) {
+        if (len < MIN_RESP_SIZE)
+            return len;
+        req->event.resp_size = len;
         return 0;  // userspace will see whether there is a status
-
-    if (req->resp_state == RESP_HEAD) {
-        if (!begins_interim(req))
-            return 0;
-        next_response(req);
-        req->resp_state = RESP_INTERIM;
     }
-    __u32 end = find_head_end(key.conn, key.pid, key.kind, n);
-    if (end == 0)
-        return n;
-    next_response(req);
-    return end;
+
+    __u32 have = from + n;
+    const char *head = req->event.resp_data;
+    if (req->resp_state == RESP_HEAD && have > STATUS_AT && head[STATUS_AT] == '1' && is_response_start(head))
+        req->resp_state = RESP_INTERIM;
+
+    __u32 end = find_head_end(key.conn, key.pid, key.kind, from, n);
+    if (req->resp_state == RESP_INTERIM) {
+        req->resp_have = 0;
+        if (end == 0)
+            return n;
+        next_response(req, RESP_HEAD);
+        return end;
+    }
+
+    req->resp_have = have;
+    req->event.resp_size += len;
+    if (is_response_start(head))
+        return end || have >= MAX_RESP_SIZE ? 0 : n;
+    // No response, or its start was missed.
+    if (have >= MIN_RESP_SIZE)
+        return 0;
+    if (end)
+        next_response(req, RESP_HEAD);
+    return end ? end : n;
 }
 
 // ========== Following a Request ==========
@@ -447,9 +438,9 @@ __noinline __u32 skip_interim(__u64 conn, __u32 pid, __u32 kind, __u64 ptr, __u3
 #define CONTENT_LENGTH_HI 0x2a636f6e74656e74ULL
 #define CONTENT_LENGTH_LO 0x2d6c656e6774683aULL
 
-// Looks through the head of the pending request on a connection. Returns 0 if its end was
-// not captured, else the number of bytes up to that and, in the upper half, up
-// to the value of Content-Length (0 if there is none).
+// Looks through the head of the pending request on a connection. Returns the
+// number of bytes up to its end and, in the upper half, up to the value of
+// Content-Length. Either is 0 if it was not captured.
 __noinline __u32 scan_request_head(__u64 conn, __u32 pid, __u32 kind) {
     struct conn_key_t key = {.conn = conn, .pid = pid, .kind = kind};
     struct req_info_t *req = bpf_map_lookup_elem(&req_map, &key);
@@ -478,13 +469,19 @@ __noinline __u32 scan_request_head(__u64 conn, __u32 pid, __u32 kind) {
         HIDDEN(keep);
         length_at = (length_at & keep) | ((i + 1) & ~keep);
     }
-    return 0;
+    return length_at << 16;
 }
 
 // Reports whether the pending request at key was sent to its end, or may have
 // been: a write that looks like a request is then the next one, whose
 // predecessor's response was missed. Before the end it is part of the body,
 // which can hold anything.
+//
+// If the end of the head was not captured, head_size is what the head has at
+// least; and so is a length for the body, of which the last digits may be
+// missing. What is short of that is short of the end. Past it the rest of the
+// body could still be to come, but for no more bytes than the head has that are
+// not known. Without a length there is no telling.
 //
 // sent can be too high, since a write is counted when it begins and the system
 // may take less of it. What looks like a request is then taken for one. It is
@@ -498,8 +495,10 @@ static __always_inline int request_is_sent(struct req_info_t *req, const struct 
         return 1;  // only PUT and POST have a body
     __u32 found = scan_request_head(key->conn, key->pid, key->kind);
     __u32 head_size = found & 0xffff, length_at = found >> 16;
-    if (head_size == 0 || length_at == 0)
-        return 1;  // there is no telling
+    if (length_at == 0)
+        return 1;
+    if (head_size == 0)
+        head_size = req->head_size;
 
     __u64 length = 0;
     for (int i = 0; i < 20; i++) {
@@ -517,10 +516,53 @@ static __always_inline int request_is_sent(struct req_info_t *req, const struct 
     return req->sent >= head_size + length;
 }
 
+// Returns the size of a request's head, which begins with the count bytes at
+// buf, for when its end is not in the MAX_DATA_SIZE of them that are captured.
+// Most clients write the head by itself, and then it is count: the write ends
+// with an empty line. (So can one that has all of the body, which is then
+// waited for once more. As with other mistakes about the end, that matters only
+// if the response is missed.) If it is not known the result is less.
+static __noinline __u32 least_head_size(const char *buf, __u64 count) {
+    if (count <= MAX_DATA_SIZE || count > MAX_READ_SIZE)
+        return AT_MOST(count, MAX_DATA_SIZE);
+    __u32 last = 0;
+    bpf_probe_read_user(&last, sizeof(last), buf + count - sizeof(last));
+    return head_ends(__builtin_bswap32(last)) ? count : MAX_DATA_SIZE;
+}
+
+// Emits the event for a pending request, unless it was too fast to be of
+// interest, then forgets the request.
+static __noinline int complete_request(void *ctx, struct req_info_t *req, const struct conn_key_t *req_key) {
+    struct event_t *event = &req->event;
+    event->latency_us = req->resp_time - req->start_time;
+    if (!should_filter_latency(event->latency_us)) {
+        event->timestamp_us = bpf_ktime_get_ns() / 1000;
+        event->actual_resp_bytes = event->resp_size;
+        event->is_partial = !has_status(req);
+        bpf_perf_event_output(ctx, &events, BPF_F_CURRENT_CPU, event, sizeof(*event));
+    }
+    bpf_map_delete_elem(&req_map, req_key);
+    return 0;
+}
+
+// Forgets the pending request on a connection, if there is one, as nothing more
+// is to come in answer to it. It is reported if it has a status, which is so if
+// the head of the response did not come to its end.
+static __noinline int end_request(void *ctx, const struct conn_key_t *req_key) {
+    struct req_info_t *req = bpf_map_lookup_elem(&req_map, req_key);
+    if (!req)
+        return 0;
+    if (has_status(req))
+        return complete_request(ctx, req, req_key);
+    bpf_map_delete_elem(&req_map, req_key);
+    return 0;
+}
+
 // Records a pending request if buf (count bytes being written, of total in this
 // call) starts an HTTP request. key identifies the connection for the matching
 // read; the event has the lower half of its number.
-static __always_inline int track_request(struct conn_key_t key, const char *buf, __u64 count, __u64 total) {
+static __always_inline int track_request(void *ctx, struct conn_key_t key, const char *buf, __u64 count,
+                                         __u64 total) {
     char check[HTTP_CHECK_SIZE] = {};
     if (bpf_probe_read_user(check, AT_MOST(count, HTTP_CHECK_SIZE), buf) < 0)
         return 0;
@@ -535,6 +577,8 @@ static __always_inline int track_request(struct conn_key_t key, const char *buf,
     }
     if (!starts_request)
         return 0;
+    if (pending)
+        end_request(ctx, &key);
 
     __u64 now = bpf_ktime_get_ns() / 1000;
     __u32 zero = 0;
@@ -549,70 +593,73 @@ static __always_inline int track_request(struct conn_key_t key, const char *buf,
     req->sent = total;
     req->event.req_size = count;
     req->event.fd = key.conn;
+    __u64 pid_tgid = bpf_get_current_pid_tgid();
+    req->event.pid = pid_tgid >> 32;
+    req->event.tid = pid_tgid;  // the thread that comm is the name of
     bpf_get_current_comm(&req->event.comm, sizeof(req->event.comm));
     req->event.client_type = detect_client_type(req->event.comm);
     // Copy only what was written: reading past the end of a short buffer
     // can fault, which zeroes the whole capture.
     bpf_probe_read_user(req->event.data, AT_MOST(count, MAX_DATA_SIZE), buf);
+    if (check[0] == 'P')
+        req->head_size = least_head_size(buf, count);
     return 0;
 }
 
-// Emits the event for a pending request, whose final response has started
-// arriving with the len bytes of which resp_data has the first, then forgets
-// the request.
-static __always_inline int complete_request(void *ctx, struct req_info_t *req, const struct conn_key_t *req_key,
-                                            __u32 len) {
-    __u64 now = bpf_ktime_get_ns() / 1000;
-    __u64 latency_us = now - req->start_time;
-    if (should_filter_latency(latency_us)) {
-        bpf_map_delete_elem(&req_map, req_key);
+// Reports whether what was read begins with the start of a response, though the
+// connection was not at one.
+static __always_inline int starts_over(const struct req_info_t *req, __u64 ptr) {
+    char start[STATUS_END] = {};
+    bpf_probe_read_user(start, sizeof(start), (const void *)ptr);
+    if (!is_response_start(start))
         return 0;
-    }
-
-    struct event_t *event = &req->event;
-    event->timestamp_us = now;
-    event->latency_us = latency_us;
-    __u64 pid_tgid = bpf_get_current_pid_tgid();
-    event->pid = pid_tgid >> 32;
-    event->tid = pid_tgid & 0xFFFFFFFF;
-    event->resp_size = len;
-    event->actual_resp_bytes = len;
-    int seen_before = event->early_len > 0 && event->early_resp[0] == 'H';
-    event->is_partial = !seen_before && !(len >= MIN_RESP_SIZE && is_response_start(event->resp_data));
-
-    bpf_perf_event_output(ctx, &events, BPF_F_CURRENT_CPU, event, sizeof(*event));
-    bpf_map_delete_elem(&req_map, req_key);
-    return 0;
+    if (req->resp_state != RESP_HEAD || req->resp_have < STATUS_END)
+        return 1;
+    // A header can have such a value, and be cut in front of it. That it is
+    // the same response shows in the status.
+    const char *head = req->event.resp_data;
+    return head[STATUS_AT] == start[STATUS_AT] && head[STATUS_AT + 1] == start[STATUS_AT + 1] &&
+           head[STATUS_AT + 2] == start[STATUS_AT + 2] && head[STATUS_AT - 1] == start[STATUS_AT - 1];
 }
 
-// Takes in what a read returned: len bytes at ptr. Reports the request that is
-// pending at req_key if its final response has begun.
-static __noinline int take_response(void *ctx, const struct conn_key_t *req_key, __u64 ptr, __u64 len) {
+// Takes in what a read returned: len bytes, the first got of which are at ptr;
+// none at the end of the connection. Reports the request that is pending at
+// req_key if that was what it waited for.
+static __noinline int take_response(void *ctx, const struct conn_key_t *req_key, __u64 ptr, __u32 got, __u32 len) {
     struct req_info_t *req = bpf_map_lookup_elem(&req_map, req_key);
     if (!req)
         return 0;
+    if (len == 0)
+        return has_status(req) ? complete_request(ctx, req, req_key) : 0;
 
     // A read that begins with a status line begins a response, whatever was
-    // thought to come.
-    __u32 left = len & MAX_READ_SIZE;
-    if (req->resp_state != RESP_HEAD && left >= MIN_RESP_SIZE) {
-        char start[8] = {};
-        bpf_probe_read_user(start, sizeof(start), (const void *)ptr);
-        if (is_response_start(start))
-            next_response(req);
+    // thought to come. It can be one that was looked at before (MSG_PEEK), and
+    // has come then.
+    __u32 left = got & MAX_READ_SIZE;
+    if ((req->resp_state != RESP_HEAD || req->resp_have > 0) && left >= MIN_RESP_SIZE && starts_over(req, ptr)) {
+        __u64 came = req->resp_state == RESP_HEAD ? req->resp_time : 0;
+        next_response(req, RESP_HEAD);
+        req->resp_time = came;
     }
 
     for (int step = 0; step < MAX_INTERIM_STEPS; step++) {
         if (left == 0)
-            return 0;
-        __u32 before = skip_interim(req_key->conn, req_key->pid, req_key->kind, ptr, left);
-        if (before == 0)
-            return complete_request(ctx, req, req_key, left);
-        ptr += before;
-        left = (left - before) & MAX_READ_SIZE;
+            break;
+        __u32 taken = follow_response(req_key->conn, req_key->pid, req_key->kind, ptr, left);
+        if (taken == 0)
+            return complete_request(ctx, req, req_key);
+        ptr += taken;
+        left = (left - taken) & MAX_READ_SIZE;
     }
-    if (left > 0)
-        req->resp_state = RESP_LOST;
+    if (left == 0 && got == len)
+        return 0;
+
+    // The next bytes were not looked at, and what is read later does not go on
+    // from here.
+    if (has_status(req))
+        return complete_request(ctx, req, req_key);
+    if (left > 0 || req->resp_have > 0)
+        next_response(req, RESP_LOST);
     return 0;
 }
 
@@ -630,7 +677,7 @@ int kprobe_sys_write(struct pt_regs *ctx) {
     if (fd < 3 || count == 0)
         return 0;
 
-    return track_request(file_conn(pid, fd), buf, count, count);
+    return track_request(ctx, file_conn(pid, fd), buf, count, count);
 }
 
 // sendto(int fd, void *buff, size_t len, unsigned flags, ...) - same first 3 args as write
@@ -648,7 +695,7 @@ int kprobe_sys_sendto(struct pt_regs *ctx) {
     if (fd < 3 || count == 0)
         return 0;
 
-    return track_request(file_conn(pid, fd), buf, count, count);
+    return track_request(ctx, file_conn(pid, fd), buf, count, count);
 }
 
 // Reads the first buffer of the vector a writev, readv, sendmsg or recvmsg
@@ -701,7 +748,7 @@ int kprobe_sys_writev(struct pt_regs *ctx) {
     if (first_iovec(vec, vlen, &first) < 0)
         return 0;
 
-    return track_request(file_conn(pid, fd), (const char *)first.base, first.len, iovec_size(vec, vlen));
+    return track_request(ctx, file_conn(pid, fd), (const char *)first.base, first.len, iovec_size(vec, vlen));
 }
 
 // sendmsg(int fd, struct user_msghdr *msg, unsigned flags, ...)
@@ -723,7 +770,7 @@ int kprobe_sys_sendmsg(struct pt_regs *ctx) {
     if (first_iovec(msg.iov, msg.iovlen, &first) < 0)
         return 0;
 
-    return track_request(file_conn(pid, fd), (const char *)first.base, first.len,
+    return track_request(ctx, file_conn(pid, fd), (const char *)first.base, first.len,
                          iovec_size(msg.iov, msg.iovlen));
 }
 
@@ -759,10 +806,7 @@ int tracepoint_close(struct sys_enter_t *ctx) {
     __u32 pid = bpf_get_current_pid_tgid() >> 32;
     struct conn_key_t key = file_conn(pid, ctx->args[0]);
 
-    // Most of what is closed is no such connection. Looking takes no lock.
-    if (bpf_map_lookup_elem(&req_map, &key))
-        bpf_map_delete_elem(&req_map, &key);
-    return 0;
+    return end_request(ctx, &key);
 }
 
 // connect(int fd, struct sockaddr *addr, int len)
@@ -774,8 +818,7 @@ int kprobe_sys_connect(struct pt_regs *ctx) {
     __u32 pid = bpf_get_current_pid_tgid() >> 32;
     struct conn_key_t key = file_conn(pid, PT_REGS_PARM1(ctx));
 
-    bpf_map_delete_elem(&req_map, &key);
-    return 0;
+    return end_request(ctx, &key);
 }
 
 // TLS probes key requests by connection: the handle the library is called
@@ -793,8 +836,7 @@ int uprobe_tls_free(struct pt_regs *ctx) {
     __u32 pid = bpf_get_current_pid_tgid() >> 32;
     struct conn_key_t key = tls_conn(pid, PT_REGS_PARM1(ctx));
 
-    bpf_map_delete_elem(&req_map, &key);
-    return 0;
+    return end_request(ctx, &key);
 }
 
 SEC("uprobe/SSL_write")
@@ -809,7 +851,7 @@ int uprobe_ssl_write(struct pt_regs *ctx) {
     if (num <= 0)
         return 0;
 
-    return track_request(tls_conn(pid, PT_REGS_PARM1(ctx)), buf, num, num);
+    return track_request(ctx, tls_conn(pid, PT_REGS_PARM1(ctx)), buf, num, num);
 }
 
 SEC("uprobe/gnutls_record_send")
@@ -824,7 +866,7 @@ int uprobe_gnutls_send(struct pt_regs *ctx) {
     if (data_size == 0)
         return 0;
 
-    return track_request(tls_conn(pid, PT_REGS_PARM1(ctx)), data, data_size, data_size);
+    return track_request(ctx, tls_conn(pid, PT_REGS_PARM1(ctx)), data, data_size, data_size);
 }
 
 SEC("uprobe/PR_Write")
@@ -839,7 +881,7 @@ int uprobe_pr_write(struct pt_regs *ctx) {
     if (amount <= 0)
         return 0;
 
-    return track_request(tls_conn(pid, PT_REGS_PARM1(ctx)), buf, amount, amount);
+    return track_request(ctx, tls_conn(pid, PT_REGS_PARM1(ctx)), buf, amount, amount);
 }
 
 // ========== Read Entry Probes (save buffer pointer for return probes) ==========
@@ -894,6 +936,10 @@ static __always_inline int kprobe_read_common(struct pt_regs *ctx, __u32 call) {
     int fd = (int)PT_REGS_PARM1(ctx);
     if (!read_is_awaited(pid_tgid, fd))
         return 0;
+    if (PT_REGS_PARM3(ctx) == 0) {
+        forget_read(pid_tgid);  // it returns 0, which is not the end then
+        return 0;
+    }
 
     return save_read(pid_tgid, fd, (__u64)PT_REGS_PARM2(ctx), 0, call);
 }
@@ -1023,7 +1069,7 @@ static __always_inline int read_returned(void *ctx, __u32 call, __s64 ret) {
     // entered is over.
     bpf_map_delete_elem(&read_args_map, &pid_tgid);
 
-    if (entered != call || ret <= 0)
+    if (entered != call || ret < 0)
         return 0;
     // A vector read may have gone on into its next buffer: what is at
     // buf_ptr ends with the first.
@@ -1033,7 +1079,7 @@ static __always_inline int read_returned(void *ctx, __u32 call, __s64 ret) {
 
     // kprobes key requests by real FD, not TID
     struct conn_key_t req_key = file_conn(pid, fd);
-    return take_response(ctx, &req_key, buf_ptr, got);
+    return take_response(ctx, &req_key, buf_ptr, got, ret);
 }
 
 // What the kernel passes to a program on a tracepoint syscalls/sys_exit_*. The
@@ -1071,7 +1117,8 @@ READ_RETURN(readv, CALL_READV)
 READ_RETURN(recvmsg, CALL_RECVMSG)
 
 // Shared body of the TLS-library read uretprobes. resp_bytes is the
-// number of plaintext bytes the call returned (<= 0: nothing to do).
+// number of plaintext bytes the call returned: 0 at the end of the connection,
+// less if it failed.
 static __always_inline int uret_read_common(struct pt_regs *ctx, __s64 resp_bytes) {
     __u64 pid_tgid = bpf_get_current_pid_tgid();
     __u32 pid = pid_tgid >> 32;
@@ -1091,11 +1138,11 @@ static __always_inline int uret_read_common(struct pt_regs *ctx, __s64 resp_byte
     // Consume the entry even if the read failed (e.g. SSL_ERROR_WANT_READ).
     bpf_map_delete_elem(&read_args_map, &pid_tgid);
 
-    if (resp_bytes <= 0)
+    if (resp_bytes < 0)
         return 0;
 
     struct conn_key_t req_key = tls_conn(pid, handle);
-    return take_response(ctx, &req_key, buf_ptr, resp_bytes);
+    return take_response(ctx, &req_key, buf_ptr, resp_bytes, resp_bytes);
 }
 
 SEC("uretprobe/SSL_read")
@@ -1107,7 +1154,7 @@ int uretprobe_ssl_read(struct pt_regs *ctx) {
 SEC("uretprobe/SSL_read_ex")
 int uretprobe_ssl_read_ex(struct pt_regs *ctx) {
     __u64 pid_tgid = bpf_get_current_pid_tgid();
-    __u64 actual_bytes = 0;
+    __u64 actual_bytes = -1;  // also at the end of the connection
 
     struct read_args_t *args = bpf_map_lookup_elem(&read_args_map, &pid_tgid);
     if (args && args->call == CALL_TLS_READ && args->readbytes_ptr && (int)PT_REGS_RC(ctx) > 0)
@@ -1158,7 +1205,7 @@ int uprobe_go_tls_write(struct pt_regs *ctx) {
     if (num <= 0)
         return 0;
 
-    return track_request(tls_conn(pid, handle), buf, num, num);
+    return track_request(ctx, tls_conn(pid, handle), buf, num, num);
 }
 
 // func (c *Conn) Close() error
@@ -1167,8 +1214,7 @@ int uprobe_go_tls_close(struct pt_regs *ctx) {
     __u32 pid = bpf_get_current_pid_tgid() >> 32;
     struct conn_key_t key = tls_conn(pid, ctx->ax);
 
-    bpf_map_delete_elem(&req_map, &key);
-    return 0;
+    return end_request(ctx, &key);
 }
 
 SEC("uprobe/go_tls_read")
@@ -1223,11 +1269,11 @@ int uretprobe_go_tls_read(struct pt_regs *ctx) {
 
     // Go ABI: RAX = bytes read (same register as C return value)
     int ret = (int)PT_REGS_RC(ctx);
-    if (ret <= 0)
+    if (ret < 0)
         return 0;
 
     struct conn_key_t req_key = tls_conn(pid, handle);
-    return take_response(ctx, &req_key, buf_ptr, ret);
+    return take_response(ctx, &req_key, buf_ptr, ret, ret);
 }
 
 // ========== Process Exec Tracepoint for Dynamic Binary Discovery ==========

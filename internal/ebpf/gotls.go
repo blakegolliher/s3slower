@@ -4,6 +4,7 @@ import (
 	"debug/elf"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"syscall"
 
@@ -75,17 +76,51 @@ func recovering(analyze func() (*GoTLSProbePoints, error)) (points *GoTLSProbePo
 }
 
 func findGoTLS(path string) (*GoTLSProbePoints, error) {
-	f, err := elf.Open(path)
-	if err != nil {
-		// That the file cannot be read now says nothing about what is in
-		// it. That it is gone, or no program, does.
-		var failed syscall.Errno
-		if errors.As(err, &failed) && !errors.Is(err, os.ErrNotExist) {
-			return nil, err
-		}
+	file, err := os.Open(path)
+	if errors.Is(err, os.ErrNotExist) {
 		return nil, errNoGoTLS
 	}
-	defer f.Close()
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	return findGoTLSIn(file)
+}
+
+// findGoTLSIn is findGoTLS for an open file. That it cannot be read now says
+// nothing about what is in it, so what came of that is not the answer: the
+// error is, whatever was made of it on the way.
+func findGoTLSIn(file io.ReaderAt) (*GoTLSProbePoints, error) {
+	r := &programReader{file: file}
+	points, err := locateGoTLS(r)
+	if err != nil && r.failed != nil {
+		return nil, r.failed
+	}
+	return points, err
+}
+
+// programReader reads a program file and remembers the first time that the
+// system failed to. debug/elf does not always pass such an error on: since Go
+// 1.27 it reports a file without an ELF identifier.
+type programReader struct {
+	file   io.ReaderAt
+	failed error
+}
+
+func (r *programReader) ReadAt(p []byte, off int64) (int, error) {
+	n, err := r.file.ReadAt(p, off)
+	var errno syscall.Errno
+	if r.failed == nil && errors.As(err, &errno) {
+		r.failed = err
+	}
+	return n, err
+}
+
+func locateGoTLS(r io.ReaderAt) (*GoTLSProbePoints, error) {
+	f, err := elf.NewFile(r)
+	if err != nil {
+		return nil, errNoGoTLS
+	}
 
 	if f.Machine != elf.EM_X86_64 {
 		return nil, errNoGoTLS

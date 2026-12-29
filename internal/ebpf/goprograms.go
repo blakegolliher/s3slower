@@ -119,6 +119,7 @@ type goFailure struct {
 // onExec is called by WatchExec for every newly exec'd process, so a Go
 // program started after s3slower is traced too.
 func (p *Pipeline) onExec(pid uint32) {
+	p.forgetProcessName(pid) // first, since the rest can take a while
 	p.traceProcess(pid)
 }
 
@@ -127,6 +128,7 @@ func (p *Pipeline) onExec(pid uint32) {
 // an event dropped; but one of them may be a Go program with requests to come.
 func (p *Pipeline) onExecLoss(count uint64) {
 	p.execsMissed.Add(count)
+	p.forgetProcessNames()
 	p.debugf("Missed the start of %d programs, looking through the processes", count)
 	p.execsMissedAt.Do(func() {
 		event.Messagef("warning: more programs are being started than can be followed. Go programs among those missed " +

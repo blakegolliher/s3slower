@@ -300,6 +300,13 @@ func (t *topView) run(out io.Writer, stop <-chan struct{}) {
 		case <-stop:
 			return
 		case <-ticks:
+			// The next tick may have come during a redraw that took long,
+			// and with both to choose from select takes either.
+			select {
+			case <-stop:
+				return
+			default:
+			}
 			// The tick may be an old one: a terminal that is slow, or was
 			// stopped with Ctrl-S, holds up the redraw while requests go on
 			// being added. The time they were added in is what counts.

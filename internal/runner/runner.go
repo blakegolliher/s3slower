@@ -163,10 +163,9 @@ type Runner struct {
 	// registered once with this schema.
 	optionalLabelKeys []string
 
-	// extraLabelKeys is the union of all per-target prom_labels keys.
-	// It mirrors the label set registered with the Prometheus vectors, so
-	// handleEvent can pre-fill every key (with "" when absent) and avoid
-	// a cardinality-mismatch panic inside client_golang.
+	// extraLabelKeys is the union of all per-target prom_labels keys at the
+	// start: those that the metrics have. A target's other labels are left
+	// out of them, and one that it lacks is "" there.
 	extraLabelKeys []string
 
 	// localAddrs is the set of IPs and hostnames that identify this machine,
@@ -273,12 +272,21 @@ func New(cfg Config) (_ *Runner, err error) {
 
 	// Set up config watcher for hot-reload. What the caller has read from a
 	// pipe, as with --config <(...), cannot be read again.
-	configPath := cfg.ConfigPath
-	if info, err := os.Stat(configPath); err == nil && !info.Mode().IsRegular() && cfg.FileSettings != nil {
+	configPath, targetsPath := cfg.ConfigPath, cfg.TargetsPath
+	if cfg.FileSettings != nil && isPipe(configPath) {
 		configPath = ""
 	}
-	if configPath != "" || cfg.TargetsPath != "" {
-		cw, err := config.NewConfigWatcher(configPath, cfg.TargetsPath)
+	if isPipe(targetsPath) {
+		targets, err := config.LoadTargets(targetsPath)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "warning: not used: targets file: %v\n", err)
+		} else if len(targets) == 0 {
+			fmt.Fprintf(os.Stderr, "warning: no targets came from %s\n", targetsPath)
+		}
+		r.targets, targetsPath = targets, ""
+	}
+	if configPath != "" || targetsPath != "" {
+		cw, err := config.NewConfigWatcher(configPath, targetsPath)
 		if err != nil {
 			// Not fatal: it is used once it has been corrected.
 			fmt.Fprintf(os.Stderr, "warning: not used until it has been corrected: %v\n", err)
@@ -287,17 +295,15 @@ func New(cfg Config) (_ *Runner, err error) {
 		cw.OnAppConfigChange(r.handleAppConfigChange)
 		cw.OnTargetsChange(r.handleTargetsChange)
 		r.lastAppCfg = cmp.Or(cfg.FileSettings, cw.AppConfig())
-		r.targets = cw.Targets()
+		if targetsPath != "" {
+			r.targets = cw.Targets()
+		}
 	}
 
 	// Convert --watch process names into target configs and the event filter
 	if len(cfg.WatchProcesses) > 0 {
 		r.watch = make(map[string]bool)
 		for _, proc := range cfg.WatchProcesses {
-			proc = strings.TrimSpace(proc)
-			if proc == "" {
-				continue
-			}
 			r.watch[truncateComm(proc)] = true
 			r.watchTargets = append(r.watchTargets, config.TargetConfig{
 				ID:         "watch-" + proc,
@@ -309,10 +315,9 @@ func New(cfg Config) (_ *Runner, err error) {
 	}
 
 	// Set up Prometheus metrics (after targets are loaded for label collection).
-	// The extra-label union is captured on the Runner so handleEvent can
-	// pre-fill the same keys the vectors were registered with. Note: the union
-	// is frozen here; targets added later via hot-reload cannot introduce new
-	// label keys because the vectors themselves are registered once.
+	// The union of the extra labels is frozen here: targets added later via
+	// hot-reload cannot introduce new label keys, because the metrics are
+	// registered once.
 	if cfg.EnablePrometheus {
 		r.optionalLabelKeys = validateOptionalLabels(cfg.MetricsOptionalLabels)
 		r.extraLabelKeys = filterReservedLabels(config.CollectExtraLabelKeys(r.targets))
@@ -472,9 +477,8 @@ func (r *Runner) Run(ctx context.Context) error {
 	r.mu.Unlock()
 	r.debugf("Pipeline started, reading events from perf buffer")
 
-	// Start the config watcher only now, so a reload always finds the
-	// running pipeline. Edits made since the file was first read are not
-	// lost: the file has been watched since New and they are still queued.
+	// Start polling after the pipeline is ready. The first poll compares the
+	// files with the startup snapshots.
 	if r.configWatcher != nil {
 		if latest := r.configWatcher.AppConfig(); latest != nil && !reflect.DeepEqual(latest, r.lastAppCfg) {
 			r.handleAppConfigChange(latest)
@@ -593,6 +597,13 @@ func filterReservedLabels(keys []string) []string {
 		out = append(out, k)
 	}
 	return out
+}
+
+// isPipe reports whether a pipe is at path, or another thing that can be read
+// but has no content of its own.
+func isPipe(path string) bool {
+	info, err := os.Stat(path)
+	return err == nil && !info.Mode().IsRegular() && !info.IsDir()
 }
 
 // truncateComm limits a process name to the 15 characters the kernel

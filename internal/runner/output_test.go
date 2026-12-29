@@ -189,16 +189,19 @@ func TestCloseReportsTheLogsError(t *testing.T) {
 	require.NoError(t, r.Close())
 	require.NoError(t, r.Close(), "closing again is not an error")
 
-	// A log nothing was written to is removed, which fails if something
-	// else has taken its place.
+	// A log nothing was written to is removed, which fails if the directory
+	// is not to be written to.
+	if os.Geteuid() == 0 {
+		t.Skip("root may write to any directory")
+	}
 	cfg.LogDir = t.TempDir()
 	r, err = New(cfg)
 	require.NoError(t, err)
 	logs, err := filepath.Glob(filepath.Join(cfg.LogDir, "*.log"))
 	require.NoError(t, err)
 	require.Len(t, logs, 1)
-	require.NoError(t, os.Remove(logs[0]))
-	require.NoError(t, os.MkdirAll(filepath.Join(logs[0], "x"), 0o750))
+	require.NoError(t, os.Chmod(cfg.LogDir, 0o500))
+	defer os.Chmod(cfg.LogDir, 0o700)
 	assert.ErrorContains(t, r.Close(), logs[0])
 }
 

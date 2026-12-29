@@ -220,6 +220,49 @@ func TestLabelSetsAreBounded(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, 1, strings.Count(string(said), "\n"), "%s", said)
 	assert.Contains(t, string(said), `"other"`)
+	assert.Contains(t, string(said), "still add sets", "it is not a limit on everything")
+}
+
+// The limit is for what others choose. The values of the targets' labels are the
+// operator's, and are kept past it, each with its own set for every operation.
+// Every value that a targets file has had stays until s3slower ends, so one
+// that gets a new value with each reload adds sets without a limit. That is
+// deliberate, and in the README.
+func TestTargetLabelsAreKeptPastTheLimit(t *testing.T) {
+	stderr := os.Stderr
+	null, err := os.OpenFile(os.DevNull, os.O_WRONLY, 0)
+	require.NoError(t, err)
+	os.Stderr = null
+	defer func() { os.Stderr = stderr; null.Close() }()
+
+	m := New(nil, []string{"team"})
+	m.maxLabelSets = 2
+	record := func(comm, operation, team string) {
+		m.RecordRequest(prometheus.Labels{"comm": comm, "s3_operation": operation, "team": team}, 1, 0, 0, false, 200)
+	}
+	record("aws", "GET_OBJECT", "t0")
+	record("aws", "PUT_OBJECT", "t0")
+	const reloads = 100
+	for reload := 1; reload <= reloads; reload++ {
+		for client := range 20 { // new ones all the time
+			team := "t" + strconv.Itoa(reload)
+			record("client"+strconv.Itoa(reload*client), "GET_OBJECT", team)
+			record("client"+strconv.Itoa(reload*client), "PUT_OBJECT", team)
+		}
+	}
+	record("aws", "GET_OBJECT", "t0") // the values of before again
+	record("client", "GET_OBJECT", "t1")
+
+	sets := map[string]float64{}
+	for name, value := range gather(t, m) {
+		if set, ok := strings.CutPrefix(name, "s3slower_requests_total"); ok {
+			sets[set] = value
+		}
+	}
+	assert.Len(t, sets, 2+2*reloads, "one for each operation and value, however many clients")
+	assert.Equal(t, 2.0, sets["{comm=aws,s3_operation=GET_OBJECT,team=t0}"])
+	assert.Equal(t, 21.0, sets["{comm=other,s3_operation=GET_OBJECT,team=t1}"])
+	assert.Equal(t, 20.0, sets["{comm=other,s3_operation=PUT_OBJECT,team=t100}"])
 }
 
 // Prometheus sees no increase in a counter that begins with its first event.

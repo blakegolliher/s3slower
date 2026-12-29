@@ -40,6 +40,9 @@ type bpfReqInfoT struct {
 	_         structs.HostLayout
 	StartTime uint64
 	Sent      uint64
+	RespTime  uint64
+	HeadSize  uint32
+	RespHave  uint32
 	RespTail  uint32
 	RespState uint8
 	Pad       [3]uint8
@@ -56,11 +59,9 @@ type bpfReqInfoT struct {
 		ActualRespBytes uint32
 		IsPartial       uint8
 		ClientType      uint8
-		EarlyLen        uint8
-		Pad             uint8
-		Data            [2048]int8
+		Pad             [2]uint8
 		RespData        [768]int8
-		EarlyResp       [16]int8
+		Data            [2048]int8
 		_               [4]byte
 	}
 }
