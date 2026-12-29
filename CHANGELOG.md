@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### Security
+
+- **A build from source with an older Go now gets Go 1.26.12.** `go.mod` named 1.24.7, whose standard library has 32 known vulnerabilities in code that S3Slower can reach, most of them in HTTP, TLS and certificates. The packages of 3.0.0 were built with 1.26.12 and do not have them.
+- **`cilium/ebpf`, which loads the BPF programs, is 0.22 instead of 0.20.** This fixes [GO-2026-6238](https://pkg.go.dev/vuln/GO-2026-6238), an integer overflow in how it reads BTF, the kernel's description of its types. S3Slower does not read the kernel's, only that of its own programs. The BPF programs themselves are the same as in 3.0.0.
+
+### Changed
+
+- Building takes Go 1.25 or later, which `cilium/ebpf` 0.22 requires. It was 1.24.
+
 ## 3.0.0
 
 ### Added

@@ -9,7 +9,7 @@
 #   make clean       - Clean build artifacts
 #
 # Requirements:
-#   - Go 1.24+ (see go.mod)
+#   - Go 1.25+ (see go.mod)
 #   - For packaging: nfpm (auto-installed if missing)
 #   - For BPF generation: clang, llvm-strip, libbpf headers (see generate)
 

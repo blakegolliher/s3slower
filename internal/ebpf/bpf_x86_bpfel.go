@@ -65,6 +65,56 @@ type bpfReqInfoT struct {
 	}
 }
 
+// Names of all BPF objects in the ELF.
+//
+// Used for safe lookups in a Collection or CollectionSpec.
+const (
+	bpfMapConfigMap               = "config_map"
+	bpfMapEvents                  = "events"
+	bpfMapExecEvents              = "exec_events"
+	bpfMapGoReadArgs              = "go_read_args"
+	bpfMapNoRequest               = "no_request"
+	bpfMapReadArgsMap             = "read_args_map"
+	bpfMapReqMap                  = "req_map"
+	bpfProgKprobeSysConnect       = "kprobe_sys_connect"
+	bpfProgKprobeSysRead          = "kprobe_sys_read"
+	bpfProgKprobeSysReadv         = "kprobe_sys_readv"
+	bpfProgKprobeSysRecvfrom      = "kprobe_sys_recvfrom"
+	bpfProgKprobeSysRecvmsg       = "kprobe_sys_recvmsg"
+	bpfProgKprobeSysSendfile      = "kprobe_sys_sendfile"
+	bpfProgKprobeSysSendmsg       = "kprobe_sys_sendmsg"
+	bpfProgKprobeSysSendto        = "kprobe_sys_sendto"
+	bpfProgKprobeSysWrite         = "kprobe_sys_write"
+	bpfProgKprobeSysWritev        = "kprobe_sys_writev"
+	bpfProgKretprobeSysRead       = "kretprobe_sys_read"
+	bpfProgKretprobeSysReadv      = "kretprobe_sys_readv"
+	bpfProgKretprobeSysRecvfrom   = "kretprobe_sys_recvfrom"
+	bpfProgKretprobeSysRecvmsg    = "kretprobe_sys_recvmsg"
+	bpfProgTracepointClose        = "tracepoint_close"
+	bpfProgTracepointExec         = "tracepoint_exec"
+	bpfProgTracepointExit         = "tracepoint_exit"
+	bpfProgTracepointExitRead     = "tracepoint_exit_read"
+	bpfProgTracepointExitReadv    = "tracepoint_exit_readv"
+	bpfProgTracepointExitRecvfrom = "tracepoint_exit_recvfrom"
+	bpfProgTracepointExitRecvmsg  = "tracepoint_exit_recvmsg"
+	bpfProgUprobeGnutlsRecv       = "uprobe_gnutls_recv"
+	bpfProgUprobeGnutlsSend       = "uprobe_gnutls_send"
+	bpfProgUprobeGoTlsClose       = "uprobe_go_tls_close"
+	bpfProgUprobeGoTlsRead        = "uprobe_go_tls_read"
+	bpfProgUprobeGoTlsWrite       = "uprobe_go_tls_write"
+	bpfProgUprobePrRead           = "uprobe_pr_read"
+	bpfProgUprobePrWrite          = "uprobe_pr_write"
+	bpfProgUprobeSslRead          = "uprobe_ssl_read"
+	bpfProgUprobeSslReadEx        = "uprobe_ssl_read_ex"
+	bpfProgUprobeSslWrite         = "uprobe_ssl_write"
+	bpfProgUprobeTlsFree          = "uprobe_tls_free"
+	bpfProgUretprobeGnutlsRecv    = "uretprobe_gnutls_recv"
+	bpfProgUretprobeGoTlsRead     = "uretprobe_go_tls_read"
+	bpfProgUretprobePrRead        = "uretprobe_pr_read"
+	bpfProgUretprobeSslRead       = "uretprobe_ssl_read"
+	bpfProgUretprobeSslReadEx     = "uretprobe_ssl_read_ex"
+)
+
 // loadBpf returns the embedded CollectionSpec for bpf.
 func loadBpf() (*ebpf.CollectionSpec, error) {
 	reader := bytes.NewReader(_BpfBytes)
@@ -85,7 +135,7 @@ func loadBpf() (*ebpf.CollectionSpec, error) {
 //	*bpfMaps
 //
 // See ebpf.CollectionSpec.LoadAndAssign documentation for details.
-func loadBpfObjects(obj interface{}, opts *ebpf.CollectionOptions) error {
+func loadBpfObjects(obj any, opts *ebpf.CollectionOptions) error {
 	spec, err := loadBpf()
 	if err != nil {
 		return err
