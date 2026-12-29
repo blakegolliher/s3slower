@@ -446,8 +446,7 @@ func TestReadOfNothing(t *testing.T) {
 	}
 }
 
-// Of a read into several buffers the first is looked at. What went into the
-// others is missing from the head.
+// A read can put a response into several buffers, cut wherever they end.
 func TestResponseHeadInSeveralBuffers(t *testing.T) {
 	h := newHost(t)
 	for _, l := range transports[2:4] {
@@ -456,17 +455,33 @@ func TestResponseHeadInSeveralBuffers(t *testing.T) {
 			return c.do("%s %d 1 %d %s", c.recv, testPID, c.id, toHex(parts))
 		}
 		start := func() { c.at(1000); c.write(getHead); c.at(3000) }
-		head := final[:strings.Index(final, "payload")]
+		head, body, _ := strings.Cut(final, "payload")
+		body = "payload" + body
+		want := []summary{{"GET_OBJECT", 200, 2 * time.Millisecond, 7}}
 
 		start()
-		assert.Equal(t, []summary{{"GET_OBJECT", 200, 2 * time.Millisecond, 7}}, summaries(into(head, "payload")))
+		assert.Equal(t, want, summaries(into(head, body)))
+		for cut := range len(head) {
+			start()
+			assert.Equal(t, want, summaries(into(final[:cut], final[cut:])), "cut at %d", cut)
+			start()
+			assert.Equal(t, want, summaries(into(earlyHints(60)+final[:cut], "", final[cut:])), "cut at %d", cut)
+		}
+
+		// The status of the object is none of the response's.
+		notFound := "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n"
 		start()
-		assert.Equal(t, []summary{{"GET_OBJECT", 200, 2 * time.Millisecond, 0}}, summaries(into(final[:20], final[20:])))
-		// The status is not to be put together from bytes that do not belong
-		// together.
+		events := into(earlyHints(60), fmt.Sprintf("HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n", len(notFound)))
+		events = append(events, c.read(notFound)...)
+		assert.Equal(t, []summary{{"GET_OBJECT", 200, 2 * time.Millisecond, uint64(len(notFound))}}, summaries(events))
+
+		// More buffers than are looked at. What is in the last ones, and with it
+		// what comes next, is not known.
 		start()
-		assert.Empty(t, into(final[:9], final[9:]))
-		assert.Equal(t, []int{0}, statuses(c.read("404 is a number in this object")))
+		events = into(append(strings.Split(final[:9], ""), final[9:])...)
+		events = append(events, c.read(notFound)...)
+		assert.Equal(t, []summary{{"GET_OBJECT", 0, 2 * time.Millisecond, 0}}, summaries(events))
+		assert.Equal(t, uint8(1), c.raw[len(c.raw)-1].IsPartial)
 		assert.Empty(t, h.pending())
 	}
 }
@@ -515,35 +530,70 @@ func TestResponseReadByteByByte(t *testing.T) {
 	})
 }
 
-// A client can look at bytes before it takes them (MSG_PEEK).
+// A client can look at bytes before it takes them (MSG_PEEK), and see the same
+// ones again. The response has come when it first sees some of it.
 func TestResponsePeekedAt(t *testing.T) {
-	eachTransport(t, func(t *testing.T, c conn) {
-		for _, peek := range []int{1, 5, 9, 12, 20} {
+	h := newHost(t)
+	for _, l := range transports[:5] {
+		if l.recv != "recvfrom" && l.recv != "recvmsg" {
+			continue // they have no such flag
+		}
+		c := conn{h, l, 5}
+		peek := func(data string) {
+			t.Helper()
+			assert.Empty(t, c.do("peek_%s %d 1 %d %s", c.recv, testPID, c.id, toHex([]string{data})))
+		}
+		for _, n := range []int{1, 5, 9, 12, 20} {
 			c.at(1000)
 			c.write(putHead)
-			c.read(interim[:peek])
-			assert.Empty(t, c.read(interim), "peeked at %d", peek)
+			peek(interim[:n])
+			assert.Empty(t, c.read(interim), "peeked at %d", n)
 			c.at(3000)
-			assert.Equal(t, []summary{{"PUT_OBJECT", 200, 2 * time.Millisecond, 7}}, summaries(c.read(final)), "peeked at %d", peek)
+			assert.Equal(t, []summary{{"PUT_OBJECT", 200, 2 * time.Millisecond, 7}}, summaries(c.read(final)), "peeked at %d", n)
 
-			// At the final response, whose first byte has come then.
 			c.at(1000)
 			c.write(getHead)
 			c.at(2000)
-			assert.Empty(t, c.read(final[:peek]), "peeked at %d", peek)
+			peek(final[:n])
 			c.at(9000)
-			assert.Equal(t, []summary{{"GET_OBJECT", 200, time.Millisecond, 7}}, summaries(c.read(final)), "peeked at %d", peek)
+			assert.Equal(t, []summary{{"GET_OBJECT", 200, time.Millisecond, 7}}, summaries(c.read(final)), "peeked at %d", n)
 		}
 
-		// A header with such a value, which is cut in front of it.
-		const via = "HTTP/1.1 200 OK\r\nVia: "
+		// Before each of many small reads.
 		c.at(1000)
-		c.write(getHead)
-		c.at(2000)
-		assert.Empty(t, c.read(via))
-		assert.Equal(t, []summary{{"GET_OBJECT", 200, time.Millisecond, 7}},
-			summaries(c.read("HTTP/1.1 cache\r\nContent-Length: 7\r\n\r\npayload")))
-		assert.Equal(t, uint32(len(via)+44), c.raw[len(c.raw)-1].RespSize)
+		c.write(putHead)
+		var events []*event.S3Event
+		for i, stream := 0, interim+final; i < len(stream); i += 5 {
+			c.at(2000 + i)
+			peek(stream[i:])
+			events = append(events, c.read(stream[i:min(i+5, len(stream))])...)
+		}
+		// The first byte of the final response is the first of a read.
+		require.Zero(t, len(interim)%5)
+		assert.Equal(t, []summary{{"PUT_OBJECT", 200, time.Millisecond + time.Duration(len(interim))*time.Microsecond, 7}}, summaries(events))
+		assert.Empty(t, h.pending())
+	}
+}
+
+// A header can have a value that looks like a status line, and be cut in front
+// of it.
+func TestStatusLineInAHeader(t *testing.T) {
+	const line = "HTTP/1.1 200 OK\r\n"
+	eachTransport(t, func(t *testing.T, c conn) {
+		for _, tc := range []struct{ name, before, rest string }{
+			{"another_status", line + "Content-Length: 7\r\nX-Amz-Meta-Was: ", "HTTP/1.1 400 Bad Request\r\n\r\n"},
+			{"the_same_status", line + "Content-Length: 7\r\nX-Amz-Meta-Was: ", "HTTP/1.1 200 OK\r\n\r\n"},
+			{"no_status", line + "Via: ", "HTTP/1.1 cache\r\nContent-Length: 7\r\n\r\n"},
+			{"interim", "HTTP/1.1 103 Early Hints\r\nVia: ", "HTTP/1.1 503 (cache)\r\n\r\n" + line + "Content-Length: 7\r\n\r\n"},
+			{"interim_without_a_status", "HTTP/1.1 103 Early Hints\r\nVia: ", "HTTP/1.1 cache\r\n\r\n" + line + "Content-Length: 7\r\n\r\n"},
+		} {
+			c.at(1000)
+			c.write(getHead)
+			c.at(2000)
+			assert.Empty(t, c.read(tc.before), tc.name)
+			assert.Equal(t, []summary{{"GET_OBJECT", 200, time.Millisecond, 7}}, summaries(c.read(tc.rest)), tc.name)
+			assert.Empty(t, c.read("payload"))
+		}
 	})
 }
 
@@ -557,10 +607,14 @@ func TestResponseWithoutItsStart(t *testing.T) {
 		assert.Equal(t, []summary{{"PUT_OBJECT", 0, time.Millisecond, 0}}, summaries(c.read("Content-Type: text/plain\r\n\r\nabc")))
 		assert.Equal(t, uint8(1), c.raw[len(c.raw)-1].IsPartial)
 
+		// No end within what is searched. Of what follows it is not known
+		// what it is.
+		c.at(3000)
 		c.write(putHead)
-		assert.Empty(t, c.read(interim[:10]+strings.Repeat("x", 30_000))) // no end within what is searched
-		require.Len(t, c.read(strings.Repeat("y", 100)), 1)
+		c.at(5000)
+		assert.Equal(t, []summary{{"PUT_OBJECT", 0, 2 * time.Millisecond, 0}}, summaries(c.read(interim[:10]+strings.Repeat("x", 30_000))))
 		assert.Equal(t, uint8(1), c.raw[len(c.raw)-1].IsPartial)
+		assert.Empty(t, c.read(rejection))
 
 		c.write(putHead)
 		assert.Empty(t, c.read("a few bytes"))
@@ -786,8 +840,7 @@ func TestVectorWithTheBody(t *testing.T) {
 	}
 }
 
-// A read whose first buffer is empty is passed over: where the response went
-// is not known. The request stays for the next read.
+// The first buffers of a read may be empty.
 func TestReadIntoAnEmptyFirstBuffer(t *testing.T) {
 	h := newHost(t)
 	for _, l := range transports[2:4] {
@@ -795,10 +848,9 @@ func TestReadIntoAnEmptyFirstBuffer(t *testing.T) {
 		c.at(1000)
 		c.write(getHead)
 		c.at(2000)
-		assert.Empty(t, c.do("%s %d 1 %d %s", c.recv, testPID, c.id, toHex([]string{"", final})))
-		assert.Equal(t, "pending 1", c.pending())
-		c.at(3000)
-		assert.Equal(t, []summary{{"GET_OBJECT", 200, 2 * time.Millisecond, 7}}, summaries(c.read(final)))
+		assert.Equal(t, []summary{{"GET_OBJECT", 200, time.Millisecond, 7}},
+			summaries(c.do("%s %d 1 %d %s", c.recv, testPID, c.id, toHex([]string{"", "", final}))))
+		assert.Empty(t, c.pending())
 	}
 }
 
@@ -836,16 +888,22 @@ func TestManyInterimResponses(t *testing.T) {
 	})
 }
 
-// The rest of an interim response was missed. The next read has a response
-// from its start.
+// The rest of an interim response was missed, and the next read has a response
+// from its start. That can be told where no header can have such a value: in the
+// status line, which is all that 100 Continue has, and behind the end of a line.
 func TestResponseAfterAGap(t *testing.T) {
 	eachTransport(t, func(t *testing.T, c conn) {
-		c.at(1000)
-		c.write(putHead)
-		assert.Empty(t, c.read(interim[:20]))
-		c.at(3000)
-		assert.Equal(t, []summary{{"PUT_OBJECT", 200, 2 * time.Millisecond, 7}}, summaries(c.read(final)))
-		followedByAGet(t, c)
+		for _, before := range []string{
+			interim[:12], interim[:20], interim[:21], interim[:22], interim[:23],
+			"HTTP/1.1 103 Early Hints\r\nLink: </a>\r\n",
+		} {
+			c.at(1000)
+			c.write(putHead)
+			assert.Empty(t, c.read(before), "%q", before)
+			c.at(3000)
+			assert.Equal(t, []summary{{"PUT_OBJECT", 200, 2 * time.Millisecond, 7}}, summaries(c.read(final)), "%q", before)
+			followedByAGet(t, c)
+		}
 	})
 }
 

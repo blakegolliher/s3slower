@@ -16,6 +16,7 @@
 ### Fixed
 
 - **The latency and the size of a response that came in several reads could be wrong.** If the first read had less than 16 bytes, the latency was the time until a later one, and `--min-latency` let the request through although it was faster. If the first read had the status line but not `Content-Length`, the size was 0. The latency is now always the time until the first byte, and a request is reported when all headers of the response are there. The body is not waited for.
+- **A request could have the status of something else, or none.** This took a client that looks at a response before it takes it (`MSG_PEEK`) or that reads it into several buffers of which the first is small, or a header with a value like `HTTP/1.1 200 OK` that a read ended in front of. An object that looks like a response could then be taken for one.
 - The size of a response in chunks counted what frames them: 5 bytes for one without a body. It is that of the payload that arrives with the head.
 - **An upload could be reported as the request that its content looks like.** This took an upload with more than 2 KB of headers whose content begins like an HTTP request. The operation, the bucket and the key were then those in the content.
 - **`pid: 0.5` in the config file had every process traced.** The fraction was cut off, and 0 is every process. The settings that are whole numbers now refuse a fraction, with their name and line, at the start and when the file is read again.

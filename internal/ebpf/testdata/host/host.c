@@ -16,7 +16,7 @@
 // receives, HEX is what it returns, or -N for a failure. enter_OP and leave_OP
 // are the two halves of a call that receives, so that one can be left out or
 // come after something else; so are go_read_enter and go_read_return, with a
-// goroutine for TID.
+// goroutine for TID. peek_OP is the call with MSG_PEEK.
 // Every line is answered with "event HEX" for each event and "ok".
 #include "s3slower.c"
 
@@ -237,7 +237,7 @@ static void run_half(const struct call *c, int enter, unsigned long conn, const 
     c->leave(&ctx);
 }
 
-static void run_call(const struct call *c, unsigned long conn, const char *arg) {
+static void run_call(const struct call *c, unsigned long conn, unsigned long flags, const char *arg) {
     enum { MAX = 16 };
     struct bytes data[MAX] = {{0}};
     long result = 0;
@@ -262,7 +262,7 @@ static void run_call(const struct call *c, unsigned long conn, const char *arg) 
     allow(&msg, sizeof(msg));
     allow(&read_bytes, sizeof(read_bytes));
 
-    struct pt_regs ctx = {.di = conn, .si = (unsigned long)data[0].start, .dx = data[0].size};
+    struct pt_regs ctx = {.di = conn, .si = (unsigned long)data[0].start, .dx = data[0].size, .cx = flags};
     switch (c->form) {
     case PLAIN:
         break;
@@ -272,7 +272,7 @@ static void run_call(const struct call *c, unsigned long conn, const char *arg) 
         break;
     case MESSAGE:
         ctx.si = (unsigned long)&msg;
-        ctx.dx = 0;
+        ctx.dx = flags;
         break;
     case SIZE_POINTER:
         ctx.cx = (unsigned long)&read_bytes;
@@ -330,7 +330,9 @@ int main(void) {
             struct pt_regs ctx = {.ax = arg[0] == '-' ? 0 : data.size, .r14 = tid};
             uretprobe_go_tls_read(&ctx);
         } else if (find_call(op)) {
-            run_call(find_call(op), conn, arg);
+            run_call(find_call(op), conn, 0, arg);
+        } else if (!strncmp(op, "peek_", 5) && find_call(op + 5)) {
+            run_call(find_call(op + 5), conn, MSG_PEEK, arg);
         } else if (!strncmp(op, "enter_", 6) && find_call(op + 6)) {
             run_half(find_call(op + 6), 1, conn, arg);
         } else if (!strncmp(op, "leave_", 6) && find_call(op + 6)) {
