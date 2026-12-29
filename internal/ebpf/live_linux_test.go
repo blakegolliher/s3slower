@@ -65,7 +65,13 @@ var liveScenarios = []liveScenario{
 	{"cut_in_the_status_line", true, []string{interim}, []string{final[:9], final[9:]}, 4096, 200, "", ""},
 	{"cut_after_the_status_line", true, []string{interim}, []string{final[:17], final[17:]}, 4096, 200, "", ""},
 	{"cut_everywhere", false, nil, []string{final[:3], final[3:12], final[12:30], final[30:45], final[45:]}, 4096, 200, "", ""},
+	{"request_as_the_body", true, []string{interim}, []string{final}, 4096, 200, longUpload, getHead},
 }
+
+// longUpload is a head of which the end is not captured. With another path it
+// has another length, but no less than this.
+var longUpload = strings.Replace(strings.Replace(putHead, "Content-Length: 40", fmt.Sprintf("Content-Length: %d", len(getHead)), 1),
+	"Expect:", "x-amz-meta-a: "+strings.Repeat("x", 2000)+"\r\nExpect:", 1)
 
 // parts returns the head and the body of the upload.
 func (s liveScenario) parts() (head, body string) {

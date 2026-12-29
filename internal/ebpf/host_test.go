@@ -594,6 +594,112 @@ func TestBodyThatLooksLikeARequest(t *testing.T) {
 	})
 }
 
+// longPut is the head of an upload of bodySize bytes with a size of its own.
+// Content-Length ends lengthAt bytes from its start.
+func longPut(t *testing.T, size, lengthAt, bodySize int) string {
+	t.Helper()
+	const start = "PUT /b/k HTTP/1.1\r\nHost: 10.0.0.1:9000\r\nx-amz-date: 20260101T000000Z\r\n"
+	field := fmt.Sprintf("Content-Length: %d", bodySize)
+	fill := func(n int) string { // a header of n bytes, with its end
+		if n == 0 {
+			return ""
+		}
+		const name = "x-amz-meta-a: "
+		require.Greater(t, n, len(name)+2)
+		return name + strings.Repeat("x", n-len(name)-2) + "\r\n"
+	}
+	head := start + fill(lengthAt-len(start)-len(field)) + field + "\r\n"
+	head += fill(size-len(head)-2) + "\r\n"
+	require.Len(t, head, size)
+	return head
+}
+
+// The head of an upload can be longer than what is captured of it. The body is
+// still told from the next request, for as long as the length says.
+func TestBodyAfterALongHead(t *testing.T) {
+	const captured = len(RawEvent{}.Data)
+	eachTransport(t, func(t *testing.T, c conn) {
+		put := func(size uint64) summary { return summary{"PUT_OBJECT", 200, 4 * time.Millisecond, size} }
+		for _, tc := range []struct {
+			name           string
+			size, lengthAt int
+		}{
+			{"all_captured_but_one", captured - 1, 200},
+			{"all_captured", captured, 200},
+			{"end_is_cut", captured + 1, 200},
+			{"end_is_cut_in_the_middle", captured + 2, 200},
+			{"end_is_not_captured", captured + 4, 200},
+			{"longer", captured + 75, 200},
+			{"much_longer", 3 * captured, 200},
+			{"length_at_the_end_of_the_capture", captured + 200, captured - 1},
+			{"length_is_the_end_of_the_capture", captured + 200, captured},
+			{"last_digit_is_cut", captured + 200, captured + 1},
+		} {
+			body := getHead // a request that is an object like any other
+			head := longPut(t, tc.size, tc.lengthAt, len(body))
+
+			c.at(1000)
+			c.write(head)
+			c.at(1500)
+			assert.Empty(t, c.read(interim), tc.name)
+			c.at(2000)
+			assert.Empty(t, c.write(body), tc.name)
+			c.at(5000)
+			events := c.read(final)
+			assert.Equal(t, []summary{put(7)}, summaries(events), tc.name)
+			if len(events) == 1 {
+				assert.Equal(t, "/b/k", events[0].Path, tc.name)
+				assert.True(t, events[0].IsS3Traffic, tc.name)
+				if tc.lengthAt+len("\r\n") <= captured {
+					assert.Equal(t, uint64(len(body)), events[0].RequestSize, tc.name)
+				}
+			}
+			followedByAGet(t, c)
+
+			// Such a request comes in the middle of the body. Of a length that
+			// is cut, only the part that is there is known to come.
+			if tc.lengthAt <= captured {
+				c.at(1000)
+				c.write(longPut(t, tc.size, tc.lengthAt, 3*len(body)))
+				for range 3 {
+					assert.Empty(t, c.write(body), tc.name)
+				}
+				c.at(5000)
+				assert.Equal(t, []summary{put(7)}, summaries(c.read(final)), tc.name)
+				followedByAGet(t, c)
+			}
+
+			// It is refused before the body is sent, which it then is not.
+			c.at(1000)
+			c.write(head)
+			c.at(5000)
+			assert.Equal(t, []summary{{"PUT_OBJECT", 403, 4 * time.Millisecond, 7}}, summaries(c.read(rejection)), tc.name)
+			followedByAGet(t, c)
+
+			// The response was missed. The next request is one.
+			c.at(1000)
+			c.write(head)
+			c.write(body)
+			followedByAGet(t, c)
+			c.at(1000)
+			c.write(head + strings.Repeat("x", len(body)))
+			followedByAGet(t, c)
+			c.at(1000)
+			c.write(longPut(t, tc.size, tc.lengthAt, 0))
+			followedByAGet(t, c)
+		}
+
+		// The head in parts, the first of which is all that is captured. What
+		// is there of it counts.
+		head := longPut(t, 1000, 200, len(getHead))
+		c.at(1000)
+		c.write(head[:990])
+		assert.Empty(t, c.write(getHead)) // sooner than it could be the next
+		c.at(5000)
+		assert.Len(t, c.read(final), 1)
+	})
+}
+
 // What does not begin like a request, up to its target, is not one.
 func TestNotARequest(t *testing.T) {
 	eachTransport(t, func(t *testing.T, c conn) {

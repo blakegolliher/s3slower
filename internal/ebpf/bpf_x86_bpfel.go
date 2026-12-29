@@ -41,11 +41,11 @@ type bpfReqInfoT struct {
 	StartTime uint64
 	Sent      uint64
 	RespTime  uint64
+	HeadSize  uint32
 	RespHave  uint32
 	RespTail  uint32
 	RespState uint8
 	Pad       [3]uint8
-	_         [4]byte
 	Event     struct {
 		_               structs.HostLayout
 		TimestampUs     uint64

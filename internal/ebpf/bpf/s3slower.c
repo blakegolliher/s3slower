@@ -71,6 +71,7 @@ struct req_info_t {
     __u64 start_time;
     __u64 sent;       // bytes the client has written for the request so far
     __u64 resp_time;  // when the first byte of the response came; 0: not yet
+    __u32 head_size;  // of the request, or less, if data does not have its end
     __u32 resp_have;  // bytes of the response's head in resp_data (RESP_HEAD)
     __u32 resp_tail;  // the last bytes of the response, to find the end of a head
     __u8 resp_state;
@@ -437,9 +438,9 @@ __noinline __u32 follow_response(__u64 conn, __u32 pid, __u32 kind, __u64 ptr, _
 #define CONTENT_LENGTH_HI 0x2a636f6e74656e74ULL
 #define CONTENT_LENGTH_LO 0x2d6c656e6774683aULL
 
-// Looks through the head of the pending request on a connection. Returns 0 if its end was
-// not captured, else the number of bytes up to that and, in the upper half, up
-// to the value of Content-Length (0 if there is none).
+// Looks through the head of the pending request on a connection. Returns the
+// number of bytes up to its end and, in the upper half, up to the value of
+// Content-Length. Either is 0 if it was not captured.
 __noinline __u32 scan_request_head(__u64 conn, __u32 pid, __u32 kind) {
     struct conn_key_t key = {.conn = conn, .pid = pid, .kind = kind};
     struct req_info_t *req = bpf_map_lookup_elem(&req_map, &key);
@@ -468,13 +469,19 @@ __noinline __u32 scan_request_head(__u64 conn, __u32 pid, __u32 kind) {
         HIDDEN(keep);
         length_at = (length_at & keep) | ((i + 1) & ~keep);
     }
-    return 0;
+    return length_at << 16;
 }
 
 // Reports whether the pending request at key was sent to its end, or may have
 // been: a write that looks like a request is then the next one, whose
 // predecessor's response was missed. Before the end it is part of the body,
 // which can hold anything.
+//
+// If the end of the head was not captured, head_size is what the head has at
+// least; and so is a length for the body, of which the last digits may be
+// missing. What is short of that is short of the end. Past it the rest of the
+// body could still be to come, but for no more bytes than the head has that are
+// not known. Without a length there is no telling.
 //
 // sent can be too high, since a write is counted when it begins and the system
 // may take less of it. What looks like a request is then taken for one. It is
@@ -488,8 +495,10 @@ static __always_inline int request_is_sent(struct req_info_t *req, const struct 
         return 1;  // only PUT and POST have a body
     __u32 found = scan_request_head(key->conn, key->pid, key->kind);
     __u32 head_size = found & 0xffff, length_at = found >> 16;
-    if (head_size == 0 || length_at == 0)
-        return 1;  // there is no telling
+    if (length_at == 0)
+        return 1;
+    if (head_size == 0)
+        head_size = req->head_size;
 
     __u64 length = 0;
     for (int i = 0; i < 20; i++) {
@@ -505,6 +514,20 @@ static __always_inline int request_is_sent(struct req_info_t *req, const struct 
         length = length * 10 + (c - '0');
     }
     return req->sent >= head_size + length;
+}
+
+// Returns the size of a request's head, which begins with the count bytes at
+// buf, for when its end is not in the MAX_DATA_SIZE of them that are captured.
+// Most clients write the head by itself, and then it is count: the write ends
+// with an empty line. (So can one that has all of the body, which is then
+// waited for once more. As with other mistakes about the end, that matters only
+// if the response is missed.) If it is not known the result is less.
+static __noinline __u32 least_head_size(const char *buf, __u64 count) {
+    if (count <= MAX_DATA_SIZE || count > MAX_READ_SIZE)
+        return AT_MOST(count, MAX_DATA_SIZE);
+    __u32 last = 0;
+    bpf_probe_read_user(&last, sizeof(last), buf + count - sizeof(last));
+    return head_ends(__builtin_bswap32(last)) ? count : MAX_DATA_SIZE;
 }
 
 // Emits the event for a pending request, unless it was too fast to be of
@@ -578,6 +601,8 @@ static __always_inline int track_request(void *ctx, struct conn_key_t key, const
     // Copy only what was written: reading past the end of a short buffer
     // can fault, which zeroes the whole capture.
     bpf_probe_read_user(req->event.data, AT_MOST(count, MAX_DATA_SIZE), buf);
+    if (check[0] == 'P')
+        req->head_size = least_head_size(buf, count);
     return 0;
 }
 
