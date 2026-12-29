@@ -106,7 +106,7 @@ var transports = []transport{
 	{"http_messages", "sendmsg", "recvmsg", "connect"},
 	{"http_of_32_bits", "sendto", "recvfrom_32", "connect"},
 	{"openssl", "ssl_write", "ssl_read", "tls_free"},
-	{"openssl_ex", "ssl_write", "ssl_read_ex", "tls_free"},
+	{"openssl_ex", "ssl_write_ex", "ssl_read_ex", "tls_free"},
 	{"gnutls", "gnutls_send", "gnutls_recv", "tls_free"},
 	{"nss", "pr_write", "pr_read", "tls_free"},
 	{"go", "go_write", "go_read", "go_close"},
@@ -133,6 +133,13 @@ const testPID = 4242
 func (c conn) write(parts ...string) []*event.S3Event {
 	c.t.Helper()
 	return c.do("%s %d 1 %d %s", c.send, testPID, c.id, toHex(parts))
+}
+
+// writeTaking sends data with a write that takes only n bytes of it, or fails if
+// n is negative.
+func (c conn) writeTaking(n int, parts ...string) []*event.S3Event {
+	c.t.Helper()
+	return c.do("%s:%d %d 1 %d %s", c.send, n, testPID, c.id, toHex(parts))
 }
 
 func (c conn) read(data string) []*event.S3Event {
@@ -690,7 +697,7 @@ func TestBodyThatLooksLikeARequest(t *testing.T) {
 // Content-Length ends lengthAt bytes from its start.
 func longPut(t *testing.T, size, lengthAt, bodySize int) string {
 	t.Helper()
-	const start = "PUT /b/k HTTP/1.1\r\nHost: 10.0.0.1:9000\r\nx-amz-date: 20260101T000000Z\r\n"
+	const start = "PUT /b/k HTTP/1.1\r\nHost: 10.0.0.1:9000\r\nExpect: 100-continue\r\nx-amz-date: 20260101T000000Z\r\n"
 	field := fmt.Sprintf("Content-Length: %d", bodySize)
 	fill := func(n int) string { // a header of n bytes, with its end
 		if n == 0 {
@@ -742,26 +749,22 @@ func TestBodyAfterALongHead(t *testing.T) {
 			if len(events) == 1 {
 				assert.Equal(t, "/b/k", events[0].Path, tc.name)
 				assert.True(t, events[0].IsS3Traffic, tc.name)
-				if tc.lengthAt+len("\r\n") <= captured {
-					assert.Equal(t, uint64(len(body)), events[0].RequestSize, tc.name)
-				}
+				assert.Equal(t, uint64(len(body)), events[0].RequestSize, tc.name)
 			}
 			followedByAGet(t, c)
 
-			// Such a request comes in the middle of the body. Of a length that
-			// is cut, only the part that is there is known to come.
-			if tc.lengthAt <= captured {
-				c.at(1000)
-				c.write(longPut(t, tc.size, tc.lengthAt, 3*len(body)))
-				for range 3 {
-					assert.Empty(t, c.write(body), tc.name)
-				}
-				c.at(5000)
-				assert.Equal(t, []summary{put(7)}, summaries(c.read(final)), tc.name)
-				followedByAGet(t, c)
+			// Such a request comes in the middle of the body.
+			c.at(1000)
+			c.write(longPut(t, tc.size, tc.lengthAt, 3*len(body)))
+			for range 3 {
+				assert.Empty(t, c.write(body), tc.name)
 			}
+			c.at(5000)
+			assert.Equal(t, []summary{put(7)}, summaries(c.read(final)), tc.name)
+			followedByAGet(t, c)
 
-			// It is refused before the body is sent, which it then is not.
+			// It is refused before the body is sent, which it then is not, as
+			// the client has said (Expect).
 			c.at(1000)
 			c.write(head)
 			c.at(5000)
@@ -789,6 +792,222 @@ func TestBodyAfterALongHead(t *testing.T) {
 		assert.Empty(t, c.write(getHead)) // sooner than it could be the next
 		c.at(5000)
 		assert.Len(t, c.read(final), 1)
+	})
+}
+
+// A client can write the head of a request in any number of parts. Where it ends,
+// and what length it gives, are found all the same. (What the request is for is
+// told by the first part alone.)
+func TestRequestHeadCutAnywhere(t *testing.T) {
+	const captured = len(RawEvent{}.Data)
+	eachTransport(t, func(t *testing.T, c conn) {
+		body := getHead // looks like the next request
+		upload := func(name string, parts ...string) {
+			t.Helper()
+			c.at(1000)
+			for _, part := range parts {
+				require.Empty(t, c.write(part), name)
+			}
+			require.Empty(t, c.write(body), name)
+			c.at(5000)
+			require.Equal(t, []summary{{"PUT_OBJECT", 200, 4 * time.Millisecond, 7}}, summaries(c.read(final)), name)
+			// The response is missed: the next request comes when all is sent, and
+			// not one write sooner.
+			for _, part := range append(parts, body) {
+				require.Empty(t, c.write(part), name)
+			}
+			followedByAGet(t, c)
+		}
+		head := longPut(t, 400, 300, len(body))
+		line := strings.Index(head, "\n") + 1
+		for cut := line; cut < len(head); cut++ {
+			upload(fmt.Sprintf("cut at %d", cut), head[:cut], head[cut:])
+		}
+		upload("byte by byte", append([]string{head[:line]}, strings.Split(head[line:], "")...)...)
+		long := longPut(t, captured+600, captured+300, len(body))
+		for _, cut := range []int{100, captured - 1, captured, captured + 1, captured + 290, captured + 299, captured + 300, len(long) - 3, len(long) - 1} {
+			upload(fmt.Sprintf("long, cut at %d", cut), long[:cut], long[cut:])
+		}
+	})
+}
+
+// What a head says of the length of its body in another way than usual counts,
+// and if it is not clear what it says the next request is not taken for the body.
+func TestLengthOfAnUpload(t *testing.T) {
+	eachTransport(t, func(t *testing.T, c conn) {
+		for headers, known := range map[string]bool{
+			"content-length:102\r\n":                                    true,
+			"CONTENT-LENGTH: \t 102 \r\n":                               true,
+			"Content-Length: 102\n":                                     true,
+			"X-Content-Length: 5\r\nContent-Length: 102\r\n":            true,
+			"x-a: Content-Length: 5\r\nContent-Length: 102\r\nb: 7\r\n": true,
+			"Content-Lengths: 5\r\nContent-Length: 000102\r\n":          true,
+			"Content-Length: 102\r\nContent-Length: 5\r\n":              false,
+			"Content-Length: 102, 102\r\n":                              false,
+			"Content-Length: -102\r\n":                                  false,
+			"Content-Length:\r\n":                                       false,
+			"Content-Length: 102\r\nTransfer-Encoding: chunked\r\n":     false,
+			"transfer-encoding:chunked\r\nContent-Length: 102\r\n":      false,
+			"Host: x\r\n": false,
+		} {
+			body := getHead + strings.Repeat(".", 102-len(getHead))
+			c.at(1000)
+			c.write("PUT /b/k HTTP/1.1\r\nx-amz-date: 20260101T000000Z\r\n" + headers + "\r\n")
+			c.write(body)
+			c.at(5000)
+			events := c.read(final)
+			require.Len(t, events, 1)
+			if known {
+				assert.Equal(t, "/b/k", events[0].Path, headers)
+			} else {
+				assert.Equal(t, "/b/other", events[0].Path, headers)
+			}
+			assert.Empty(t, c.pending(), headers)
+		}
+	})
+}
+
+// A write can take less than it is given, or nothing. The client then writes the
+// rest, or tries again, and none of it is counted twice.
+func TestWriteThatTakesLess(t *testing.T) {
+	eachTransport(t, func(t *testing.T, c conn) {
+		body := getHead + getHead
+		data := strings.Replace(putHead, "Content-Length: 40", fmt.Sprintf("Content-Length: %d", len(body)), 1) + body
+		head := len(data) - len(body)
+		put := []summary{{"PUT_OBJECT", 200, 4 * time.Millisecond, 7}}
+		for _, answered := range []bool{true, false} {
+			finish := func(name string) {
+				t.Helper()
+				if answered {
+					c.at(5000)
+					require.Equal(t, put, summaries(c.read(final)), name)
+				}
+				followedByAGet(t, c)
+			}
+			for taken := 1; taken < len(data); taken++ {
+				name := fmt.Sprintf("takes %d of %d", taken, len(data))
+				c.at(1000)
+				require.Empty(t, c.writeTaking(taken, data), name)
+				require.Empty(t, c.writeTaking(-11, data[taken:]), name)
+				require.Empty(t, c.write(data[taken:]), name)
+				finish(name)
+			}
+
+			// The body by itself, whose halves look like requests.
+			c.at(1000)
+			c.write(data[:head])
+			c.writeTaking(-1, body)
+			c.writeTaking(len(getHead), body)
+			c.writeTaking(-1, getHead)
+			c.writeTaking(-1, getHead)
+			c.write(getHead)
+			finish("body")
+		}
+
+		// None of the request was taken: it is sent when it is.
+		c.at(100)
+		c.writeTaking(-1, data)
+		c.at(1000)
+		c.write(data)
+		c.at(5000)
+		assert.Equal(t, put, summaries(c.read(final)))
+
+		// The client gives it up.
+		c.writeTaking(-1, data)
+		followedByAGet(t, c)
+	})
+}
+
+// If a write is not seen to return it has taken all, as most do.
+func TestWriteWithoutItsReturn(t *testing.T) {
+	eachTransport(t, func(t *testing.T, c conn) {
+		if c.send == "go_write" {
+			t.Skip("see TestGoWriteThatBeginsAgain")
+		}
+		write := func(data string) {
+			t.Helper()
+			assert.Empty(t, c.do("%s:? %d 1 %d %s", c.send, testPID, c.id, toHex([]string{data})))
+		}
+		body := getHead[:20] + getHead[:20]
+		c.at(1000)
+		write(putHead)
+		write(body[:20])
+		write(body[20:])
+		c.at(5000)
+		assert.Equal(t, []summary{{"PUT_OBJECT", 200, 4 * time.Millisecond, 7}}, summaries(c.read(final)))
+
+		write(putHead)
+		write(body)
+		followedByAGet(t, c)
+		write(putHead + body)
+		followedByAGet(t, c)
+	})
+}
+
+// A Go function that needs a larger stack begins again when it has it. That is
+// one write, for the head and for the body.
+func TestGoWriteThatBeginsAgain(t *testing.T) {
+	h := newHost(t)
+	c := conn{h, transports[len(transports)-1], 5}
+	require.Equal(t, "go_write", c.send)
+	write := func(data string) {
+		t.Helper()
+		encoded := toHex([]string{data})
+		assert.Empty(t, c.do("go_write_enter %d 1 %d %s", testPID, c.id, encoded))
+		assert.Empty(t, c.do("go_write_enter %d 1 %d %s", testPID, c.id, encoded))
+		assert.Empty(t, c.do("go_write_return %d 1 %d %s", testPID, c.id, encoded))
+	}
+	body := getHead[:20]
+	for _, answered := range []bool{true, false} {
+		c.at(1000)
+		write(putHead)
+		write(body)
+		write(body)
+		if answered {
+			c.at(5000)
+			assert.Equal(t, []summary{{"PUT_OBJECT", 200, 4 * time.Millisecond, 7}}, summaries(c.read(final)))
+		}
+		followedByAGet(t, c)
+	}
+}
+
+// An upload can be refused while the client is sending it, which may then go on:
+// the rest is no request, whatever it looks like, nor is what a server says next
+// an answer to one.
+func TestUploadRefusedEarly(t *testing.T) {
+	eachTransport(t, func(t *testing.T, c conn) {
+		head := strings.Replace(putHead, "Expect: 100-continue\r\n", "", 1)
+		body := getHead[:20] + getHead[:20]
+		refused := []summary{{"PUT_OBJECT", 403, time.Millisecond, 7}}
+		for sent := 0; sent < len(body); sent += 10 {
+			c.at(1000)
+			c.write(head + body[:sent])
+			c.at(2000)
+			assert.Equal(t, refused, summaries(c.read(rejection)), "after %d", sent)
+			for at := sent; at < len(body); at += 10 {
+				assert.Empty(t, c.write(body[at:at+10]), "after %d", sent)
+				assert.Empty(t, c.read(rejection), "after %d", sent)
+			}
+			followedByAGet(t, c)
+
+			// Or it closes the connection.
+			c.at(1000)
+			c.write(head + body[:sent])
+			c.at(2000)
+			assert.Equal(t, refused, summaries(c.read(rejection)), "after %d", sent)
+			assert.Empty(t, c.do("%s %d 1 %d", c.renew, testPID, c.id))
+			assert.Empty(t, c.pending())
+			followedByAGet(t, c)
+		}
+
+		// All was sent, or the client waits for an answer before it sends the body.
+		for _, data := range []string{head + body, putHead} {
+			c.at(1000)
+			c.write(data)
+			c.at(2000)
+			assert.Equal(t, refused, summaries(c.read(rejection)))
+			followedByAGet(t, c)
+		}
 	})
 }
 
@@ -871,9 +1090,21 @@ func TestVectorWithTheBody(t *testing.T) {
 		c.write("", uploadBody)
 		followedByAGet(t, c)
 
-		// More buffers than are looked at.
+		// More buffers than are looked at. How much the call took is known.
+		many := append([]string{putHead}, strings.Split(uploadBody[:14], "")...)
 		c.at(1000)
-		c.write(append([]string{putHead}, strings.Split(uploadBody[:10], "")...)...)
+		c.write(many...)
+		c.write(getHead[:26])
+		c.at(2000)
+		assert.Equal(t, []summary{{"PUT_OBJECT", 200, time.Millisecond, 7}}, summaries(c.read(final)))
+		c.at(1000)
+		c.write(many...)
+		c.write(uploadBody[14:])
+		followedByAGet(t, c)
+
+		// If that is not seen, this can be the next request.
+		c.at(1000)
+		c.do("%s:? %d 1 %d %s", c.send, testPID, c.id, toHex(many))
 		followedByAGet(t, c)
 	}
 }
@@ -1117,6 +1348,30 @@ func TestReadInsideATLSRead(t *testing.T) {
 	events := h.do("leave_ssl_read %d 1 %d %s", testPID, handle, toHex([]string{final}))
 	assert.Equal(t, []summary{{"GET_OBJECT", 200, 2 * time.Millisecond, 7}}, summaries(events))
 	assert.Empty(t, h.pending())
+}
+
+// The writes that a TLS library makes do not count for what it was given.
+func TestWriteInsideATLSWrite(t *testing.T) {
+	const handle, fd = 0x7f0000001000, 9
+	h := newHost(t)
+	body := getHead[:20] + getHead[:20]
+	ciphertext := toHex([]string{"\x17\x03\x03\x00\x60" + strings.Repeat(".", 96)})
+	for _, answered := range []bool{true, false} {
+		h.at(1000)
+		for _, data := range []string{putHead, body[:20], body[20:]} {
+			h.do("enter_ssl_write %d 1 %d %s", testPID, handle, toHex([]string{data}))
+			h.do("write:50 %d 1 %d %s", testPID, fd, ciphertext)
+			h.do("write:-11 %d 1 %d %s", testPID, fd, ciphertext)
+			h.do("read %d 1 %d -11", testPID, fd)
+			h.do("leave_ssl_write %d 1 %d %s", testPID, handle, toHex([]string{data}))
+		}
+		c := conn{h, transports[5], handle}
+		if answered {
+			h.at(3000)
+			assert.Equal(t, []summary{{"PUT_OBJECT", 200, 2 * time.Millisecond, 7}}, summaries(c.read(final)))
+		}
+		followedByAGet(t, c)
+	}
 }
 
 // A client that gives up on a request closes the connection. What is opened

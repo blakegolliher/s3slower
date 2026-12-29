@@ -424,6 +424,9 @@ func (p *Pipeline) handleEvent(raw *RawEvent) {
 	// The BPF program copies only the bytes each call transferred, so
 	// parse just those; the rest of each buffer is stale scratch space.
 	s3event.ParseFromRaw(raw.Data[:min(int(raw.ReqSize), len(raw.Data))], p.s3Endpoints)
+	if raw.HasReqLength != 0 {
+		s3event.RequestSize = raw.ReqLength // the header may be past what is captured
+	}
 	s3event.ParseStatusCode(raw.RespData[:min(int(raw.RespSize), len(raw.RespData))])
 
 	if raw.IsPartial != 0 {

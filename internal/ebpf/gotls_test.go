@@ -72,7 +72,7 @@ func buildGo(t *testing.T, source string, cgo bool, args ...string) string {
 
 // symbolTableProbePoints reads the two functions' file offsets and Read's
 // size from the ELF symbol table: the ground truth for an unstripped binary.
-func symbolTableProbePoints(t *testing.T, path string) (write, read, readSize uint64, ok bool) {
+func symbolTableProbePoints(t *testing.T, path string) (write, writeSize, read, readSize uint64, ok bool) {
 	t.Helper()
 	f, err := elf.Open(path)
 	require.NoError(t, err)
@@ -92,12 +92,12 @@ func symbolTableProbePoints(t *testing.T, path string) (write, read, readSize ui
 	for _, s := range append(symbols, dynamic...) {
 		switch s.Name {
 		case goTLSWrite:
-			write = fileOffset(s.Value)
+			write, writeSize = fileOffset(s.Value), s.Size
 		case goTLSRead:
 			read, readSize = fileOffset(s.Value), s.Size
 		}
 	}
-	return write, read, readSize, write != 0 && read != 0
+	return write, writeSize, read, readSize, write != 0 && read != 0
 }
 
 // The function that ends a connection is found as well, in the same places.
@@ -182,7 +182,7 @@ func TestAnalyzeGoTLSBinaryFindsStrippedFunctions(t *testing.T) {
 			require.True(t, hasSymbolTable(t, withSymbols))
 			require.False(t, hasSymbolTable(t, stripped), "the stripped build still has a symbol table")
 
-			wantWrite, wantRead, readSize, ok := symbolTableProbePoints(t, withSymbols)
+			wantWrite, writeSize, wantRead, readSize, ok := symbolTableProbePoints(t, withSymbols)
 			require.True(t, ok, "test program does not define the crypto/tls functions")
 
 			for _, path := range []string{withSymbols, stripped} {
@@ -191,6 +191,7 @@ func TestAnalyzeGoTLSBinaryFindsStrippedFunctions(t *testing.T) {
 				assert.Equal(t, wantWrite, points.Write, "file offset of Write")
 				assert.Equal(t, wantRead, points.Read, "file offset of Read")
 				requireReturnsInside(t, path, points.Read, readSize, points.ReadReturns)
+				requireReturnsInside(t, path, points.Write, writeSize, points.WriteReturns)
 			}
 		})
 	}
@@ -207,7 +208,7 @@ func TestAnalyzeGoTLSBinaryCorpus(t *testing.T) {
 	for _, path := range paths {
 		requireLookupMatchesReference(t, path)
 		points, err := analyzeGoTLSBinary(path)
-		wantWrite, wantRead, readSize, ok := symbolTableProbePoints(t, path)
+		wantWrite, writeSize, wantRead, readSize, ok := symbolTableProbePoints(t, path)
 		if err != nil {
 			assert.False(t, ok, "%s defines the crypto/tls functions but was refused: %v", path, err)
 			t.Logf("%s: not traced: %v", path, err)
@@ -220,6 +221,7 @@ func TestAnalyzeGoTLSBinaryCorpus(t *testing.T) {
 		assert.Equal(t, wantWrite, points.Write, "%s: file offset of Write", path)
 		assert.Equal(t, wantRead, points.Read, "%s: file offset of Read", path)
 		requireReturnsInside(t, path, points.Read, readSize, points.ReadReturns)
+		requireReturnsInside(t, path, points.Write, writeSize, points.WriteReturns)
 		t.Logf("%s: agrees with its symbol table", path)
 	}
 }

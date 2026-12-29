@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -449,6 +450,8 @@ func TestParseRawEvent(t *testing.T) {
 		ActualRespBytes: 4096,
 		IsPartial:       1,
 		ClientType:      ClientBoto3,
+		ReqLength:       1 << 33,
+		HasReqLength:    1,
 	}
 	copy(want.Data[:], "GET /b/k HTTP/1.1\r\n")
 	want.Data[len(want.Data)-1] = 'X'
@@ -476,6 +479,8 @@ func TestRawEventMatchesBPFLayout(t *testing.T) {
 	assert.Equal(t, unsafe.Offsetof(req.Event.Comm), unsafe.Offsetof(r.Comm))
 	assert.Equal(t, unsafe.Offsetof(req.Event.ReqSize), unsafe.Offsetof(r.ReqSize))
 	assert.Equal(t, unsafe.Offsetof(req.Event.ClientType), unsafe.Offsetof(r.ClientType))
+	assert.Equal(t, unsafe.Offsetof(req.Event.ReqLength), unsafe.Offsetof(r.ReqLength))
+	assert.Equal(t, unsafe.Offsetof(req.Event.HasReqLength), unsafe.Offsetof(r.HasReqLength))
 	assert.Equal(t, unsafe.Offsetof(req.Event.Data), unsafe.Offsetof(r.Data))
 	assert.Equal(t, unsafe.Offsetof(req.Event.RespData), unsafe.Offsetof(r.RespData))
 	assert.Equal(t, len(req.Event.Data), len(r.Data))
@@ -550,8 +555,10 @@ func TestSyscallProbesAvoidSyscallWrappers(t *testing.T) {
 			assert.True(t, attached[name], "%s is in the BPF object but is never attached", name)
 		}
 	}
-	assert.Equal(t, "kprobe_sys_write", probes[0].program)
-	assert.False(t, syscallProbes[0].optional, "the write probe is the one plain HTTP cannot work without")
+	for _, group := range syscallProbes {
+		needed := slices.ContainsFunc(group.probes, func(p probe) bool { return p.program == "kprobe_sys_write" })
+		assert.Equal(t, needed, !group.optional, "the write probe is the one plain HTTP cannot work without")
+	}
 }
 
 // TestUprobesHaveSmallStacks keeps the functions of the programs on uprobes off

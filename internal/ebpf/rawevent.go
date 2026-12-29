@@ -25,6 +25,7 @@ func parseRawEvent(data []byte) (*RawEvent, error) {
 	le := binary.LittleEndian
 	e.TimestampUs = le.Uint64(data[unsafe.Offsetof(e.TimestampUs):])
 	e.LatencyUs = le.Uint64(data[unsafe.Offsetof(e.LatencyUs):])
+	e.ReqLength = le.Uint64(data[unsafe.Offsetof(e.ReqLength):])
 	e.PID = le.Uint32(data[unsafe.Offsetof(e.PID):])
 	e.TID = le.Uint32(data[unsafe.Offsetof(e.TID):])
 	e.FD = le.Uint32(data[unsafe.Offsetof(e.FD):])
@@ -34,6 +35,7 @@ func parseRawEvent(data []byte) (*RawEvent, error) {
 	e.ActualRespBytes = le.Uint32(data[unsafe.Offsetof(e.ActualRespBytes):])
 	e.IsPartial = data[unsafe.Offsetof(e.IsPartial)]
 	e.ClientType = data[unsafe.Offsetof(e.ClientType)]
+	e.HasReqLength = data[unsafe.Offsetof(e.HasReqLength)]
 	copy(e.RespData[:], data[unsafe.Offsetof(e.RespData):])
 	copy(e.Data[:], data[unsafe.Offsetof(e.Data):])
 	return &e, nil

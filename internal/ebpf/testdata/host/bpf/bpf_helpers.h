@@ -26,6 +26,7 @@ long host_delete(void *map, unsigned long key_size, unsigned long value_size, co
 long host_output(void *map, const void *data, unsigned long size);
 
 long bpf_probe_read_user(void *dst, __u32 size, const void *src);
+long bpf_probe_read_kernel(void *dst, __u32 size, const void *src);
 long bpf_get_current_comm(void *dst, __u32 size);
 __u64 bpf_ktime_get_ns(void);
 __u64 bpf_get_current_pid_tgid(void);

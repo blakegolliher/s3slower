@@ -45,7 +45,9 @@ type GoTLSProbePoints struct {
 	// moves goroutine stacks, and with them the hijacked return address), so
 	// the response is picked up by a plain uprobe on every RET instead.
 	ReadReturns []uint64
-	Close       uint64 // file offset of crypto/tls.(*Conn).Close, or 0
+	// WriteReturns are those of Write.
+	WriteReturns []uint64
+	Close        uint64 // file offset of crypto/tls.(*Conn).Close, or 0
 }
 
 // errNoGoTLS reports a file that is not a Go program using crypto/tls. It is
@@ -158,12 +160,16 @@ func locateGoTLS(r io.ReaderAt) (*GoTLSProbePoints, error) {
 				"the function was not found where expected, or the binary predates Go 1.17", name)
 		}
 	}
-	returns, err := returnOffsets(readCode)
+	readReturns, err := returnOffsets(readCode)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", goTLSRead, err)
 	}
+	writeReturns, err := returnOffsets(writeCode)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", goTLSWrite, err)
+	}
 
-	points := &GoTLSProbePoints{Write: writeOff, Read: readOff, ReadReturns: returns}
+	points := &GoTLSProbePoints{Write: writeOff, WriteReturns: writeReturns, Read: readOff, ReadReturns: readReturns}
 	// A program can be traced without this one.
 	if fn, ok := funcs[goTLSClose]; ok {
 		code, offset, err := readFunc(f, textStart+fn.Entry, fn.End-fn.Entry)

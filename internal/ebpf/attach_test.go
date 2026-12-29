@@ -339,8 +339,11 @@ func TestReadEventsAccountsForEverySample(t *testing.T) {
 // Close has a probe if the program has the function; the linker leaves it out
 // of one that does not call it.
 func TestGoProbes(t *testing.T) {
-	points := &GoTLSProbePoints{Write: 0x100, Read: 0x200, ReadReturns: []uint64{0x20, 0x40}}
+	points := &GoTLSProbePoints{Write: 0x100, WriteReturns: []uint64{0x10, 0x30}, Read: 0x200, ReadReturns: []uint64{0x20, 0x40}}
 	want := []goProbe{
+		// Before that where it begins: see forget_write in s3slower.c.
+		{"uretprobe_go_tls_write", goTLSWrite, 0x100, 0x10},
+		{"uretprobe_go_tls_write", goTLSWrite, 0x100, 0x30},
 		{"uprobe_go_tls_write", goTLSWrite, 0x100, 0},
 		{"uprobe_go_tls_read", goTLSRead, 0x200, 0},
 		{"uretprobe_go_tls_read", goTLSRead, 0x200, 0x20},

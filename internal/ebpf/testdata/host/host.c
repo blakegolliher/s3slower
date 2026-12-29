@@ -11,12 +11,16 @@
 //	config KEY VALUE                set a filter
 //	pending                         print the number of pending requests
 //	OP PID TID CONN [HEX[,HEX...]]  a call on a connection with these bytes
+//	sendfile PID TID CONN SIZE[:N]  one that sends so much of a file, or tries
 //
 // CONN is a file descriptor, or the address of a connection. For a call that
-// receives, HEX is what it returns, or -N for a failure. enter_OP and leave_OP
-// are the two halves of a call that receives, so that one can be left out or
-// come after something else; so are go_read_enter and go_read_return, with a
-// goroutine for TID. peek_OP is the call with MSG_PEEK.
+// receives, HEX is what it returns, or -N for a failure. For one that sends, it
+// is what the call is given: it takes all of that, or N bytes if it is OP:N, or
+// fails if N is negative, and with OP:? its return is not seen. enter_OP and
+// leave_OP are the two halves of a call that receives, so that one can be left
+// out or come after something else; so are go_read_enter and go_read_return, and
+// go_write_enter and go_write_return, with a goroutine for TID. peek_OP is the
+// call with MSG_PEEK.
 // "during" in front of a command has it carried out by another CPU while the next
 // event is being sent. There can be several.
 // Every line is answered with "event HEX" for each event and "ok".
@@ -51,6 +55,12 @@ long bpf_probe_read_user(void *dst, __u32 size, const void *src) {
     memset(dst, 0, size);
     printf("fault: %u bytes\n", size);
     return -14;
+}
+
+// Of what the programs have in their maps. The compiler sees to its bounds.
+long bpf_probe_read_kernel(void *dst, __u32 size, const void *src) {
+    memcpy(dst, src, size);
+    return 0;
 }
 
 // ---- maps
@@ -178,6 +188,11 @@ SYSTEM_CALL_RETURN(read)
 SYSTEM_CALL_RETURN(readv)
 SYSTEM_CALL_RETURN(recvfrom)
 SYSTEM_CALL_RETURN(recvmsg)
+SYSTEM_CALL_RETURN(write)
+SYSTEM_CALL_RETURN(sendto)
+SYSTEM_CALL_RETURN(writev)
+SYSTEM_CALL_RETURN(sendmsg)
+SYSTEM_CALL_RETURN(sendfile64)
 
 // The function returns an int, and leaves the rest of the register as it was.
 static int recvfrom_exit_32(struct pt_regs *regs) {
@@ -195,61 +210,72 @@ static const struct call {
     const char *name;
     program enter, leave;
     enum { PLAIN, VECTOR, MESSAGE, SIZE_POINTER } form;
+    int sends;
 } calls[] = {
-    {"write", kprobe_sys_write},
-    {"sendto", kprobe_sys_sendto},
-    {"writev", kprobe_sys_writev, NULL, VECTOR},
-    {"sendmsg", kprobe_sys_sendmsg, NULL, MESSAGE},
+    {"write", kprobe_sys_write, write_exit, PLAIN, 1},
+    {"sendto", kprobe_sys_sendto, sendto_exit, PLAIN, 1},
+    {"writev", kprobe_sys_writev, writev_exit, VECTOR, 1},
+    {"sendmsg", kprobe_sys_sendmsg, sendmsg_exit, MESSAGE, 1},
     {"read", kprobe_sys_read, read_exit},
     {"recvfrom", kprobe_sys_recvfrom, recvfrom_exit},
     {"readv", kprobe_sys_readv, readv_exit, VECTOR},
     {"recvmsg", kprobe_sys_recvmsg, recvmsg_exit, MESSAGE},
     {"recvfrom_32", kprobe_sys_recvfrom, recvfrom_exit_32},
     {"sendto_32", kprobe_sys_sendto, recvfrom_exit_32},  // both are socketcall
-    {"ssl_write", uprobe_ssl_write},
+    {"ssl_write", uprobe_ssl_write, uretprobe_tls_write, PLAIN, 1},
+    {"ssl_write_ex", uprobe_ssl_write_ex, uretprobe_ssl_write_ex, SIZE_POINTER, 1},
     {"ssl_read", uprobe_ssl_read, uretprobe_ssl_read},
     {"ssl_read_ex", uprobe_ssl_read_ex, uretprobe_ssl_read_ex, SIZE_POINTER},
-    {"gnutls_send", uprobe_gnutls_send},
+    {"gnutls_send", uprobe_gnutls_send, uretprobe_tls_write, PLAIN, 1},
     {"gnutls_recv", uprobe_gnutls_recv, uretprobe_gnutls_recv},
-    {"pr_write", uprobe_pr_write},
+    {"pr_write", uprobe_pr_write, uretprobe_tls_write, PLAIN, 1},
     {"pr_read", uprobe_pr_read, uretprobe_pr_read},
     {"connect", kprobe_sys_connect},
     {"close", close_enter},
     {"tls_free", uprobe_tls_free},
 };
 
+// find_call returns the call an operation names, up to a colon.
 static const struct call *find_call(const char *name) {
     for (unsigned long i = 0; i < sizeof(calls) / sizeof(calls[0]); i++)
-        if (!strcmp(name, calls[i].name))
+        if (strlen(calls[i].name) == strcspn(name, ":") && !strncmp(name, calls[i].name, strlen(calls[i].name)))
             return &calls[i];
     return NULL;
 }
 
-// Half a call that receives into a buffer, or a vector of one. The buffer
-// outlives the command that starts the call.
+// Half a call that receives into a buffer, or a vector of one, or sends what is
+// in it. The buffer outlives the command that starts the call.
 static void run_half(const struct call *c, int enter, unsigned long conn, const char *arg) {
     static char buffer[1 << 16];
     static struct user_iovec_t vec;
     struct pt_regs ctx = {0};
-    allow(buffer, sizeof(buffer));
+    struct bytes data;
+    parse_hex(arg, &data, 1);
+    unsigned long size = c->sends ? data.size : sizeof(buffer);
+    allow(buffer, size);
+    if (!enter || c->sends)
+        memcpy(buffer, data.start, data.size);
     if (enter) {
         vec.base = (__u64)(unsigned long)buffer;
-        vec.len = sizeof(buffer);
+        vec.len = size;
         allow(&vec, sizeof(vec));
         ctx.di = conn;
         ctx.si = c->form == VECTOR ? (unsigned long)&vec : (unsigned long)buffer;
-        ctx.dx = c->form == VECTOR ? 1 : sizeof(buffer);
+        ctx.dx = c->form == VECTOR ? 1 : size;
         c->enter(&ctx);
         return;
     }
-    struct bytes data;
-    parse_hex(arg, &data, 1);
-    memcpy(buffer, data.start, data.size);
     ctx.ax = data.size;
     c->leave(&ctx);
 }
 
-static void run_call(const struct call *c, unsigned long conn, unsigned long flags, const char *arg) {
+// written returns what a call that was given size bytes returns: see OP:N.
+static long written(const char *op, long size) {
+    const char *n = strchr(op, ':');
+    return n ? atol(n + 1) : size;
+}
+
+static void run_call(const struct call *c, const char *op, unsigned long conn, unsigned long flags, const char *arg) {
     enum { MAX = 16 };
     struct bytes data[MAX] = {{0}};
     long result = 0;
@@ -269,6 +295,8 @@ static void run_call(const struct call *c, unsigned long conn, unsigned long fla
         vec[i].len = data[i].size;
     }
     struct user_msghdr_t msg = {.iov = (__u64)(unsigned long)vec, .iovlen = n};
+    if (c->sends)
+        result = written(op, result);
     unsigned long read_bytes = result > 0 ? result : 0;
     allow(vec, n * sizeof(vec[0]));
     allow(&msg, sizeof(msg));
@@ -291,7 +319,7 @@ static void run_call(const struct call *c, unsigned long conn, unsigned long fla
         break;
     }
     c->enter(&ctx);
-    if (!c->leave)
+    if (!c->leave || strchr(op, '?'))
         return;
     ctx = (struct pt_regs){.ax = c->form == SIZE_POINTER ? result > 0 : result};
     c->leave(&ctx);
@@ -331,11 +359,20 @@ static int run(const char *line) {
         } else if (!strcmp(op, "sendfile")) {
             struct pt_regs ctx = {.di = conn, .cx = strtoul(arg, NULL, 10)};
             kprobe_sys_sendfile(&ctx);
-        } else if (!strcmp(op, "go_write")) {
+            ctx = (struct pt_regs){.ax = strchr(arg, ':') ? strtol(strchr(arg, ':') + 1, NULL, 10) : strtoul(arg, NULL, 10)};
+            sendfile64_exit(&ctx);
+        } else if (!strncmp(op, "go_write", 8)) {
+            static char out[1 << 16];
             struct bytes data;
             parse_hex(arg, &data, 1);
-            struct pt_regs ctx = {.ax = conn, .bx = (unsigned long)data.start, .cx = data.size, .r14 = tid};
-            uprobe_go_tls_write(&ctx);
+            memcpy(out, data.start, data.size);
+            allow(out, data.size);
+            struct pt_regs ctx = {.ax = conn, .bx = (unsigned long)out, .cx = data.size, .r14 = tid};
+            if (strcmp(op, "go_write_return"))
+                uprobe_go_tls_write(&ctx);
+            ctx = (struct pt_regs){.ax = written(op, data.size), .r14 = tid};
+            if (strcmp(op, "go_write_enter") && !strchr(op, '?'))
+                uretprobe_go_tls_write(&ctx);
         } else if (!strcmp(op, "go_close")) {
             struct pt_regs ctx = {.ax = conn, .r14 = tid};
             uprobe_go_tls_close(&ctx);
@@ -350,9 +387,9 @@ static int run(const char *line) {
             struct pt_regs ctx = {.ax = arg[0] == '-' ? 0 : data.size, .r14 = tid};
             uretprobe_go_tls_read(&ctx);
         } else if (find_call(op)) {
-            run_call(find_call(op), conn, 0, arg);
+            run_call(find_call(op), op, conn, 0, arg);
         } else if (!strncmp(op, "peek_", 5) && find_call(op + 5)) {
-            run_call(find_call(op + 5), conn, MSG_PEEK, arg);
+            run_call(find_call(op + 5), op, conn, MSG_PEEK, arg);
         } else if (!strncmp(op, "enter_", 6) && find_call(op + 6)) {
             run_half(find_call(op + 6), 1, conn, arg);
         } else if (!strncmp(op, "leave_", 6) && find_call(op + 6)) {
