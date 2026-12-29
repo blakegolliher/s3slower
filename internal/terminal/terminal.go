@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -53,8 +54,9 @@ type Writer struct {
 	torn bool
 
 	top     *topView
-	topStop chan struct{}
+	topStop chan struct{} // nil before Start
 	topDone chan struct{}
+	stopTop sync.Once
 
 	stopWait time.Duration // how long Stop waits for a redraw at most
 }
@@ -84,7 +86,8 @@ func NewWriter(out io.Writer, mode OutputMode, maxURLLen int) *Writer {
 func (w *Writer) Redraws() bool { return w.top != nil }
 
 // Start begins periodic redraws for the top view; other modes need no
-// background work.
+// background work. They are begun once: after Stop it has no effect, since the
+// last redraw may still be held up.
 func (w *Writer) Start() {
 	if w.top != nil && w.topStop == nil {
 		stop, done := make(chan struct{}), make(chan struct{})
@@ -100,15 +103,20 @@ func (w *Writer) Start() {
 // waited for, so that nothing is written once Stop has returned, but only for
 // a moment: a terminal that takes nothing (Ctrl-S, or a pipe nobody reads)
 // must not keep s3slower from ending.
+//
+// The redraw that was given up on is written when the terminal takes it, and is
+// the last one.
 func (w *Writer) Stop() {
-	if w.topStop != nil {
+	if w.topStop == nil {
+		return
+	}
+	w.stopTop.Do(func() {
 		close(w.topStop)
 		select {
 		case <-w.topDone:
 		case <-time.After(w.stopWait):
 		}
-		w.topStop, w.topDone = nil, nil
-	}
+	})
 }
 
 // WriteHeader writes the table header, the first time it is called. The other
