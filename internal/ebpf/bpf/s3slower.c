@@ -1283,9 +1283,12 @@ int uretprobe_go_tls_read(struct pt_regs *ctx) {
     __u64 handle = args->conn;  // the connection saved at entry
     bpf_map_delete_elem(&go_read_args, &key);
 
-    // Go ABI: RAX = bytes read (same register as C return value)
+    // Go ABI: RAX = bytes read (same register as C return value). With none
+    // there is an error, and not only at the end of the connection: after a
+    // deadline that has passed the client can read on. At the end it closes
+    // the connection, which is seen.
     int ret = (int)PT_REGS_RC(ctx);
-    if (ret < 0)
+    if (ret <= 0)
         return 0;
 
     struct conn_key_t req_key = tls_conn(pid, handle);

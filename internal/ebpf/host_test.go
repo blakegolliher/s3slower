@@ -389,8 +389,8 @@ func TestResponseHeadWithoutItsEnd(t *testing.T) {
 			assert.Empty(t, renew(), "again")
 		})
 		t.Run("end_of_input", func(t *testing.T) {
-			if c.recv == "ssl_read_ex" {
-				t.Skip("the function does not tell the end from a failure")
+			if c.recv == "ssl_read_ex" || c.recv == "go_read" {
+				t.Skip("what the function returns does not tell the end from a failure")
 			}
 			begin(line, length)
 			assert.Equal(t, read, summaries(c.end()))
@@ -430,6 +430,44 @@ func TestResponseHeadWithoutItsEnd(t *testing.T) {
 		})
 		followedByAGet(t, c)
 	})
+}
+
+// Read of a TLS connection in Go returns no bytes both at the end and when its
+// deadline has passed, after which the client can go on reading. The end shows
+// when the connection is closed, or used for the next request.
+func TestGoReadPastItsDeadline(t *testing.T) {
+	h := newHost(t)
+	c := conn{h, transports[len(transports)-1], 5}
+	require.Equal(t, "go_read", c.recv)
+	want := []summary{{"GET_OBJECT", 200, time.Millisecond, 7}}
+	for cut := range strings.Index(final, "payload") {
+		c.at(1000)
+		c.write(getHead)
+		c.at(2000)
+		if cut > 0 {
+			assert.Empty(t, c.read(final[:cut]))
+		}
+		assert.Empty(t, c.end(), "cut at %d", cut)
+		assert.Empty(t, c.end(), "cut at %d", cut)
+		if cut > 0 {
+			c.at(9000)
+		}
+		assert.Equal(t, want, summaries(c.read(final[cut:])), "cut at %d", cut)
+	}
+
+	const line = "HTTP/1.1 200 OK\r\nContent-Length: 7\r\n"
+	for _, next := range []func() []*event.S3Event{
+		func() []*event.S3Event { return c.do("go_close %d 1 %d", testPID, c.id) },
+		func() []*event.S3Event { return c.write(getHead) },
+	} {
+		c.at(1000)
+		c.write(getHead)
+		c.at(2000)
+		c.read(line)
+		assert.Empty(t, c.end())
+		c.at(9000)
+		assert.Equal(t, want, summaries(next()))
+	}
 }
 
 // A read of no bytes returns 0 as well, and is not the end.
