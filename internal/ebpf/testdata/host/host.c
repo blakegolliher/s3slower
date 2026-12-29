@@ -21,6 +21,7 @@
 // out or come after something else; so are go_read_enter and go_read_return, and
 // go_write_enter and go_write_return, with a goroutine for TID. peek_OP is the
 // call with MSG_PEEK.
+// "unreadable N" has the next N looks at the memory of the process fail.
 // "during" in front of a command has it carried out by another CPU while the next
 // event is being sent. There can be several.
 // Every line is answered with "event HEX" for each event and "ok".
@@ -44,7 +45,14 @@ static void allow(const void *start, unsigned long size) {
     readable[readable_count++].size = size;
 }
 
+static long unreadable;
+
 long bpf_probe_read_user(void *dst, __u32 size, const void *src) {
+    if (unreadable > 0) {
+        unreadable--;
+        memset(dst, 0, size);
+        return -14;
+    }
     for (int i = 0; i < readable_count; i++) {
         const char *start = readable[i].start;
         if ((const char *)src >= start && (const char *)src + size <= start + readable[i].size) {
@@ -347,6 +355,8 @@ static int run(const char *line) {
             during[during_count++] = strdup(line + strlen("during "));
         } else if (!strcmp(op, "time")) {
             now_us = pid;
+        } else if (!strcmp(op, "unreadable")) {
+            unreadable = pid;
         } else if (!strcmp(op, "config")) {
             __u32 key = pid;
             __u64 value = tid;

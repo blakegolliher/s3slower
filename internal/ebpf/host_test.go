@@ -1028,6 +1028,72 @@ func TestWriteWithoutItsReturn(t *testing.T) {
 	})
 }
 
+// The memory of a process cannot be looked at for some microseconds while the
+// kernel splits a huge page, wherever a program is at the time. That must not
+// change anything of what is reported.
+func TestMemoryThatIsBeingSplit(t *testing.T) {
+	long := "HTTP/1.1 200 OK\r\nx-a: " + strings.Repeat("x", 1000) + "\r\nContent-Length: 7\r\n\r\npayload"
+	body := getHead + getHead // whose halves look like requests
+	head := longPut(t, 2500, 2400, len(body))
+	eachTransport(t, func(t *testing.T, c conn) {
+		for _, tries := range []int{1, 40} {
+			split := func() { c.do("unreadable %d", tries) }
+			for _, response := range []string{final, long} {
+				for _, parts := range [][]string{{getHead}, {head, getHead, getHead}, {head + body}, {head[:2100], head[2100:], body}} {
+					for _, answered := range []bool{true, false} {
+						for at, part := range parts {
+							c.at(1000 + at)
+							split()
+							require.Empty(t, c.write(part))
+						}
+						if !answered {
+							split()
+							followedByAGet(t, c)
+							continue
+						}
+						c.at(4000)
+						split()
+						events := c.read(interim + response[:30])
+						c.at(5000)
+						split()
+						events = append(events, c.read(response[30:])...)
+						want := summary{"PUT_OBJECT", 200, 3 * time.Millisecond, 7}
+						if len(parts) == 1 && parts[0] == getHead {
+							want.Operation = "GET_OBJECT"
+						}
+						require.Equal(t, []summary{want}, summaries(events))
+						require.Empty(t, c.pending())
+					}
+				}
+			}
+		}
+		c.do("unreadable 0")
+	})
+}
+
+// What a program writes can be in memory that is not there before the kernel
+// looks for it: a file that is mapped, say. It counts all the same.
+func TestWriteOfMemoryThatIsNotThere(t *testing.T) {
+	h := newHost(t)
+	c := conn{h, transports[0], 5}
+	require.Equal(t, "write", c.send)
+	for _, taken := range []int{-14, 1, 100, 102} {
+		body := getHead
+		c.at(1000)
+		c.write(longPut(t, 300, 200, len(body)))
+		c.do("unreadable 1")
+		c.writeTaking(min(taken, len(body)), body)
+		if taken < len(body) {
+			c.write(body[max(taken, 0):])
+		}
+		followedByAGet(t, c)
+	}
+	// One that failed was no request.
+	c.do("unreadable 1")
+	c.writeTaking(-14, getHead)
+	assert.Empty(t, c.pending())
+}
+
 // A Go function that needs a larger stack begins again when it has it. That is
 // one write, for the head and for the body.
 func TestGoWriteThatBeginsAgain(t *testing.T) {

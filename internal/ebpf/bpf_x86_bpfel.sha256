@@ -1,5 +1,5 @@
 # What bpf_x86_bpfel.o was made of, by make generate with:
 # clang version 22.1.8 (RESF 22.1.8-1.el9)
-63700875d7d29614dcd83233edf204b88d838a1f646d6abe2fed3310fa9358a4  bpf/s3slower.c
+5422508704e0c5b6b5feb02487c0963adda37b0b9f346a01a293d40ece7458cd  bpf/s3slower.c
 3ab995f0af766e0adae3d082ac232a945aa40591fa66e41b09fe3a8736866da1  bpf/vmlinux.h
-b489e7d1c2a58d02c3cdcbb057ccea3a92c4ae256f650ddff7cd4afcb2aa9a9b  bpf_x86_bpfel.o
+4229a1ab3ab1d933883f1da4cba9c31c4f6826cd96a9e5022960366de50da0ab  bpf_x86_bpfel.o

@@ -23,6 +23,7 @@
 - The size of an upload is now known if its headers are longer than 2 KB.
 - **The size of a response was 0 if its `Content-Length` came after the first 768 bytes of the headers**, as it does from many servers for an object with much metadata.
 - With `--debug`, a request that took the place of one whose answer was not seen is named, as its status and latency may be of that one. This is so of clients that send a request before they have the answer to the last on the same connection (HTTP pipelining), which s3slower does not support.
+- About 1 in 50,000 requests of Go programs that had just started was missed, or reported without its status or size: the kernel was moving the memory it is in at that moment. s3slower now looks again.
 - The size of a response in chunks counted what frames them: 5 bytes for one without a body. It is that of the payload that arrives with the head.
 - **An upload could be reported as the request that its content looks like.** This took an upload with more than 2 KB of headers whose content begins like an HTTP request. The operation, the bucket and the key were then those in the content.
 - **`pid: 0.5` in the config file had every process traced.** The fraction was cut off, and 0 is every process. The settings that are whole numbers now refuse a fraction, with their name and line, at the start and when the file is read again.

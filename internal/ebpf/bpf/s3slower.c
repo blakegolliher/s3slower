@@ -135,6 +135,9 @@ struct req_info_t {
 #define CALL_SENDFILE 9
 #define CALL_TLS_READ 10  // this one and the next are no system calls
 #define CALL_TLS_WRITE 11
+// Added to CALL_WRITE: the bytes were not there to be looked at, and are when it
+// returns. call_t.request is the time it began.
+#define CALL_UNSEEN 0x100
 
 // Identifies a connection of a process: by its file descriptor, or by the
 // address of the TLS library's handle. All of the address counts, since memory
@@ -294,6 +297,21 @@ struct {
 #else
 #define AT_MOST(n, max) ((n) <= (max) ? (n) : (max))
 #endif
+
+// Copies n bytes from the memory of the client. Returns 0, or less if it failed.
+//
+// Memory that is there cannot be read for 5 to 12 microseconds while the kernel
+// splits the huge page it is part of, as it does when the client gives back some
+// of that. Go programs do, mostly when they have just started. A BPF program
+// cannot wait for it other than like this: so many tries take some 40.
+#define MAX_READ_TRIES 128
+static __noinline long read_client(void *dst, __u32 n, const void *src) {
+    for (int i = 0; i < MAX_READ_TRIES; i++) {
+        if (bpf_probe_read_user(dst, n, src) == 0)
+            return 0;
+    }
+    return -1;
+}
 
 // Check if we should filter this PID
 static __always_inline int should_filter_pid(__u32 pid) {
@@ -469,7 +487,7 @@ __noinline __u32 follow_response(__u64 conn, __u32 pid, __u32 kind, __u64 ptr, _
     __u64 from = AT_MOST(req->resp_have, MAX_RESP_SIZE - 1);
     __u64 room = MAX_RESP_SIZE - from;
     __u32 n = AT_MOST(len < room ? len : room, MAX_RESP_SIZE);
-    if (bpf_probe_read_user(req->event.resp_data + from, n, (const void *)ptr) < 0)
+    if (read_client(req->event.resp_data + from, n, (const void *)ptr) < 0)
         return len < MIN_RESP_SIZE ? len : 0;  // what came before may have a status
 
     __u32 have = from + n;
@@ -556,7 +574,7 @@ __noinline __u32 scan_head(__u64 conn, __u32 pid, __u32 which, __u64 ptr, __u32 
     __u32 n = AT_MOST(len, HEAD_CHUNK);
     long failed;
     if (ptr) {
-        failed = bpf_probe_read_user(head->chunk, n, (const void *)ptr);
+        failed = read_client(head->chunk, n, (const void *)ptr);
     } else {
         const char *captured = which == RESPONSE ? req->event.resp_data : req->event.data;
         failed = bpf_probe_read_kernel(head->chunk, n, (const void *)((__u64)captured + head->size));
@@ -650,7 +668,7 @@ static __noinline int count_written(const struct conn_key_t *key, struct req_inf
         if (seen == here) {
             __u32 last = 0;
             if (seen >= sizeof(last))
-                bpf_probe_read_user(&last, sizeof(last), (const void *)(buf + seen - sizeof(last)));
+                read_client(&last, sizeof(last), (const void *)(buf + seen - sizeof(last)));
             if (head_ends(__builtin_bswap32(last)))
                 req->heads[REQUEST].found |= HEAD_IN_DATA;
             goto count;
@@ -753,9 +771,9 @@ static __noinline int end_request(void *ctx, const struct conn_key_t *req_key) {
     return forget_request(req_key, id);
 }
 
-// Records the request that begins with the count bytes at buf as the one that is
-// pending on a connection. The write has total bytes. Returns its id.
-static __noinline __u64 begin_request(const struct conn_key_t *key, const char *buf, __u64 count, __u64 total,
+// Records the request that begins with the count bytes at buf, which are to be
+// written, as the one that is pending on a connection. Returns its id.
+static __noinline __u64 begin_request(const struct conn_key_t *key, const char *buf, __u64 count,
                                     __u8 after_unanswered) {
     __u32 zero = 0;
     struct req_info_t *req = bpf_map_lookup_elem(&no_request, &zero);
@@ -769,7 +787,7 @@ static __noinline __u64 begin_request(const struct conn_key_t *key, const char *
     bpf_map_update_elem(&unreported, &id, &zero, BPF_ANY);  // the value has no meaning
     req->id = id;
     req->start_time = bpf_ktime_get_ns() / 1000;
-    req->writing = total;
+    req->writing = count;
     req->captured = AT_MOST(count, MAX_DATA_SIZE);
     req->event.after_unanswered = after_unanswered;
     req->event.req_size = count;
@@ -781,37 +799,43 @@ static __noinline __u64 begin_request(const struct conn_key_t *key, const char *
     req->event.client_type = detect_client_type(req->event.comm);
     // Copy only what was written: reading past the end of a short buffer
     // can fault, which zeroes the whole capture.
-    bpf_probe_read_user(req->event.data, AT_MOST(count, MAX_DATA_SIZE), buf);
+    read_client(req->event.data, AT_MOST(count, MAX_DATA_SIZE), buf);
     return id;
 }
 
-// A write of total bytes begins, and goes on with a request.
-static __always_inline void continue_request(struct req_info_t *req, __u64 total) {
+// A write of count bytes begins, and goes on with a request.
+static __always_inline void continue_request(struct req_info_t *req, __u64 count) {
     // If the last one was not seen to return it took all, as most do.
     req->sent += req->writing;
-    req->writing = total;
+    req->writing = count;
 }
 
 // Reports whether a write to a TLS connection that begins with these bytes is the
 // one that began the pending request, of which nothing was taken. A library has
 // to be given the same again when it could not send all of a record. Part of the
 // request can have been sent by then, so it began with the first try.
-static __always_inline int is_same_write(const struct req_info_t *req, const struct conn_key_t *key, const char *start,
+static __always_inline int is_same_write(const struct req_info_t *req, const struct conn_key_t *key, __u64 start,
                                          __u32 size) {
-    const char *was = req->event.data;
-    return key->kind == CONN_TLS && req->event.req_size == size && was[0] == start[0] && was[1] == start[1] &&
-           was[2] == start[2] && was[3] == start[3] && was[4] == start[4] && was[5] == start[5];
+    __u64 was = 0;
+    __builtin_memcpy(&was, req->event.data, sizeof(was));
+    return key->kind == CONN_TLS && req->event.req_size == size && was == start;
 }
 
-// Takes in the count bytes at buf, which are to be written to a connection, of
-// total in this call. They may begin a request, or go on with one. Returns the
-// id of the request, or 0 if there is none.
-static __noinline __u64 track_request(void *ctx, const struct conn_key_t *key, const char *buf, __u64 count,
-                                    __u64 total) {
-    char check[HTTP_CHECK_SIZE] = {};
-    if (bpf_probe_read_user(check, AT_MOST(count, HTTP_CHECK_SIZE), buf) < 0)
+// Returns the first of the count bytes at buf, up to HTTP_CHECK_SIZE of them, and
+// 0 for the others.
+static __always_inline __u64 start_of(__u64 buf, __u64 count) {
+    __u64 start = 0;
+    if (read_client(&start, AT_MOST(count, HTTP_CHECK_SIZE), (const void *)buf) < 0)
         return 0;
-    int starts_request = is_http_request(check);
+    return start;
+}
+
+// Takes in the count bytes at buf, which are to be written to a connection, and
+// of which start has the first (see start_of). They may begin a request, or go on
+// with one. Returns the id of the request, or 0 if there is none.
+static __noinline __u64 track_request(void *ctx, const struct conn_key_t *key, const char *buf, __u64 count,
+                                    __u64 start) {
+    int starts_request = is_http_request((const char *)&start);
 
     // There is room for one request on a connection. A client that sends the
     // next one before it has the answer to the last (pipelining) is not told
@@ -820,15 +844,15 @@ static __noinline __u64 track_request(void *ctx, const struct conn_key_t *key, c
     struct req_info_t *pending = bpf_map_lookup_elem(&req_map, key);
     if (pending) {
         continue_request(pending, 0);
-        int again = pending->sent == 0 && is_same_write(pending, key, check, total);
+        int again = pending->sent == 0 && is_same_write(pending, key, start, count);
         if (again || !(starts_request && request_is_sent(pending, key))) {
-            continue_request(pending, total);
+            continue_request(pending, count);
             return pending->id;
         }
         unanswered = pending->sent > 0 && pending->resp_state != RESP_DONE && !has_status(pending);
         end_request(ctx, key);
     }
-    return starts_request ? begin_request(key, buf, count, total, unanswered) : 0;
+    return starts_request ? begin_request(key, buf, count, unanswered) : 0;
 }
 
 // Reports whether what was read begins a response, though the end of the interim
@@ -841,7 +865,7 @@ static __always_inline int starts_over(const struct req_info_t *req, __u64 ptr) 
     int in_a_header = req->resp_lines && (req->resp_tail & 0xff) != '\n';
     if (req->resp_state != RESP_INTERIM || in_a_header)
         return 0;
-    bpf_probe_read_user(start, sizeof(start), (const void *)ptr);
+    read_client(start, sizeof(start), (const void *)ptr);
     return is_response_start(start);
 }
 
@@ -926,14 +950,21 @@ static __always_inline int kprobe_write_common(struct pt_regs *ctx, __u32 call) 
         return 0;
 
     __u32 fd = PT_REGS_PARM1(ctx);
-    const char *buf = (const char *)PT_REGS_PARM2(ctx);
-    __u64 count = (size_t)PT_REGS_PARM3(ctx);
+    __u64 buf = PT_REGS_PARM2(ctx), count = (size_t)PT_REGS_PARM3(ctx);
 
     if ((int)fd < 3 || count == 0)
         return 0;
 
+    // Any program calls write, and for any file. It is not to be held up if the
+    // bytes are not there because the kernel has yet to load them.
+    __u64 start = 0;
+    if (call != CALL_WRITE)
+        start = start_of(buf, count);
+    else if (bpf_probe_read_user(&start, AT_MOST(count, HTTP_CHECK_SIZE), (const void *)buf) < 0)
+        return save_write(fd, bpf_ktime_get_ns() / 1000, buf, count, CALL_WRITE | CALL_UNSEEN);
+
     struct conn_key_t key = file_conn(pid, fd);
-    return save_write(fd, track_request(ctx, &key, buf, count, count), (__u64)buf, count, call);
+    return save_write(fd, track_request(ctx, &key, (const char *)buf, count, start), buf, count, call);
 }
 
 SEC("kprobe/sys_write")
@@ -956,7 +987,7 @@ int kprobe_sys_sendto(struct pt_regs *ctx) {
 static __always_inline int first_iovec(__u64 vec, __u64 vlen, struct user_iovec_t *first) {
     if (vlen == 0)
         return -1;
-    if (bpf_probe_read_user(first, sizeof(*first), (const void *)vec) < 0)
+    if (read_client(first, sizeof(*first), (const void *)vec) < 0)
         return -1;
     return 0;
 }
@@ -969,12 +1000,24 @@ static __always_inline __u64 iovec_size(__u64 vec, __u64 vlen) {
     if (vlen > MAX_IOVECS)
         return SIZE_UNKNOWN;
     struct user_iovec_t v[MAX_IOVECS] = {};
-    if (bpf_probe_read_user(v, AT_MOST(vlen, MAX_IOVECS) * sizeof(v[0]), (const void *)vec) < 0)
+    if (read_client(v, AT_MOST(vlen, MAX_IOVECS) * sizeof(v[0]), (const void *)vec) < 0)
         return SIZE_UNKNOWN;
     __u64 size = 0;
     for (int i = 0; i < MAX_IOVECS; i++)
         size += v[i].len;
     return size;
+}
+
+// track_request for a vector.
+static __always_inline __u64 track_vector(void *ctx, const struct conn_key_t *key, __u64 vec, __u64 vlen) {
+    struct user_iovec_t first = {};
+    if (first_iovec(vec, vlen, &first) < 0)
+        return 0;
+    __u64 id = track_request(ctx, key, (const char *)first.base, first.len, start_of(first.base, first.len));
+    struct req_info_t *req = id ? bpf_map_lookup_elem(&req_map, key) : 0;
+    if (req)
+        req->writing = iovec_size(vec, vlen);
+    return id;
 }
 
 // writev(unsigned long fd, const struct iovec *vec, unsigned long vlen, ...)
@@ -990,13 +1033,8 @@ int kprobe_sys_writev(struct pt_regs *ctx) {
         return 0;
 
     __u64 vec = PT_REGS_PARM2(ctx), vlen = PT_REGS_PARM3(ctx);
-    struct user_iovec_t first = {};
-    if (first_iovec(vec, vlen, &first) < 0)
-        return 0;
-
     struct conn_key_t key = file_conn(pid, fd);
-    __u64 id = track_request(ctx, &key, (const char *)first.base, first.len, iovec_size(vec, vlen));
-    return save_write((__u32)fd, id, vec, vlen, CALL_WRITEV);
+    return save_write((__u32)fd, track_vector(ctx, &key, vec, vlen), vec, vlen, CALL_WRITEV);
 }
 
 // sendmsg(int fd, struct user_msghdr *msg, unsigned flags, ...)
@@ -1012,15 +1050,10 @@ int kprobe_sys_sendmsg(struct pt_regs *ctx) {
         return 0;
 
     struct user_msghdr_t msg = {};
-    if (bpf_probe_read_user(&msg, sizeof(msg), (const void *)PT_REGS_PARM2(ctx)) < 0)
+    if (read_client(&msg, sizeof(msg), (const void *)PT_REGS_PARM2(ctx)) < 0)
         return 0;
-    struct user_iovec_t first = {};
-    if (first_iovec(msg.iov, msg.iovlen, &first) < 0)
-        return 0;
-
     struct conn_key_t key = file_conn(pid, fd);
-    __u64 id = track_request(ctx, &key, (const char *)first.base, first.len, iovec_size(msg.iov, msg.iovlen));
-    return save_write((__u32)fd, id, msg.iov, msg.iovlen, CALL_SENDMSG);
+    return save_write((__u32)fd, track_vector(ctx, &key, msg.iov, msg.iovlen), msg.iov, msg.iovlen, CALL_SENDMSG);
 }
 
 // do_sendfile(int out_fd, int in_fd, loff_t *ppos, size_t count, loff_t max)
@@ -1099,7 +1132,7 @@ static __always_inline int tls_write_common(struct pt_regs *ctx, __s64 num, __u6
         return 0;
 
     struct conn_key_t key = tls_conn(pid, PT_REGS_PARM1(ctx));
-    __u64 id = track_request(ctx, &key, (const char *)PT_REGS_PARM2(ctx), num, num);
+    __u64 id = track_request(ctx, &key, (const char *)PT_REGS_PARM2(ctx), num, start_of(PT_REGS_PARM2(ctx), num));
     if (id && written)
         id = written;
     return save_write(key.conn, id, PT_REGS_PARM2(ctx), num, CALL_TLS_WRITE);
@@ -1132,7 +1165,7 @@ int uprobe_pr_write(struct pt_regs *ctx) {
 // seen. A thread is in no more than one.
 static __always_inline void forget_read(__u64 pid_tgid) {
     struct call_t *left = bpf_map_lookup_elem(&thread_calls, &pid_tgid);
-    if (left && left->call < CALL_TLS_READ)
+    if (left && left->call != CALL_TLS_READ && left->call != CALL_TLS_WRITE)
         bpf_map_delete_elem(&thread_calls, &pid_tgid);
 }
 
@@ -1223,7 +1256,7 @@ int kprobe_sys_recvmsg(struct pt_regs *ctx) {
 
     // If this fails there is no vector in it.
     struct user_msghdr_t msg = {};
-    bpf_probe_read_user(&msg, sizeof(msg), (const void *)PT_REGS_PARM2(ctx));
+    read_client(&msg, sizeof(msg), (const void *)PT_REGS_PARM2(ctx));
     return save_read(pid_tgid, fd, request, PT_REGS_PARM3(ctx) & MSG_PEEK ? 0 : msg.iov, msg.iovlen, CALL_RECVMSG);
 }
 
@@ -1300,7 +1333,7 @@ static __noinline int take_vector(void *ctx, const struct conn_key_t *req_key, _
     __u32 left = len & MAX_READ_SIZE;
     for (__u32 i = 0; i < MAX_IOVECS; i++) {
         struct user_iovec_t v = {};
-        if (left == 0 || i >= vlen || bpf_probe_read_user(&v, sizeof(v), (const void *)(vec + i * sizeof(v))) < 0)
+        if (left == 0 || i >= vlen || read_client(&v, sizeof(v), (const void *)(vec + i * sizeof(v))) < 0)
             break;
         __u32 n = v.len < left ? v.len : left;
         if (n == 0)
@@ -1321,7 +1354,7 @@ static __noinline int count_vector(const struct conn_key_t *key, struct req_info
     __u32 left = n & MAX_READ_SIZE;
     for (__u32 i = 0; i < MAX_IOVECS; i++) {
         struct user_iovec_t v = {};
-        if (left == 0 || i >= vlen || bpf_probe_read_user(&v, sizeof(v), (const void *)(vec + i * sizeof(v))) < 0)
+        if (left == 0 || i >= vlen || read_client(&v, sizeof(v), (const void *)(vec + i * sizeof(v))) < 0)
             break;
         __u32 part = v.len < left ? v.len : left;
         if (part == 0)
@@ -1348,7 +1381,7 @@ static __always_inline int call_returned(void *ctx, __u32 call, __s64 ret) {
         return 0;
 
     __u32 entered = args->call;
-    if (entered >= CALL_TLS_READ)
+    if (entered == CALL_TLS_READ || entered == CALL_TLS_WRITE)
         return 0;  // which is where this call was made, and goes on
 
     __u64 buf_ptr = args->buf_ptr;
@@ -1359,11 +1392,20 @@ static __always_inline int call_returned(void *ctx, __u32 call, __s64 ret) {
     // entered is over.
     bpf_map_delete_elem(&thread_calls, &pid_tgid);
 
-    if (entered != call)
-        return 0;
-
     // kprobes key requests by real FD, not TID
     struct conn_key_t req_key = file_conn(pid, fd);
+    if (call == CALL_WRITE && entered == (CALL_WRITE | CALL_UNSEEN)) {
+        if (ret <= 0)
+            return 0;
+        __u64 began = request;
+        request = track_request(ctx, &req_key, (const char *)buf_ptr, buf_len, start_of(buf_ptr, buf_len));
+        struct req_info_t *begun = bpf_map_lookup_elem(&req_map, &req_key);
+        if (begun && begun->start_time > began)
+            begun->start_time = began;
+    } else if (entered != call) {
+        return 0;
+    }
+
     struct req_info_t *req = bpf_map_lookup_elem(&req_map, &req_key);
     if (!req || req->id != request)
         return 0;
@@ -1451,7 +1493,7 @@ static __always_inline int uret_write_common(__s64 ret, int is_ex) {
         return 0;
 
     __u64 written = ret;
-    if (is_ex && (ret <= 0 || bpf_probe_read_user(&written, sizeof(written), (const void *)args->count_ptr) < 0))
+    if (is_ex && (ret <= 0 || read_client(&written, sizeof(written), (const void *)args->count_ptr) < 0))
         written = 0;
     __u64 buf = args->buf_ptr, handle = args->conn;
     __u32 len = args->buf_len;
@@ -1513,7 +1555,7 @@ int uretprobe_ssl_read_ex(struct pt_regs *ctx) {
 
     struct call_t *args = bpf_map_lookup_elem(&thread_calls, &pid_tgid);
     if (args && args->call == CALL_TLS_READ && args->count_ptr && (int)PT_REGS_RC(ctx) > 0)
-        bpf_probe_read_user(&actual_bytes, sizeof(actual_bytes), (const void *)args->count_ptr);
+        read_client(&actual_bytes, sizeof(actual_bytes), (const void *)args->count_ptr);
 
     // Called even on failure so the entry in thread_calls is consumed.
     return uret_read_common(ctx, (__s64)actual_bytes);
@@ -1585,7 +1627,7 @@ int uprobe_go_tls_write(struct pt_regs *ctx) {
 
     struct conn_key_t key = tls_conn(pid, ctx->ax);
     forget_write(&key);
-    if (track_request(ctx, &key, (const char *)ctx->bx, num, num))
+    if (track_request(ctx, &key, (const char *)ctx->bx, num, start_of(ctx->bx, num)))
         save_go_call(ctx->r14, ctx->ax, ctx->bx, num, CALL_TLS_WRITE);
     return 0;
 }
