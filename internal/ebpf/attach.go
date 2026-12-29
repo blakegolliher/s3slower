@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"sync"
 
 	"github.com/cilium/ebpf/link"
 
@@ -14,6 +15,10 @@ import (
 // Probes go on in groups. Those of a group are of use only together: a read
 // is recorded where it begins and reported where it returns, and one half
 // without the other fills a map in the kernel with reads that never end.
+//
+// Where a write returns, how much it took is counted. If that is not seen it is
+// taken to be all it was given, so the probes there go on before those where
+// writes begin.
 
 // probe is a BPF program on a function, or on a tracepoint.
 type probe struct {
@@ -43,6 +48,7 @@ type probeGroup struct {
 // The names are those of Linux 5.6 to 7.4. One that a kernel lacks must not
 // have the form sys_<name>: the ebpf package tries __x64_sys_<name> next.
 var syscallProbes = []probeGroup{
+	sendReturns("write"), sendReturns("sendto"), sendReturns("writev"), sendReturns("sendmsg"), sendReturns("sendfile64"),
 	// Without this one hardly any plain-HTTP request is ever seen.
 	{probes: []probe{{program: "kprobe_sys_write", symbol: "ksys_write"}}},
 	receiveProbes("read", "ksys_read"),
@@ -72,6 +78,15 @@ var syscallProbes = []probeGroup{
 	{optional: true, notAlways: true, probes: []probe{{program: "kretprobe_sys_recvfrom", symbol: "__ia32_compat_sys_socketcall", ret: true}}},
 }
 
+// sendReturns returns the probe where a system call that sends returns. Where
+// there are no tracepoints, receiveProbes have said so.
+func sendReturns(call string) probeGroup {
+	return probeGroup{
+		optional: true, notAlways: true,
+		probes: []probe{{program: "tracepoint_exit_" + call, syscall: "sys_exit_" + call}},
+	}
+}
+
 // receiveProbes returns the probes for a system call that receives, which is
 // this function. Its return is seen at a tracepoint: a kretprobe misses some,
 // and slows all of them down (see READ_RETURN), but is better than
@@ -89,8 +104,11 @@ func receiveProbes(call, function string) probeGroup {
 // libraryProbes returns the probes for a TLS library, or nil if the mode is
 // not that of one.
 func libraryProbes(mode ProbeMode) []probeGroup {
-	send := func(symbol, program string) probeGroup {
-		return probeGroup{probes: []probe{{program: program, symbol: symbol}}}
+	send := func(symbol, program, retProgram string) probeGroup {
+		return probeGroup{probes: []probe{
+			{program: retProgram, symbol: symbol, ret: true},
+			{program: program, symbol: symbol},
+		}}
 	}
 	receive := func(symbol, program, retProgram string) probeGroup {
 		return probeGroup{responses: true, probes: []probe{
@@ -104,31 +122,32 @@ func libraryProbes(mode ProbeMode) []probeGroup {
 	}
 	// What was pending on a connection that ends is not to be taken for part
 	// of the next one, which may have its address.
-	free := func(symbol string) probeGroup { return optional(send(symbol, "uprobe_tls_free")) }
+	free := func(symbol string) probeGroup {
+		return probeGroup{optional: true, probes: []probe{{program: "uprobe_tls_free", symbol: symbol}}}
+	}
 
 	switch mode {
 	case ProbeModeOpenSSL:
 		return []probeGroup{
-			send("SSL_write", "uprobe_ssl_write"),
+			send("SSL_write", "uprobe_ssl_write", "uretprobe_tls_write"),
 			receive("SSL_read", "uprobe_ssl_read", "uretprobe_ssl_read"),
 			// Modern OpenSSL 3.x / Python 3.10+ uses the _ex variants exclusively.
-			// SSL_write_ex has the same entry args (ssl, buf, size) so reuses the write probe.
-			// SSL_read_ex returns 1/0 (not byte count) so needs dedicated probes
-			// that read the actual count from the 4th param (size_t *readbytes).
+			// They return 1/0 (not byte count) so need dedicated probes that read
+			// the actual count from the 4th param (size_t *written, *readbytes).
 			// Optional because older OpenSSL may not export these symbols.
-			optional(send("SSL_write_ex", "uprobe_ssl_write")),
+			optional(send("SSL_write_ex", "uprobe_ssl_write_ex", "uretprobe_ssl_write_ex")),
 			optional(receive("SSL_read_ex", "uprobe_ssl_read_ex", "uretprobe_ssl_read_ex")),
 			free("SSL_free"),
 		}
 	case ProbeModeGnuTLS:
 		return []probeGroup{
-			send("gnutls_record_send", "uprobe_gnutls_send"),
+			send("gnutls_record_send", "uprobe_gnutls_send", "uretprobe_tls_write"),
 			receive("gnutls_record_recv", "uprobe_gnutls_recv", "uretprobe_gnutls_recv"),
 			free("gnutls_deinit"),
 		}
 	case ProbeModeNSS:
 		return []probeGroup{
-			send("PR_Write", "uprobe_pr_write"),
+			send("PR_Write", "uprobe_pr_write", "uretprobe_tls_write"),
 			receive("PR_Read", "uprobe_pr_read", "uretprobe_pr_read"),
 			free("PR_Close"),
 		}
@@ -136,7 +155,7 @@ func libraryProbes(mode ProbeMode) []probeGroup {
 		// s2n_send/s2n_recv have the same arg layout as SSL_write/SSL_read
 		// (ctx, buf, size) so we reuse the SSL BPF programs.
 		return []probeGroup{
-			send("s2n_send", "uprobe_ssl_write"),
+			send("s2n_send", "uprobe_ssl_write", "uretprobe_tls_write"),
 			receive("s2n_recv", "uprobe_ssl_read", "uretprobe_ssl_read"),
 			free("s2n_connection_free"),
 		}
@@ -202,10 +221,25 @@ func attachAll[P fmt.Stringer](probes []P, attach func(P) (io.Closer, error)) ([
 	return attached, nil
 }
 
+// closeAll takes probes off, and returns when all are. The kernel waits for the
+// programs that may be running each time, which adds up: a few at a time share
+// the wait, and more than that gain nothing.
 func closeAll(links []io.Closer) {
-	for _, l := range links {
-		l.Close()
+	const together = 4
+	next := make(chan io.Closer)
+	var wg sync.WaitGroup
+	for range min(together, len(links)) {
+		wg.Go(func() {
+			for l := range next {
+				l.Close()
+			}
+		})
 	}
+	for _, l := range links {
+		next <- l
+	}
+	close(next)
+	wg.Wait()
 }
 
 // goProbe is a BPF program at a place in a Go program.
@@ -222,10 +256,12 @@ func (p goProbe) String() string {
 
 // goProbes returns the probes for a Go program that has crypto/tls.
 func goProbes(points *GoTLSProbePoints) []goProbe {
-	probes := []goProbe{
-		{"uprobe_go_tls_write", goTLSWrite, points.Write, 0},
-		{"uprobe_go_tls_read", goTLSRead, points.Read, 0},
+	var probes []goProbe
+	for _, offset := range points.WriteReturns {
+		probes = append(probes, goProbe{"uretprobe_go_tls_write", goTLSWrite, points.Write, offset})
 	}
+	probes = append(probes, goProbe{"uprobe_go_tls_write", goTLSWrite, points.Write, 0},
+		goProbe{"uprobe_go_tls_read", goTLSRead, points.Read, 0})
 	for _, offset := range points.ReadReturns {
 		probes = append(probes, goProbe{"uretprobe_go_tls_read", goTLSRead, points.Read, offset})
 	}

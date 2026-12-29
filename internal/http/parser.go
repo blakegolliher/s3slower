@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"net"
 	"net/netip"
+	"strconv"
 	"strings"
 )
 
@@ -89,6 +90,10 @@ type Response struct {
 	ContentLength    uint64
 	HasContentLength bool
 
+	// Chunked is set if the body comes with a transfer encoding, which is
+	// around it and not part of it: see ChunkedPayload.
+	Chunked bool
+
 	// HeaderLen is the length of the header block including the final
 	// blank line, or 0 if the end of the block was not captured.
 	HeaderLen int
@@ -115,7 +120,6 @@ func ParseResponse(raw []byte) Response {
 			r.HeaderLen = skipped + h.size
 		}
 		var length bodyLength
-		chunked := false
 		for rest := h.fields; len(rest) > 0; {
 			var name, value []byte
 			name, value, rest = nextField(rest)
@@ -124,15 +128,49 @@ func ParseResponse(raw []byte) Response {
 				length.add(value)
 			case isField(name, "transfer-encoding"):
 				// identity is none, from before RFC 9112 dropped it.
-				chunked = chunked || !bytes.EqualFold(value, []byte("identity"))
+				r.Chunked = r.Chunked || !bytes.EqualFold(value, []byte("identity"))
 			}
 		}
 		// A transfer encoding overrides the length (RFC 9112, 6.3).
-		if !chunked {
+		if !r.Chunked {
 			r.ContentLength, r.HasContentLength = length.value, length.known
 		}
 		return r
 	}
+}
+
+// ChunkedPayload returns how much payload there is in the first arrived bytes of
+// a chunked body (RFC 9112, 7.1), the first of which are captured. Behind the
+// chunk that the capture ends in there is no telling the payload from what
+// frames it, so nothing is counted there.
+func ChunkedPayload(captured []byte, arrived uint64) uint64 {
+	var payload, at uint64
+	for at < uint64(len(captured)) {
+		line, rest, whole := cutLine(captured[at:])
+		if !whole {
+			break
+		}
+		digits, _, _ := bytes.Cut(line, []byte(";")) // an extension follows
+		size, err := strconv.ParseUint(string(bytes.TrimSpace(digits)), 16, 63)
+		if err != nil || size == 0 {
+			break
+		}
+		at = uint64(len(captured) - len(rest))
+		if arrived < at+size {
+			return payload + arrived - min(at, arrived)
+		}
+		payload += size
+		at += size
+		if at >= uint64(len(captured)) {
+			break
+		}
+		end, rest, whole := cutLine(captured[at:])
+		if !whole || len(end) > 0 {
+			break
+		}
+		at = uint64(len(captured) - len(rest))
+	}
+	return payload
 }
 
 // ParseIPAddress returns the IP address in s, which may be in brackets and

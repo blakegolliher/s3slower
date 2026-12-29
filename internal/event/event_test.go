@@ -539,7 +539,10 @@ func TestResponseSizeWithoutALength(t *testing.T) {
 		name, data string
 		want       uint64
 	}{
-		{"body_after_the_head", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nbody", read - 47},
+		{"up_to_the_end_of_the_connection", "HTTP/1.1 200 OK\r\n\r\nbody", read - 19},
+		{"chunked", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1000\r\nbody", read - 47 - 6},
+		{"chunked_and_complete", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nbody\r\n0\r\n\r\n", 4},
+		{"chunked_and_empty", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n", 0},
 		{"head_cut_short", "HTTP/1.1 200 OK\r\nx-amz-id-2: abc", 0},
 		{"length_cut_short", "HTTP/1.1 200 OK\r\nContent-Length: 12", 0},
 		{"negative_length", "HTTP/1.1 200 OK\r\nContent-Length: -1\r\n\r\n", read - 39},

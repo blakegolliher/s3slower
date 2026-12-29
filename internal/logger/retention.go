@@ -203,11 +203,11 @@ func (l *RotatingLogger) remove(f logFile) error {
 	return ignoreGone(os.Remove(f.path))
 }
 
-// isUnchanged reports whether a file is one that was looked at before, with
-// nothing added to it. The size also tells it from a new file that was given
-// the inode number of one that is gone.
+// isUnchanged reports whether a file is one that was looked at before and has
+// not been written to since. The size and the time also tell it from a new file
+// that was given the inode number of one that is gone.
 func isUnchanged(now, before fs.FileInfo) bool {
-	return os.SameFile(now, before) && now.Size() == before.Size()
+	return os.SameFile(now, before) && now.Size() == before.Size() && now.ModTime().Equal(before.ModTime())
 }
 
 // report passes on what went wrong in one round of maintenance, if anything.

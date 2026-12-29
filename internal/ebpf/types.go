@@ -39,6 +39,8 @@ func ParseProbeMode(s string) (ProbeMode, bool) {
 type RawEvent struct {
 	TimestampUs     uint64
 	LatencyUs       uint64
+	ReqLength       uint64 // Content-Length of the request, if HasReqLength
+	RespLength      uint64 // and of the response, if HasRespLength
 	PID             uint32
 	TID             uint32 // the thread that sent the request, as is Comm
 	FD              uint32
@@ -46,9 +48,13 @@ type RawEvent struct {
 	ReqSize         uint32
 	RespSize        uint32 // bytes of the response so far, of which RespData has the first
 	ActualRespBytes uint32
-	IsPartial       uint8 // the start of the response was not seen, nor its status
+	RespHeadSize    uint32 // if the head is not all in RespData and what follows it is the payload
+	IsPartial       uint8  // the start of the response was not seen, nor its status
 	ClientType      uint8
-	_               [2]uint8 // padding
+	HasReqLength    uint8 // the head is not all in Data, and has one
+	HasRespLength   uint8 // the head is not all in RespData, and has one
+	AfterUnanswered uint8 // the last request on the connection had no answer: this may be that
+	_               [3]uint8
 	RespData        [768]byte
 	Data            [2048]byte
 }

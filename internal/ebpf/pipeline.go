@@ -91,6 +91,10 @@ type Pipeline struct {
 	// processName.
 	procMu    sync.Mutex
 	procNames map[uint32]procName
+
+	// toldOfExecs is set while a name is dropped as soon as the process runs
+	// another program: see onExec.
+	toldOfExecs atomic.Bool
 }
 
 // procName is what /proc/<pid>/comm had in it, and when.
@@ -107,7 +111,8 @@ const (
 	procNameFresh = time.Second
 
 	// procNameKept is how long it is used if the process is gone, whose last
-	// requests are often reported when it is.
+	// requests are often reported when it is; but only with those notices. The
+	// process may have run another program since the last look at it.
 	procNameKept = 30 * time.Second
 
 	procNameCacheMax = 4096
@@ -244,7 +249,9 @@ func (p *Pipeline) Start() error {
 	findGo := p.mode == ProbeModeAuto || (p.mode == ProbeModeGoTLS && p.libraryPath == "")
 	scanEvery := p.goTiming.sweep
 	if findGo {
-		if err := p.tracer.WatchExec(p.onExec, p.onExecLoss); err != nil {
+		err := p.tracer.WatchExec(p.onExec, p.onExecLoss)
+		p.toldOfExecs.Store(err == nil)
+		if err != nil {
 			scanEvery = p.goTiming.poll
 			event.Messagef("warning: cannot tell when programs are started: %v. Go programs are looked for every %s, "+
 				"and those that are gone by then are not traced", err, scanEvery)
@@ -417,8 +424,23 @@ func (p *Pipeline) handleEvent(raw *RawEvent) {
 	// The BPF program copies only the bytes each call transferred, so
 	// parse just those; the rest of each buffer is stale scratch space.
 	s3event.ParseFromRaw(raw.Data[:min(int(raw.ReqSize), len(raw.Data))], p.s3Endpoints)
+	if raw.HasReqLength != 0 {
+		s3event.RequestSize = raw.ReqLength // the header may be past what is captured
+	}
 	s3event.ParseStatusCode(raw.RespData[:min(int(raw.RespSize), len(raw.RespData))])
+	switch {
+	case raw.HasRespLength != 0:
+		s3event.SetPayloadSize(raw.RespLength)
+	case raw.RespHeadSize != 0 && raw.RespHeadSize < raw.RespSize:
+		s3event.SetPayloadSize(uint64(raw.RespSize - raw.RespHeadSize))
+	case int(raw.RespSize) > len(raw.RespData) && s3event.ResponseSize == 0 && s3event.StatusCode != 0:
+		p.debugf("no payload, or its size is not known: pid=%d connection=%#x read=%d bytes, status %d", raw.PID, raw.FD, raw.RespSize, s3event.StatusCode)
+	}
 
+	if raw.AfterUnanswered != 0 {
+		p.debugf("no answer to the request before this one was seen on its connection, and this may be it: pid=%d connection=%#x %s %s",
+			raw.PID, raw.FD, s3event.Method, s3event.Path)
+	}
 	if raw.IsPartial != 0 {
 		p.debugf("the start of a response was missed: pid=%d connection=%#x read=%d bytes, status unknown", raw.PID, raw.FD, raw.RespSize)
 	}
@@ -454,7 +476,7 @@ func (p *Pipeline) processName(pid, tid uint32, threadComm string) string {
 	}
 	b, err := os.ReadFile(filepath.Join(cmp.Or(p.procRoot, "/proc"), strconv.FormatUint(uint64(pid), 10), "comm"))
 	if err != nil {
-		if known && now.Sub(c.at) < procNameKept {
+		if known && p.toldOfExecs.Load() && now.Sub(c.at) < procNameKept {
 			return c.name
 		}
 		return threadComm
