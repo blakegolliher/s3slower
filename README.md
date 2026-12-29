@@ -312,7 +312,7 @@ See [CHANGELOG.md](CHANGELOG.md) for what changed between versions.
 ## Build from Source
 
 ```bash
-make build      # Go 1.24+; uses the checked-in BPF object
+make build      # Go 1.25+; uses the checked-in BPF object
 make test
 make rpm        # or: make deb
 ```
