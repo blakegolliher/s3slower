@@ -1,6 +1,7 @@
 package ebpf
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -482,20 +483,41 @@ func TestProcessNameOfALateRequest(t *testing.T) {
 	assert.Equal(t, "sleep", p.processName(pid, worker, "pool-1"))
 }
 
-// The last requests of a process are often reported when it is gone. The threads
-// that made them still have its name.
+// The last requests of a process are often reported when it is gone. The name it
+// had is used if there would have been a notice of another program in its place.
+// Without notices the process may have run one since, and the thread's name is
+// what is certain.
 func TestProcessNameOfOneThatIsGone(t *testing.T) {
 	const pid, worker = 100, 101
-	p, _ := NewPipelineWithMock(PipelineConfig{})
-	processes := namedProcesses(t.TempDir())
-	p.procRoot = string(processes)
-	processes.set(t, pid, "java")
-	require.Equal(t, "java", p.processName(pid, worker, "pool-1"))
-	require.NoError(t, os.RemoveAll(filepath.Join(string(processes), fmt.Sprint(pid))))
-	p.procNames[pid] = procName{name: "java", at: time.Now().Add(-2 * procNameFresh)}
-	assert.Equal(t, "java", p.processName(pid, worker, "pool-1"))
-	p.procNames[pid] = procName{name: "java", at: time.Now().Add(-procNameKept)}
-	assert.Equal(t, "pool-1", p.processName(pid, worker, "pool-1"), "too long ago to be the same process")
+	for _, tc := range []struct {
+		name string
+		mode ProbeMode
+		fail error // of the notices
+		want string
+	}{
+		{"with_notices", ProbeModeAuto, nil, "java"},
+		{"without_notices", ProbeModeHTTP, nil, "pool-1"},
+		{"notices_failed", ProbeModeAuto, errors.New("no tracepoint"), "pool-1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tracer := NewMockTracer()
+			tracer.SetExecError(tc.fail)
+			p := NewPipelineWithTracer(tracer, NewMockLibraryFinder(), PipelineConfig{Mode: tc.mode})
+			processes := namedProcesses(t.TempDir())
+			p.procRoot = string(processes)
+			captureStderr(t, func() { require.NoError(t, p.Start()) })
+			defer p.Stop()
+
+			processes.set(t, pid, "java")
+			require.Equal(t, "java", p.processName(pid, worker, "pool-1"))
+			require.NoError(t, os.RemoveAll(filepath.Join(string(processes), fmt.Sprint(pid))))
+			assert.Equal(t, "java", p.processName(pid, worker, "pool-1"), "just looked at")
+			p.procNames[pid] = procName{name: "java", at: time.Now().Add(-2 * procNameFresh)}
+			assert.Equal(t, tc.want, p.processName(pid, worker, "pool-1"))
+			p.procNames[pid] = procName{name: "java", at: time.Now().Add(-procNameKept)}
+			assert.Equal(t, "pool-1", p.processName(pid, worker, "pool-1"), "too long ago to be the same process")
+		})
+	}
 }
 
 // benchmarkPipeline starts a pipeline and returns what gives it one request, as

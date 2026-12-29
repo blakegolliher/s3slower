@@ -91,6 +91,10 @@ type Pipeline struct {
 	// processName.
 	procMu    sync.Mutex
 	procNames map[uint32]procName
+
+	// toldOfExecs is set while a name is dropped as soon as the process runs
+	// another program: see onExec.
+	toldOfExecs atomic.Bool
 }
 
 // procName is what /proc/<pid>/comm had in it, and when.
@@ -107,7 +111,8 @@ const (
 	procNameFresh = time.Second
 
 	// procNameKept is how long it is used if the process is gone, whose last
-	// requests are often reported when it is.
+	// requests are often reported when it is; but only with those notices. The
+	// process may have run another program since the last look at it.
 	procNameKept = 30 * time.Second
 
 	procNameCacheMax = 4096
@@ -244,7 +249,9 @@ func (p *Pipeline) Start() error {
 	findGo := p.mode == ProbeModeAuto || (p.mode == ProbeModeGoTLS && p.libraryPath == "")
 	scanEvery := p.goTiming.sweep
 	if findGo {
-		if err := p.tracer.WatchExec(p.onExec, p.onExecLoss); err != nil {
+		err := p.tracer.WatchExec(p.onExec, p.onExecLoss)
+		p.toldOfExecs.Store(err == nil)
+		if err != nil {
 			scanEvery = p.goTiming.poll
 			event.Messagef("warning: cannot tell when programs are started: %v. Go programs are looked for every %s, "+
 				"and those that are gone by then are not traced", err, scanEvery)
@@ -454,7 +461,7 @@ func (p *Pipeline) processName(pid, tid uint32, threadComm string) string {
 	}
 	b, err := os.ReadFile(filepath.Join(cmp.Or(p.procRoot, "/proc"), strconv.FormatUint(uint64(pid), 10), "comm"))
 	if err != nil {
-		if known && now.Sub(c.at) < procNameKept {
+		if known && p.toldOfExecs.Load() && now.Sub(c.at) < procNameKept {
 			return c.name
 		}
 		return threadComm
