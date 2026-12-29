@@ -38,6 +38,7 @@ type bpfReadArgsT struct {
 
 type bpfReqInfoT struct {
 	_         structs.HostLayout
+	Id        uint64
 	StartTime uint64
 	Sent      uint64
 	RespTime  uint64
@@ -78,6 +79,7 @@ const (
 	bpfMapNoRequest               = "no_request"
 	bpfMapReadArgsMap             = "read_args_map"
 	bpfMapReqMap                  = "req_map"
+	bpfMapUnreported              = "unreported"
 	bpfProgKprobeSysConnect       = "kprobe_sys_connect"
 	bpfProgKprobeSysRead          = "kprobe_sys_read"
 	bpfProgKprobeSysReadv         = "kprobe_sys_readv"
@@ -209,6 +211,7 @@ type bpfMapSpecs struct {
 	NoRequest   *ebpf.MapSpec `ebpf:"no_request"`
 	ReadArgsMap *ebpf.MapSpec `ebpf:"read_args_map"`
 	ReqMap      *ebpf.MapSpec `ebpf:"req_map"`
+	Unreported  *ebpf.MapSpec `ebpf:"unreported"`
 }
 
 // bpfVariableSpecs contains global variables before they are loaded into the kernel.
@@ -244,6 +247,7 @@ type bpfMaps struct {
 	NoRequest   *ebpf.Map `ebpf:"no_request"`
 	ReadArgsMap *ebpf.Map `ebpf:"read_args_map"`
 	ReqMap      *ebpf.Map `ebpf:"req_map"`
+	Unreported  *ebpf.Map `ebpf:"unreported"`
 }
 
 func (m *bpfMaps) Close() error {
@@ -255,6 +259,7 @@ func (m *bpfMaps) Close() error {
 		m.NoRequest,
 		m.ReadArgsMap,
 		m.ReqMap,
+		m.Unreported,
 	)
 }
 

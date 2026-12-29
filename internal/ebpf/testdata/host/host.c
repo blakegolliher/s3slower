@@ -17,6 +17,8 @@
 // are the two halves of a call that receives, so that one can be left out or
 // come after something else; so are go_read_enter and go_read_return, with a
 // goroutine for TID. peek_OP is the call with MSG_PEEK.
+// "during" in front of a command has it carried out by another CPU while the next
+// event is being sent. There can be several.
 // Every line is answered with "event HEX" for each event and "ok".
 #include "s3slower.c"
 
@@ -109,7 +111,12 @@ long host_delete(void *map, unsigned long key_size, unsigned long value_size, co
 
 static __u64 now_us, pid_tgid;
 
-__u64 bpf_ktime_get_ns(void) { return now_us * 1000; }
+// No two events are at the same time, which a test need not see to.
+__u64 bpf_ktime_get_ns(void) {
+    static __u64 calls;
+    return now_us * 1000 + calls++ % 1000;
+}
+__u32 bpf_get_smp_processor_id(void) { return 3; }
 __u64 bpf_get_current_pid_tgid(void) { return pid_tgid; }
 
 long bpf_get_current_comm(void *dst, __u32 size) {
@@ -118,9 +125,14 @@ long bpf_get_current_comm(void *dst, __u32 size) {
     return 0;
 }
 
-long host_output(void *map, const void *data, unsigned long size) {
+static void run_during(void);
+
+long host_output(void *map, const void *sample, unsigned long size) {
     if (map != (void *)&events)
         return 0;
+    char data[sizeof(struct event_t)];
+    memcpy(data, sample, size);
+    run_during();
     printf("event ");
     for (unsigned long i = 0; i < size; i++)
         printf("%02x", ((const unsigned char *)data)[i]);
@@ -285,11 +297,15 @@ static void run_call(const struct call *c, unsigned long conn, unsigned long fla
     c->leave(&ctx);
 }
 
-int main(void) {
-    static char line[1 << 20], arg[1 << 20];
+static char *during[8];
+static int during_count;
+
+// Carries out a command. Returns 0 if there is none like it.
+static int run(const char *line) {
+    static char arg[1 << 20];
     // Go reads into buffers that outlive the command that starts the read.
     static char go_buffer[1 << 16];
-    while (fgets(line, sizeof(line), stdin)) {
+    {
         char op[32] = "";
         unsigned long pid = 0, tid = 0, conn = 0;
         arg[0] = 0;
@@ -297,7 +313,11 @@ int main(void) {
         pid_tgid = (__u64)pid << 32 | tid;
         readable_count = 0;
 
-        if (!strcmp(op, "time")) {
+        if (!strcmp(op, "during")) {
+            if (during_count == 8)
+                abort();
+            during[during_count++] = strdup(line + strlen("during "));
+        } else if (!strcmp(op, "time")) {
             now_us = pid;
         } else if (!strcmp(op, "config")) {
             __u32 key = pid;
@@ -339,8 +359,28 @@ int main(void) {
             run_half(find_call(op + 6), 0, conn, arg);
         } else {
             printf("unknown command %s\n", op);
-            return 1;
+            return 0;
         }
+    }
+    return 1;
+}
+
+static void run_during(void) {
+    __u64 caller = pid_tgid;
+    int n = during_count;
+    during_count = 0;
+    for (int i = 0; i < n; i++) {
+        run(during[i]);
+        free(during[i]);
+    }
+    pid_tgid = caller;
+}
+
+int main(void) {
+    static char line[1 << 20];
+    while (fgets(line, sizeof(line), stdin)) {
+        if (!run(line))
+            return 1;
         printf("ok\n");
         fflush(stdout);
     }

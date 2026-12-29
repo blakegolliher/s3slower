@@ -1131,3 +1131,71 @@ func TestRequestOnAClosedConnection(t *testing.T) {
 	h.at(60_000_000)
 	assert.Empty(t, h.do("read %d 1 5 %s", testPID, toHex([]string{strings.Repeat("the contents of a file. ", 40)})))
 }
+
+// A read can go on after its connection was closed, and return what came on it
+// when the file descriptor is that of another one. That is no answer to a
+// request on the new connection.
+func TestReadOfAnEarlierConnection(t *testing.T) {
+	h := newHost(t)
+	for _, call := range []string{"read", "recvfrom", "readv"} {
+		for name, late := range map[string]string{"response": rejection, "first_byte": rejection[:1], "end": ""} {
+			t.Run(call+"_"+name, func(t *testing.T) {
+				h.at(1000)
+				h.do("write %d 1 7 %s", testPID, toHex([]string{strings.Replace(getHead, "other", "old", 1)}))
+				h.do("enter_%s %d 2 7", call, testPID)
+				h.do("close %d 1 7", testPID)
+				h.do("connect %d 1 7", testPID)
+				h.at(2000)
+				h.do("write %d 1 7 %s", testPID, toHex([]string{strings.Replace(getHead, "other", "new", 1)}))
+				h.at(3000)
+				assert.Empty(t, h.do("leave_%s %d 2 7 %s", call, testPID, toHex([]string{late})))
+				h.at(8000)
+				events := h.do("read %d 1 7 %s", testPID, toHex([]string{final}))
+				require.Equal(t, []summary{{"GET_OBJECT", 200, 6 * time.Millisecond, 7}}, summaries(events))
+				assert.Equal(t, "/b/new", events[0].Path)
+				assert.Empty(t, h.pending())
+			})
+		}
+	}
+}
+
+// One thread can close a connection while another one is reporting the request
+// that was on it. It is reported once, and what is done about it does not touch
+// the next request, which may be there already.
+func TestCloseWhileARequestIsReported(t *testing.T) {
+	eachTransport(t, func(t *testing.T, c conn) {
+		want := []summary{{"GET_OBJECT", 200, time.Millisecond, 7}}
+		renew := fmt.Sprintf("%s %d 2 %d", c.renew, testPID, c.id)
+		cut := strings.Index(final, "payload") - 2
+		for _, followed := range []bool{false, true} {
+			// The other thread finds the response complete.
+			c.at(1000)
+			c.write(getHead)
+			c.at(2000)
+			c.do("during %s", renew)
+			if followed {
+				c.do("during %s %d 2 %d %s", c.send, testPID, c.id, toHex([]string{getHead}))
+			}
+			assert.Equal(t, want, summaries(c.read(final)))
+			if followed {
+				c.at(3000)
+				assert.Equal(t, want, summaries(c.read(final)), "the request on the next connection")
+			}
+			assert.Empty(t, c.pending())
+		}
+
+		// The connection is closed in the middle of the head, and the thread
+		// that was reading it reports the end of it, or the rest.
+		c.at(1000)
+		c.write(getHead)
+		c.at(2000)
+		assert.Empty(t, c.read(final[:cut]))
+		if c.recv == "go_read" {
+			c.do("during go_read_enter %d 77 %d", testPID, c.id)
+			c.do("during go_read_return %d 77 %d %s", testPID, c.id, toHex([]string{final[cut:]}))
+		} else {
+			c.do("during %s %d 3 %d %s", c.recv, testPID, c.id, toHex([]string{final[cut:]}))
+		}
+		assert.Equal(t, want, summaries(c.do("%s", renew)))
+	})
+}
