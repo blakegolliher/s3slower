@@ -153,8 +153,11 @@ func (e *S3Event) ParseStatusCode(data []byte) {
 		e.ResponseSize = resp.ContentLength
 	case resp.HeaderLen > 0 && uint64(resp.HeaderLen) < e.ResponseSize:
 		// No length (chunked, or up to the end of the connection): an
-		// estimate, the body bytes that arrived with the head.
+		// estimate, the payload that arrived with the head.
 		e.ResponseSize -= uint64(resp.HeaderLen)
+		if resp.Chunked {
+			e.ResponseSize = http.ChunkedPayload(data[resp.HeaderLen:], e.ResponseSize)
+		}
 	default:
 		// Nothing says how much of the read was body, or that any was.
 		e.ResponseSize = 0

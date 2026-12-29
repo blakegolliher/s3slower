@@ -346,3 +346,41 @@ func TestIdentityIsNoTransferEncoding(t *testing.T) {
 		assert.Equal(t, known, r.HasContentLength, encoding)
 	}
 }
+
+// What frames the chunks of a body is none of it (RFC 9112, 7.1).
+func TestChunkedPayload(t *testing.T) {
+	for _, tc := range []struct {
+		name, captured string
+		arrived        uint64
+		want           uint64
+	}{
+		{"empty", "0\r\n\r\n", 5, 0},
+		{"empty_with_a_trailer", "0\r\nx-amz-checksum-crc32: abc=\r\n\r\n", 34, 0},
+		{"one", "7\r\npayload\r\n0\r\n\r\n", 17, 7},
+		{"several", "3\r\npay\r\n4\r\nload\r\n0\r\n\r\n", 22, 7},
+		{"in_hexadecimal", "00Ab\r\n" + strings.Repeat("x", 0xab) + "\r\n0\r\n\r\n", 0xab + 13, 0xab},
+		{"with_an_extension", "7;chunk-signature=0a1b\r\npayload\r\n0\r\n\r\n", 39, 7},
+		{"lines_without_cr", "7\npayload\n0\n\n", 13, 7},
+		{"looks_like_an_end", "5\r\n0\r\n\r\n\r\n0\r\n\r\n", 15, 5},
+		{"none_has_arrived", "", 0, 0},
+		{"size_is_cut", "10", 2, 0},
+		{"data_is_cut", "1000\r\npay", 9, 3},
+		{"next_size_is_cut", "3\r\npay\r\n4", 9, 3},
+		{"cut_behind_the_data", "3\r\npay", 6, 3},
+
+		// More has arrived than was captured. What frames it is not known past
+		// the chunk that the capture ends in.
+		{"chunk_goes_on", "1000\r\npay", 2000, 1994},
+		{"chunk_ended_somewhere", "10\r\npay", 2000, 16},
+
+		{"no_size", "body\r\n", 6, 0},
+		{"negative_size", "-1\r\nbody", 8, 0},
+		{"size_past_any", "ffffffffffffffffff\r\nbody", 24, 0},
+		{"largest_size", "7fffffffffffffff\r\nbody", 22, 4},
+		{"not_ended_where_it_says", "3\r\npayload\r\n", 12, 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, ChunkedPayload([]byte(tc.captured), tc.arrived))
+		})
+	}
+}
