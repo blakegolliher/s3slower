@@ -8,7 +8,7 @@ It starts an S3 server on the machine, runs a set of clients against it over HTT
 make build
 validation_test/runtimes/run.sh --host                  # on this host, with build/s3slower
 validation_test/runtimes/run.sh --images default        # in seven distributions, with the package
-validation_test/runtimes/run.sh --images "docker.io/library/debian:13" --deb ./s3slower_3.0.0-..._amd64.deb
+validation_test/runtimes/run.sh --images "docker.io/library/debian:13" --deb ./s3slower_3.1.0-..._amd64.deb
 validation_test/runtimes/run.sh --down                  # stop what an interrupted run left
 ```
 
